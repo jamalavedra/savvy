@@ -16,9 +16,9 @@ import { createAudio, isAudioUpgrade } from "./audio.ts";
 import { admin, ADMIN_PREFIX, LAST_ALARM, SEALED } from "./admin.ts";
 
 const PORT = 8788;
-const ACTIVE_TICK_MS = 1000;
 const IDLE_TICK_MS = 60_000;
 const RECONCILE_MS = 60_000;
+const RETRY_TICK_MS = 1000;
 
 // One server per isolate: a server created inside an instance fails with
 // EADDRINUSE after a reset and cannot do I/O for a later instance.
@@ -111,15 +111,30 @@ export class SavvyBackend extends DurableObject<Env> {
     return new Uint8Array(await response.arrayBuffer());
   }
 
-  #cadence() {
-    const live = this.state.db
-      .prepare("SELECT 1 FROM managed_sessions WHERE state='active' LIMIT 1")
-      .get();
-    return live ? ACTIVE_TICK_MS : IDLE_TICK_MS;
+  /**
+   * When maintenance is next due: an active lease lapsing, the billing
+   * reconcile or the idle tick. Live audio keeps extending its lease, so a
+   * meeting costs about two ticks a minute. A tick that failed runs again after
+   * RETRY_TICK_MS, since its lapsed lease is still due.
+   */
+  #nextTick() {
+    const now = Date.now();
+    const { lease } = this.state.db
+      .prepare<[], { lease: bigint | null }>(
+        "SELECT min(COALESCE(lease_expires_ms,0)) AS lease FROM managed_sessions WHERE state='active'",
+      )
+      .get()!;
+    const reconcile = this.#reconciledAt + RECONCILE_MS;
+    const due = Math.min(
+      now + IDLE_TICK_MS,
+      lease === null ? Infinity : Number(lease),
+      reconcile > now ? reconcile : Infinity,
+    );
+    return Math.max(due, now + RETRY_TICK_MS);
   }
 
   async #arm() {
-    const next = Date.now() + this.#cadence();
+    const next = this.#nextTick();
     const current = await this.ctx.storage.getAlarm();
     if (current === null || current > next)
       await this.ctx.storage.setAlarm(next);
@@ -178,7 +193,7 @@ export class SavvyBackend extends DurableObject<Env> {
         error,
       );
     } finally {
-      await this.ctx.storage.setAlarm(Date.now() + this.#cadence());
+      await this.ctx.storage.setAlarm(this.#nextTick());
     }
   }
 

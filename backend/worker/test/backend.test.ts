@@ -218,7 +218,8 @@ test("a minted JWT reaches /v1, and the alarm idles at 60 s", async () => {
 test("a paused session survives eviction, idles the alarm and resumes", async () => {
   const sessionId = "00000000-0000-4000-8000-00000000000a";
   const created = await api("/v1/sessions", { sessionId });
-  assert.ok((await alarmIn()) <= 1000);
+  const lease = await alarmIn();
+  assert.ok(lease > 25_000 && lease <= 30_000, String(lease));
   const paused = await api(`/v1/sessions/${sessionId}/pause`, {
     leaseVersion: Number(created.leaseVersion),
     commandId: 1,
@@ -234,18 +235,40 @@ test("a paused session survives eviction, idles the alarm and resumes", async ()
     lease_version: Number(paused.leaseVersion),
     reserved_ms: 0,
   });
+  await probe("fire");
   await eventually(async () => (await alarmIn()) > 50_000, 3000);
   const resumed = await api(`/v1/sessions/${sessionId}/resume`, {
     leaseVersion: Number(paused.leaseVersion),
     commandId: 2,
   });
   assert.equal(resumed.state, "active");
-  assert.ok((await alarmIn()) <= 1000);
+  assert.ok((await alarmIn()) <= 30_000);
   await api(`/v1/sessions/${sessionId}/stop`, {
     leaseVersion: Number(resumed.leaseVersion),
     commandId: 3,
   });
+  await probe("fire");
   await eventually(async () => (await alarmIn()) > 50_000, 3000);
+});
+
+test("an abandoned session ends when its lease lapses, not at the next idle tick", async () => {
+  const sessionId = "00000000-0000-4000-8000-00000000000b";
+  await api("/v1/sessions", { sessionId });
+  const lapses = Date.now() + 1500;
+  await sql(
+    `UPDATE managed_sessions SET lease_expires_ms=${lapses} WHERE local_session_id='${sessionId}'`,
+  );
+  await api("/v1/account");
+  assert.ok((await alarmIn()) <= 1500);
+  const state = async () =>
+    (
+      await sql(
+        `SELECT state FROM managed_sessions WHERE local_session_id='${sessionId}'`,
+      )
+    )[0]!.state;
+  assert.equal(await state(), "active");
+  await eventually(async () => (await state()) === "stopped", 4000);
+  assert.ok(Date.now() >= lapses);
 });
 
 test("the alarm re-arms after a throwing tick", async () => {
