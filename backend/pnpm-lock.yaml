@@ -90,7 +90,7 @@ importers:
         specifier: 7.0.2
         version: 7.0.2
       vite:
-        specifier: ^7.3.8
+        specifier: 7.3.8
         version: 7.3.8(@types/node@22.20.2)(tsx@4.23.13)
       wrangler:
         specifier: 4.163.0
