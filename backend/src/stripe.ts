@@ -1363,7 +1363,7 @@ async function rereadSubscription(
     .run(state.clock(), subscription);
   const apply = async (phase: string, type: string, id: string) => {
     try {
-      const event = reconciliationEvent(state, type, id);
+      const event = reconciliationEvent(state, type, stripeId(id));
       await processEventInner(state, event, false);
       return true;
     } catch (error) {
@@ -1381,7 +1381,7 @@ async function rereadSubscription(
   const invoice = current.latest_invoice;
   const invoiceRead =
     typeof invoice !== "string" ||
-    (await apply("invoice", "invoice.paid", stripeId(invoice)));
+    (await apply("invoice", "invoice.paid", invoice));
   const changed =
     current.status !== stored.status ||
     (current.cancel_at_period_end === true) !==

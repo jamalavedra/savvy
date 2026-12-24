@@ -2488,6 +2488,35 @@ test("a re-read stays due until the invoice was read, and applies a changed stat
   assert.deepEqual(await reads(60_000n), [], "both reads are complete");
 });
 
+test("an unusable invoice ID on one subscription does not hold back the others", async (t) => {
+  const h = await fixture(t);
+  t.mock.method(console, "warn", () => {});
+  h.advance(1_700_000_000_000n);
+  h.objects.set("/v1/events", { data: [], has_more: false });
+  const rows = [
+    { account: 1, id: "sub_one", customer: "cus_test", invoice: "in-one" },
+    { account: 2, id: "sub_two", customer: "cus_other", invoice: null },
+  ];
+  for (const { account, id, customer, invoice } of rows) {
+    h.db
+      .prepare(
+        "INSERT INTO subscriptions(account_id,stripe_subscription_id,price_id,status,paid_through_ms,updated_at_ms) VALUES(?,?,'price_monthly','active',?,0)",
+      )
+      .run(account, id, h.state.clock() + 86_400_000n);
+    h.objects.set(`/v1/subscriptions/${id}`, {
+      customer,
+      status: "past_due",
+      latest_invoice: invoice,
+      items: { data: [{ price: "price_monthly" }] },
+    });
+  }
+  await reconcile(h.state);
+  assert.deepEqual(
+    h.db.prepare("SELECT status FROM subscriptions ORDER BY id").all(),
+    [{ status: "past_due" }, { status: "past_due" }],
+  );
+});
+
 test("a team is re-read hourly, but every minute while a purchase or seat change is unsettled", async (t) => {
   const h = await organizationFixture(t);
   h.objects.set("/v1/events", { data: [], has_more: false });
