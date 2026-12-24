@@ -1,6 +1,7 @@
 import type { ServiceState } from "./state.js";
 import { transition } from "./transition.js";
 import { reserveAttempt } from "./billing.js";
+import { withDeadline } from "./deadline.js";
 import { ApiError } from "./errors.js";
 import { recoverPrice } from "./catalog.js";
 import {
@@ -653,8 +654,10 @@ export async function refreshOrganizationForAccount(
         ),
       )
       .immediate();
-    await billingDeadline.run(AbortSignal.timeout(5_000), () =>
-      refreshOrganizationLocked(state, member.organization_id),
+    await withDeadline(5_000, (signal) =>
+      billingDeadline.run(signal, () =>
+        refreshOrganizationLocked(state, member.organization_id),
+      ),
     );
   } catch (error) {
     if (

@@ -2,6 +2,7 @@ import { Composio } from "@composio/core";
 import { createHash } from "node:crypto";
 import sourceProviders from "./source-providers.json" with { type: "json" };
 import type { ServiceState } from "./state.js";
+import { withDeadline } from "./deadline.js";
 import { ApiError, readLimited } from "./errors.js";
 import { reserveAttempt } from "./billing.js";
 
@@ -433,31 +434,26 @@ export class ComposioSources {
           "provider_unavailable",
           "connected source returned an unsafe download URL",
         );
-      const response = await fetch(url, {
-        redirect: "manual",
-        signal: AbortSignal.timeout(15_000),
+      const bytes = await withDeadline(15_000, async (signal) => {
+        const response = await fetch(url, { redirect: "manual", signal });
+        if (
+          !response.ok ||
+          !response.body ||
+          Number(response.headers.get("content-length") ?? 0) > SOURCE_LIMIT
+        )
+          throw new ApiError(
+            "provider_unavailable",
+            "connected document download failed",
+          );
+        return readLimited(
+          response,
+          SOURCE_LIMIT,
+          new ApiError(
+            "context_too_large",
+            "record exceeds the 256 KiB import limit",
+          ),
+        );
       });
-      if (
-        !response.ok ||
-        Number(response.headers.get("content-length") ?? 0) > SOURCE_LIMIT
-      )
-        throw new ApiError(
-          "provider_unavailable",
-          "connected document download failed",
-        );
-      if (!response.body)
-        throw new ApiError(
-          "provider_unavailable",
-          "connected document download failed",
-        );
-      const bytes = await readLimited(
-        response,
-        SOURCE_LIMIT,
-        new ApiError(
-          "context_too_large",
-          "record exceeds the 256 KiB import limit",
-        ),
-      );
       return {
         text: new TextDecoder("utf-8", {
           fatal: true,

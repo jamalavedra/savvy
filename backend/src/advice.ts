@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { ServiceState } from "./state.js";
 import { transition } from "./transition.js";
+import { startDeadline } from "./deadline.js";
 import { ApiError } from "./errors.js";
 import {
   requestState,
@@ -213,7 +214,7 @@ export async function postBrief(
   }
   state.requireAdmission();
   acquire(state, account);
-  const deadline = AbortSignal.timeout(120_000);
+  const { signal: deadline, end } = startDeadline(120_000);
   let signal = AbortSignal.any([deadline, disconnected]);
   let reserved = false,
     registered = false;
@@ -295,6 +296,7 @@ export async function postBrief(
       ? error
       : abortFailure(signal, deadline, "brief", error);
   } finally {
+    end();
     try {
       if (reserved && !registered)
         state.db
@@ -429,7 +431,7 @@ export async function recommend(
   if (body.request.evidence.some((e) => !safeRelativePath(e.relativePath)))
     throw new ApiError("invalid_request", "evidence paths must be relative");
   acquire(state, account);
-  const deadline = AbortSignal.timeout(30_000);
+  const { signal: deadline, end } = startDeadline(30_000);
   let signal = AbortSignal.any([deadline, disconnected]);
   let registered = false;
   try {
@@ -554,6 +556,7 @@ export async function recommend(
       ? error
       : abortFailure(signal, deadline, "advice", error);
   } finally {
+    end();
     cleanup(state, account, key, registered);
   }
 }

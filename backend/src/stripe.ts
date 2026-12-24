@@ -6,6 +6,7 @@ import {
 import type { ServiceState } from "./state.js";
 import { transition } from "./transition.js";
 import type { Db } from "./db.js";
+import { startDeadline, withDeadline } from "./deadline.js";
 import { ApiError, readLimited } from "./errors.js";
 import { noteError } from "./recent-errors.js";
 import {
@@ -70,6 +71,7 @@ async function request(
       "billing provider busy; retry shortly",
     );
   state.billingCalls++;
+  const { signal: timeout, end } = startDeadline(10_000);
   try {
     let response: Response;
     try {
@@ -85,7 +87,7 @@ async function request(
           body: form,
           redirect: "manual",
           signal: AbortSignal.any([
-            AbortSignal.timeout(10_000),
+            timeout,
             ...(billingDeadline.getStore()
               ? [billingDeadline.getStore()!]
               : []),
@@ -131,6 +133,7 @@ async function request(
       "billing outcome unresolved; retry the same purchase",
     );
   } finally {
+    end();
     state.billingCalls--;
   }
 }
@@ -995,7 +998,9 @@ export async function reconcile(state: ServiceState) {
   ]) {
     if (state.draining) return;
     try {
-      await billingDeadline.run(AbortSignal.timeout(5000), () => phase(state));
+      await withDeadline(5000, (signal) =>
+        billingDeadline.run(signal, () => phase(state)),
+      );
     } catch (error) {
       logRetry(phase.name, error);
     }
@@ -1361,23 +1366,25 @@ export async function refreshRenewal(state: ServiceState, account: bigint) {
         "UPDATE subscriptions SET checked_at_ms=? WHERE stripe_subscription_id=?",
       )
       .run(state.clock(), row.stripe_subscription_id);
-    await billingDeadline.run(AbortSignal.timeout(10_000), async () => {
-      const current = await get(
-        state,
-        `subscriptions/${stripeId(row.stripe_subscription_id)}`,
-      );
-      if (typeof current.latest_invoice === "string")
-        await processEventInner(
+    await withDeadline(10_000, (signal) =>
+      billingDeadline.run(signal, async () => {
+        const current = await get(
           state,
-          reconciliationEvent(
-            state,
-            "invoice.paid",
-            stripeId(current.latest_invoice),
-          ),
-          false,
-          account,
+          `subscriptions/${stripeId(row.stripe_subscription_id)}`,
         );
-    });
+        if (typeof current.latest_invoice === "string")
+          await processEventInner(
+            state,
+            reconciliationEvent(
+              state,
+              "invoice.paid",
+              stripeId(current.latest_invoice),
+            ),
+            false,
+            account,
+          );
+      }),
+    );
   } catch (error) {
     // Refresh failure never invents allowance; admission reads the ledger.
     logRetry("renewal", error);

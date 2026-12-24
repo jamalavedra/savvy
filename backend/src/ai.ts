@@ -1,4 +1,5 @@
 import type { ServiceState } from "./state.js";
+import { startDeadline, withDeadline } from "./deadline.js";
 import { ApiError, readLimited } from "./errors.js";
 import { pauseSession } from "./sessions.js";
 import { noteError } from "./recent-errors.js";
@@ -47,10 +48,8 @@ export async function post(
   signal?: AbortSignal,
   beta?: string,
 ): Promise<Record<string, unknown>> {
-  const deadline = AbortSignal.any([
-    AbortSignal.timeout(path ? 10_000 : 120_000),
-    ...(signal ? [signal] : []),
-  ]);
+  const { signal: timeout, end } = startDeadline(path ? 10_000 : 120_000);
+  const deadline = AbortSignal.any([timeout, ...(signal ? [signal] : [])]);
   try {
     const response = await fetch(
       `${state.config.aiBaseUrl.replace(/\/$/, "")}/v1/messages${path}`,
@@ -119,6 +118,8 @@ export async function post(
       "provider_unavailable",
       "reasoning provider unreachable",
     );
+  } finally {
+    end();
   }
 }
 export async function checkInput(
@@ -247,15 +248,17 @@ export async function available(state: ServiceState) {
   if (!health.probe) {
     health.probe = (async () => {
       try {
-        await post(
-          state,
-          "",
-          {
-            model: state.config.aiModel,
-            max_tokens: 16,
-            messages: [{ role: "user", content: "Reply with OK." }],
-          },
-          AbortSignal.timeout(5000),
+        await withDeadline(5000, (signal) =>
+          post(
+            state,
+            "",
+            {
+              model: state.config.aiModel,
+              max_tokens: 16,
+              messages: [{ role: "user", content: "Reply with OK." }],
+            },
+            signal,
+          ),
         );
       } catch {
         health.blockedUntil = state.clock() + 30_000n;
