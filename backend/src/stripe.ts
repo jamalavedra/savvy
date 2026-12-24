@@ -33,7 +33,7 @@ export const RECHECK_MS = 3_600_000n;
 export const LAPSED_RECHECK_MS = 300_000n;
 
 export const billingDeadline = new AsyncLocalStorage<AbortSignal>();
-function checkDeadline() {
+export function checkDeadline() {
   billingDeadline.getStore()?.throwIfAborted();
 }
 
@@ -1329,8 +1329,7 @@ export async function reconcilePurchases(state: ServiceState) {
 
 interface StoredSubscription {
   stripe_subscription_id: string;
-  status: string;
-  cancel_at_period_end: bigint;
+  updated_at_ms: bigint;
 }
 
 /**
@@ -1342,7 +1341,7 @@ async function reconcileSubscriptions(state: ServiceState) {
   const now = state.clock();
   const subscriptions = state.db
     .prepare<[bigint, bigint, bigint], StoredSubscription>(
-      "SELECT stripe_subscription_id,status,cancel_at_period_end FROM subscriptions WHERE status NOT IN ('canceled','incomplete_expired') AND updated_at_ms<=CASE WHEN COALESCE(paid_through_ms,0)<=? THEN ? ELSE ? END ORDER BY checked_at_ms,id LIMIT 100",
+      "SELECT stripe_subscription_id,updated_at_ms FROM subscriptions WHERE status NOT IN ('canceled','incomplete_expired') AND updated_at_ms<=CASE WHEN COALESCE(paid_through_ms,0)<=? THEN ? ELSE ? END ORDER BY checked_at_ms,id LIMIT 100",
     )
     .all(now, now - LAPSED_RECHECK_MS, now - RECHECK_MS);
   for (const row of subscriptions) {
@@ -1382,13 +1381,14 @@ async function rereadSubscription(
   const invoiceRead =
     typeof invoice !== "string" ||
     (await apply("invoice", "invoice.paid", invoice));
-  const changed =
-    current.status !== stored.status ||
-    (current.cancel_at_period_end === true) !==
-      (stored.cancel_at_period_end !== 0n);
-  // Applying the status completes the read, so an unread invoice stays due.
-  if (invoiceRead || changed)
-    await apply("subscription", "customer.subscription.updated", subscription);
+  await apply("subscription", "customer.subscription.updated", subscription);
+  // Applying the status marks the read complete, which needs the invoice too.
+  if (!invoiceRead)
+    state.db
+      .prepare(
+        "UPDATE subscriptions SET updated_at_ms=? WHERE stripe_subscription_id=?",
+      )
+      .run(stored.updated_at_ms, subscription);
 }
 
 export async function refreshRenewal(state: ServiceState, account: bigint) {

@@ -18,6 +18,7 @@ import { CATALOG, recoverPrice, historical } from "./catalog.js";
 import { balance, accountSummary, insertGrant } from "./billing.js";
 import {
   acquireBilling,
+  bindCustomer,
   processEvent,
   reconcilePurchases,
   refreshRenewal,
@@ -156,6 +157,19 @@ function phaseLimit(t: TestContext, limit: number) {
     },
   );
   return phase;
+}
+
+/** Reconciles after `ms` and lists the subscriptions read, in order. */
+function subscriptionReads(h: Awaited<ReturnType<typeof fixture>>) {
+  return async (ms: bigint) => {
+    h.advance(ms);
+    const from = h.calls.length;
+    await reconcile(h.state);
+    const ids = h.calls
+      .slice(from)
+      .flatMap((call) => /^\/v1\/subscriptions\/(\w+)$/.exec(call)?.[1] ?? []);
+    return [...new Set(ids)];
+  };
 }
 
 function eventList(h: Awaited<ReturnType<typeof fixture>>) {
@@ -2463,37 +2477,67 @@ test("a re-read stays due until the invoice was read, and applies a changed stat
       "INSERT INTO subscriptions(account_id,stripe_subscription_id,price_id,status,paid_through_ms,updated_at_ms) VALUES(1,'sub_one','price_monthly','active',?,0)",
     )
     .run(h.state.clock() + 86_400_000n);
-  const reads = async (ms: bigint) => {
-    h.advance(ms);
-    const from = h.calls.length;
-    await reconcile(h.state);
-    return h.calls
-      .slice(from)
-      .filter((call) => /^\/v1\/subscriptions\/\w+$/.test(call))
-      .map((call) => call.replace("/v1/subscriptions/", ""));
-  };
+  const reads = subscriptionReads(h);
   await reads(0n);
   h.db
     .prepare("UPDATE organization_subscriptions SET paid_through_ms=?")
     .run(h.state.clock() + 86_400_000n);
   const paid = h.objects.get("/v1/invoices/in_org")!;
   h.objects.delete("/v1/invoices/in_org");
-  assert.deepEqual(
-    new Set(await reads(3_600_000n)),
-    new Set(["sub_one", "sub_org"]),
-  );
-  assert.deepEqual(
-    new Set(await reads(60_000n)),
-    new Set(["sub_one", "sub_org"]),
-  );
+  assert.deepEqual(await reads(3_600_000n), ["sub_one", "sub_org"]);
+  assert.deepEqual(await reads(60_000n), ["sub_one", "sub_org"]);
+  // Neither a changed status nor a member's own request reads the invoice.
   personal.status = "past_due";
-  await reads(60_000n);
+  assert.deepEqual(await reads(60_000n), ["sub_one", "sub_org"]);
   assert.deepEqual(h.db.prepare("SELECT status FROM subscriptions").get(), {
     status: "past_due",
   });
+  h.advance(6000n);
+  await refreshOrganizationForAccount(h.state, 1n);
+  assert.deepEqual(await reads(60_000n), ["sub_one", "sub_org"]);
   h.objects.set("/v1/invoices/in_org", paid);
-  assert.deepEqual(new Set(await reads(60_000n)), new Set(["sub_org"]));
-  assert.deepEqual(await reads(60_000n), [], "both reads are complete");
+  assert.deepEqual(await reads(60_000n), ["sub_one", "sub_org"]);
+  assert.deepEqual(await reads(60_000n), ["sub_one"], "the team is complete");
+  h.objects.set("/v1/invoices/in_one", invoice("sub_one"));
+  assert.deepEqual(await reads(60_000n), ["sub_one"]);
+  assert.deepEqual(await reads(60_000n), [], "both are complete");
+});
+
+test("teams with nothing to read or whose reads hang do not hold back a team that is due", async (t) => {
+  const h = await organizationFixture(t);
+  t.mock.method(console, "warn", () => {});
+  h.advance(1_700_000_000_000n);
+  h.objects.set("/v1/events", { data: [], has_more: false });
+  const team = h.db.prepare(
+    "INSERT INTO organizations(name,created_at_ms) VALUES('Fixture',0)",
+  );
+  const customers = Array.from({ length: 100 }, (_, i) => `cus_unpaid_${i}`);
+  h.db
+    .transaction(() => {
+      for (const customer of [...customers, "cus_gone1", "cus_gone2"]) {
+        const id = BigInt(team.run().lastInsertRowid);
+        bindCustomer(h.db, "organization", id, customer);
+      }
+    })
+    .immediate();
+  h.db
+    .prepare(
+      "INSERT INTO organization_subscriptions(organization_id,stripe_subscription_id,price_id,status,quantity_next,updated_at_ms) SELECT id,replace(stripe_customer_id,'cus','sub'),'price_monthly','active',5,0 FROM organizations WHERE stripe_customer_id LIKE 'cus_gone%'",
+    )
+    .run();
+  // A sweep has time for one read that hangs, and time passes between teams.
+  const phase = phaseLimit(t, 1);
+  h.setFetch(async (path) => {
+    if (path.includes("sub_gone")) phase.slowCall();
+    return h.objects.get(path);
+  });
+  const clock = h.state.clock;
+  let ticks = 0n;
+  t.mock.method(h.state, "clock", () => clock() + ticks++);
+  const reads = subscriptionReads(h);
+  assert.deepEqual(await reads(0n), ["sub_org", "sub_gone1"]);
+  assert.deepEqual(await reads(300_000n), ["sub_gone2"]);
+  assert.deepEqual(await reads(60_000n), ["sub_org", "sub_gone1"]);
 });
 
 test("an unusable invoice ID on one subscription does not hold back the others", async (t) => {

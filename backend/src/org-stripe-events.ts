@@ -22,6 +22,7 @@ import {
   RECHECK_MS,
   acquireBilling,
   billingDeadline,
+  checkDeadline,
   field,
   get,
   integer,
@@ -264,7 +265,7 @@ async function synchronizeSubscription(
       const now = state.clock();
       state.db
         .prepare(
-          "INSERT INTO organization_subscriptions(organization_id,stripe_subscription_id,stripe_item_id,price_id,status,quantity_next,cancel_at_period_end,updated_at_ms,checked_at_ms) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(organization_id) DO UPDATE SET stripe_item_id=excluded.stripe_item_id,status=excluded.status,quantity_next=excluded.quantity_next,cancel_at_period_end=excluded.cancel_at_period_end,updated_at_ms=excluded.updated_at_ms,checked_at_ms=excluded.checked_at_ms",
+          "INSERT INTO organization_subscriptions(organization_id,stripe_subscription_id,stripe_item_id,price_id,status,quantity_next,cancel_at_period_end,updated_at_ms) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(organization_id) DO UPDATE SET stripe_item_id=excluded.stripe_item_id,status=excluded.status,quantity_next=excluded.quantity_next,cancel_at_period_end=excluded.cancel_at_period_end,updated_at_ms=excluded.updated_at_ms",
         )
         .run(
           org,
@@ -274,7 +275,6 @@ async function synchronizeSubscription(
           String(current.status),
           details.quantity,
           current.cancel_at_period_end === true ? 1 : 0,
-          now,
           now,
         );
       if (ended) {
@@ -621,13 +621,19 @@ export async function refreshOrganizationLocked(
       await get(state, `invoices/${stripeId(current.latest_invoice)}`),
       current,
     );
+  // Stamped last, so a read that failed or was cut short stays due.
+  state.db
+    .prepare(
+      "UPDATE organization_subscriptions SET checked_at_ms=? WHERE organization_id=?",
+    )
+    .run(state.clock(), org);
 }
 /**
- * Selects teams `o` whose subscription `s` needs a read: a purchase or seat
- * change is unsettled, or the last read is too old. Binds the current time, the
- * oldest acceptable read once the paid time ran out, and the oldest otherwise.
+ * Selects teams `o` that need a read: a purchase or seat change is unsettled, or
+ * the last complete read of subscription `s` is too old. Binds the current time,
+ * the oldest acceptable read once the paid time ran out, and the oldest otherwise.
  */
-const NEEDS_READ = `(COALESCE(s.checked_at_ms,0)<=CASE WHEN s.status NOT IN ('canceled','incomplete_expired') AND COALESCE(s.paid_through_ms,0)<=? THEN ? ELSE ? END
+const NEEDS_READ = `((s.organization_id IS NOT NULL AND COALESCE(s.checked_at_ms,0)<=CASE WHEN s.status NOT IN ('canceled','incomplete_expired') AND COALESCE(s.paid_through_ms,0)<=? THEN ? ELSE ? END)
       OR EXISTS(SELECT 1 FROM organization_checkouts c WHERE c.organization_id=o.id AND c.state IN ('pending','payment_pending','unknown'))
       OR EXISTS(SELECT 1 FROM organization_quantity_changes q WHERE q.organization_id=o.id AND q.state IN ('pending','unknown')))`;
 
@@ -693,22 +699,24 @@ export async function reconcileOrganizationBilling(state: ServiceState) {
   const orgs = state.db
     .prepare<[bigint, bigint, bigint], { id: bigint }>(
       `SELECT o.id FROM organizations o LEFT JOIN organization_subscriptions s ON s.organization_id=o.id WHERE o.stripe_customer_id IS NOT NULL AND ${NEEDS_READ}
-    ORDER BY COALESCE(s.checked_at_ms,0),o.id LIMIT 100`,
+    ORDER BY COALESCE(s.updated_at_ms,0),o.id LIMIT 100`,
     )
     .all(now, now - LAPSED_RECHECK_MS, now - RECHECK_MS);
   for (const org of orgs) {
+    // Out of time: the teams not reached keep their place in the queue.
+    checkDeadline();
     let release: (() => void) | undefined;
     try {
       release = acquireBilling(state, `org:${org.id}`);
       await refreshOrganizationLocked(state, org.id);
     } catch {
       console.warn("organization billing reconciliation requires retry");
-      // Reading the subscription counts as a check; a later step still failed.
+      // It is still due, so queue it behind the teams that have waited longer.
       state.db
         .prepare(
-          "UPDATE organization_subscriptions SET checked_at_ms=min(checked_at_ms,?) WHERE organization_id=?",
+          "UPDATE organization_subscriptions SET updated_at_ms=? WHERE organization_id=?",
         )
-        .run(now - RECHECK_MS, org.id);
+        .run(state.clock(), org.id);
     } finally {
       release?.();
     }
