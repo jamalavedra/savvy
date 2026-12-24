@@ -440,11 +440,14 @@ export class ComposioSources {
           !response.ok ||
           !response.body ||
           Number(response.headers.get("content-length") ?? 0) > SOURCE_LIMIT
-        )
+        ) {
+          // The deadline ends with this call, so nothing else would close it.
+          await response.body?.cancel().catch(() => {});
           throw new ApiError(
             "provider_unavailable",
             "connected document download failed",
           );
+        }
         return readLimited(
           response,
           SOURCE_LIMIT,
