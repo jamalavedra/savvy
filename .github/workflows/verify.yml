@@ -4,10 +4,15 @@ on:
   push:
     branches: [main]
   pull_request:
+  # GitHub deletes a cache unused for 7 days, and a pull request can read only
+  # main's and its own. This keeps main's Rust caches alive between pushes.
+  schedule:
+    - cron: "23 5 * * 1,4"
   workflow_dispatch:
 
 concurrency:
-  group: verify-${{ github.ref }}
+  # The event keeps a scheduled run from cancelling a push that will deploy.
+  group: verify-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -74,8 +79,12 @@ jobs:
         with:
           packages: . backend www
 
+      # Only main saves. A pull request's copy is readable by that pull request
+      # alone, and it would count toward the same 10 GB limit as main's.
       - name: Rust cache
         uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Frontend tests
         run: pnpm test
@@ -129,6 +138,8 @@ jobs:
 
       - name: Rust cache
         uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Rust tests
         run: pnpm test:rust
@@ -192,6 +203,8 @@ jobs:
 
       - name: Rust cache
         uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build Windows preview installer
         shell: bash
@@ -227,6 +240,7 @@ jobs:
         uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: x86_64-unknown-linux-gnu
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Set up Node
         uses: ./.github/actions/setup-node
