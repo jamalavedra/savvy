@@ -327,6 +327,23 @@ function migrateSchema(db: Db) {
   }).immediate();
 }
 
+/**
+ * better-sqlite3 compiles on every `prepare`, and callers prepare where they
+ * query, so audio frames recompiled the same few statements.
+ */
+function reuseStatements(db: Database.Database) {
+  const prepare = db.prepare.bind(db);
+  const statements = new Map<string, Database.Statement>();
+  db.prepare = ((source: string) => {
+    let statement = statements.get(source);
+    if (!statement) {
+      statement = prepare(source);
+      statements.set(source, statement);
+    }
+    return statement;
+  }) as typeof db.prepare;
+}
+
 export function openServiceDatabase(path: string): Database.Database {
   const db = openPrivateDatabase(path);
   try {
@@ -337,6 +354,7 @@ export function openServiceDatabase(path: string): Database.Database {
     // The single writer owns its database; contention is an operational fault.
     db.pragma("busy_timeout = 50");
     migrateService(db);
+    reuseStatements(db);
     return db;
   } catch (error) {
     db.close();
