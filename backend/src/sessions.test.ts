@@ -884,6 +884,39 @@ test("an exhausted source ends the other source and quiet accounts leave no limi
   assert.equal(h.state.audioAdmissions.size, 0);
 });
 
+test("a new meeting clears old empty ones but keeps any the ledger refers to", (t) => {
+  const h = fixture(t);
+  const id = (n: number) =>
+    `00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
+  const end = (n: number) => {
+    const { lease_version: version } = requireSession(h.db, 1n, id(n));
+    lifecycle(h.state, 1n, id(n), "stop", version, 1n);
+  };
+  h.create(id(1));
+  end(1);
+  h.create(id(2));
+  // Revoked mid-meeting: its checkpoint settles nothing but leaves a ledger row.
+  h.db.prepare("UPDATE allowance_grants SET revoked=1").run();
+  for (let i = 0; i < 11; i++) {
+    onAudio(h.state, 1n, id(2), "microphone", 16_000, h.state.clock());
+    h.advance(500n);
+  }
+  h.db.prepare("UPDATE allowance_grants SET revoked=0").run();
+  end(2);
+  const { settled_ms, reserved_ms } = requireSession(h.db, 1n, id(2));
+  assert.deepEqual([settled_ms, reserved_ms], [0n, 0n]);
+  h.advance(86_400_001n);
+  h.create(id(3));
+  assert.deepEqual(
+    h.db
+      .prepare(
+        "SELECT local_session_id AS id FROM managed_sessions ORDER BY id",
+      )
+      .all(),
+    [{ id: id(2) }, { id: id(3) }],
+  );
+});
+
 test("pause and stop right after a one-second frame bill the forwarded second", (t) => {
   for (const action of ["pause", "stop"] as const) {
     const h = fixture(t);

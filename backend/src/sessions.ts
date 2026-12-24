@@ -278,9 +278,10 @@ export function createSession(
   }
   const funding = resolveFundingContext(db, account, choice, now);
   reserveAttempt(db, account, "session", now, 3_600_000n, 120n);
+  // A session's usage keys start with its row id, so their index answers this.
   db.prepare(
-    "DELETE FROM managed_sessions WHERE account_id=? AND state='stopped' AND settled_ms=0 AND reserved_ms=0 AND updated_at_ms<? AND NOT EXISTS(SELECT 1 FROM session_reservations WHERE session_id=managed_sessions.id) AND NOT EXISTS(SELECT 1 FROM usage_events WHERE account_id=? AND session_id=managed_sessions.local_session_id)",
-  ).run(account, now - 86_400_000n, account);
+    "DELETE FROM managed_sessions WHERE account_id=? AND state='stopped' AND settled_ms=0 AND reserved_ms=0 AND updated_at_ms<? AND NOT EXISTS(SELECT 1 FROM session_reservations WHERE session_id=managed_sessions.id) AND NOT EXISTS(SELECT 1 FROM usage_events WHERE operation_key>='session:'||managed_sessions.id||':' AND operation_key<'session:'||managed_sessions.id||';')",
+  ).run(account, now - 86_400_000n);
   const empty = db
     .prepare<[bigint], { n: bigint }>(
       "SELECT count(*) AS n FROM managed_sessions WHERE account_id=? AND settled_ms=0",

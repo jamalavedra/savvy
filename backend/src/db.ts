@@ -13,7 +13,7 @@ import {
 
 import { resolve, dirname, basename, join } from "node:path";
 import { LIFECYCLES, PAUSE_REASONS } from "./transition.js";
-import { SCHEMA } from "./service-schema.js";
+import { INDEXES, SCHEMA } from "./service-schema.js";
 
 /** Columns whose values the schema restricts, as [table, column, values]. */
 const CONSTRAINED_COLUMNS: [string, string, readonly string[]][] = [
@@ -301,6 +301,7 @@ function migrateSchema(db: Db) {
         db.exec(`ALTER TABLE ${table} ADD COLUMN ${field} ${definition}`);
     }
     addLifecycleConstraints(db);
+    db.exec(INDEXES);
     db.exec(`
       INSERT OR IGNORE INTO stripe_customers(stripe_customer_id,owner_kind,owner_id)
         SELECT stripe_customer_id,'account',id FROM accounts WHERE stripe_customer_id IS NOT NULL;

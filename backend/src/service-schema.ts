@@ -232,3 +232,29 @@ CREATE TABLE IF NOT EXISTS service_capabilities (
     key TEXT PRIMARY KEY, value TEXT NOT NULL, set_at_ms INTEGER NOT NULL
 );
 `;
+
+/**
+ * Queries that run per checkpoint, per request or per boot must not scan a table
+ * that grows with use; an idle Durable Object boots every minute. The partial
+ * indexes hold only the few rows those queries want. Created after the column
+ * and table migrations they depend on.
+ */
+export const INDEXES = `CREATE INDEX IF NOT EXISTS allowance_grants_account ON allowance_grants(account_id);
+CREATE INDEX IF NOT EXISTS allowance_grants_seat_period
+    ON allowance_grants(seat_period_id) WHERE seat_period_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS allowance_grants_unmetered
+    ON allowance_grants(kind) WHERE kind='unmetered';
+CREATE INDEX IF NOT EXISTS subscriptions_account ON subscriptions(account_id);
+CREATE INDEX IF NOT EXISTS managed_sessions_active
+    ON managed_sessions(state) WHERE state='active';
+CREATE INDEX IF NOT EXISTS provider_requests_pending
+    ON provider_requests(state) WHERE state='pending';
+CREATE INDEX IF NOT EXISTS provider_requests_recent
+    ON provider_requests(account_id,created_at_ms);
+CREATE INDEX IF NOT EXISTS subscriptions_live
+    ON subscriptions(checked_at_ms) WHERE status NOT IN ('canceled','incomplete_expired');
+CREATE INDEX IF NOT EXISTS checkouts_open
+    ON checkouts(checked_at_ms) WHERE state IN ('pending','payment_pending');
+CREATE INDEX IF NOT EXISTS billing_events_pending
+    ON billing_events(status) WHERE status='pending';
+`;
