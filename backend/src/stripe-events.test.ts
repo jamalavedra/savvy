@@ -231,6 +231,11 @@ test("an interrupted sweep resumes at its page and still finds events created me
   h.advance(60_000n);
   assert.equal((await stripe.sweep()).length, 1);
   assert.ok(stripe.known("evt_meanwhile"));
+  // Stripe forgets events after 30 days, so an old bookmark cannot be resumed.
+  h.db
+    .prepare("UPDATE billing_sync SET cursor='evt_500',started_ms=?")
+    .run(h.state.clock() - 86_400_000n);
+  assert.ok(!(await stripe.sweep())[0]!.includes("starting_after"));
   // An earlier release leaves a cursor without the time its sweep began.
   h.db.prepare("UPDATE billing_sync SET cursor='evt_500',swept_ms=NULL").run();
   assert.equal((await stripe.sweep())[0], "/v1/events?limit=100");
@@ -2431,6 +2436,56 @@ test("reconciliation retries a durable quantity intent with its original key and
       .get()!.n,
     5n,
   );
+});
+
+test("a re-read stays due until the invoice was read, and applies a changed status meanwhile", async (t) => {
+  const h = await organizationFixture(t);
+  t.mock.method(console, "warn", () => {});
+  h.advance(1_700_000_000_000n);
+  h.objects.set("/v1/events", { data: [], has_more: false });
+  const personal = {
+    customer: "cus_test",
+    status: "active",
+    latest_invoice: "in_one",
+    items: { data: [{ price: "price_monthly" }] },
+  };
+  h.objects.set("/v1/subscriptions/sub_one", personal);
+  h.db
+    .prepare(
+      "INSERT INTO subscriptions(account_id,stripe_subscription_id,price_id,status,paid_through_ms,updated_at_ms) VALUES(1,'sub_one','price_monthly','active',?,0)",
+    )
+    .run(h.state.clock() + 86_400_000n);
+  const reads = async (ms: bigint) => {
+    h.advance(ms);
+    const from = h.calls.length;
+    await reconcile(h.state);
+    return h.calls
+      .slice(from)
+      .filter((call) => /^\/v1\/subscriptions\/\w+$/.test(call))
+      .map((call) => call.replace("/v1/subscriptions/", ""));
+  };
+  await reads(0n);
+  h.db
+    .prepare("UPDATE organization_subscriptions SET paid_through_ms=?")
+    .run(h.state.clock() + 86_400_000n);
+  const paid = h.objects.get("/v1/invoices/in_org")!;
+  h.objects.delete("/v1/invoices/in_org");
+  assert.deepEqual(
+    new Set(await reads(3_600_000n)),
+    new Set(["sub_one", "sub_org"]),
+  );
+  assert.deepEqual(
+    new Set(await reads(60_000n)),
+    new Set(["sub_one", "sub_org"]),
+  );
+  personal.status = "past_due";
+  await reads(60_000n);
+  assert.deepEqual(h.db.prepare("SELECT status FROM subscriptions").get(), {
+    status: "past_due",
+  });
+  h.objects.set("/v1/invoices/in_org", paid);
+  assert.deepEqual(new Set(await reads(60_000n)), new Set(["sub_org"]));
+  assert.deepEqual(await reads(60_000n), [], "both reads are complete");
 });
 
 test("a team is re-read hourly, but every minute while a purchase or seat change is unsettled", async (t) => {

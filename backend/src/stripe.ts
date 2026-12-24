@@ -1056,9 +1056,12 @@ async function reconcileEvents(state: ServiceState) {
       }
     >("SELECT cursor,started_ms,swept_ms FROM billing_sync WHERE id=1")
     .get()!;
-  // An earlier release saves a cursor without its start, so begin again.
-  let cursor = sync.started_ms === null ? null : sync.cursor;
-  const started = cursor === null ? state.clock() : sync.started_ms!;
+  const now = state.clock();
+  // Begin again when the start is unknown, as an earlier release leaves it, or a
+  // day old: Stripe rejects a cursor once it has dropped that event.
+  const resumable = sync.started_ms !== null && now - sync.started_ms < DAY_MS;
+  let cursor = resumable ? sync.cursor : null;
+  const started = cursor === null ? now : sync.started_ms!;
   const swept = sync.swept_ms;
   const since =
     swept !== null && swept / DAY_MS === started / DAY_MS
@@ -1091,30 +1094,44 @@ async function reconcileEvents(state: ServiceState) {
   }
 }
 
+interface ListedEvent {
+  event: StripeObject;
+  id: string;
+  kind: string;
+  object: string;
+  rejected: boolean;
+}
+
+/** Reads one listed event, or nothing when it has no identity to record. */
+function listedEvent(value: unknown): ListedEvent | undefined {
+  let event: StripeObject, id: string;
+  try {
+    event = stripeObject(value);
+    id = stripeId(event.id);
+  } catch (error) {
+    logRetry("event without usable identity", error);
+    return undefined;
+  }
+  const kind = typeof event.type === "string" ? event.type : "invalid";
+  try {
+    if (kind !== event.type)
+      throw new ApiError("invalid_request", "missing event type");
+    const object = eventObjectId(event, kind);
+    return { event, id, kind, object, rejected: false };
+  } catch (error) {
+    logRetry("rejected event envelope", error);
+    return { event, id, kind, object: "", rejected: true };
+  }
+}
+
 /** Records and processes one page, returning the last usable event ID on it. */
 async function recordEvents(state: ServiceState, page: unknown[]) {
   let last: string | undefined;
   for (const value of page) {
     checkDeadline();
-    let event: StripeObject, id: string;
-    try {
-      event = stripeObject(value);
-      id = stripeId(event.id);
-    } catch (error) {
-      logRetry("event without usable identity", error);
-      continue;
-    }
-    const kind = typeof event.type === "string" ? event.type : "invalid";
-    let object = "",
-      rejected = false;
-    try {
-      if (typeof event.type !== "string")
-        throw new ApiError("invalid_request", "missing event type");
-      object = eventObjectId(event, kind);
-    } catch (error) {
-      rejected = true;
-      logRetry("rejected event envelope", error);
-    }
+    const listed = listedEvent(value);
+    if (!listed) continue;
+    const { event, id, kind, object, rejected } = listed;
     const { changes } = state.db
       .prepare(
         "INSERT OR IGNORE INTO billing_events(stripe_event_id,event_type,status,related_ids,created_at_ms) VALUES(?,?,?,?,?)",
@@ -1310,6 +1327,12 @@ export async function reconcilePurchases(state: ServiceState) {
   }
 }
 
+interface StoredSubscription {
+  stripe_subscription_id: string;
+  status: string;
+  cancel_at_period_end: bigint;
+}
+
 /**
  * Re-reads subscriptions whose status was last applied too long ago. That is
  * `updated_at_ms`: a failed read, or an account read that only looked for a
@@ -1318,54 +1341,54 @@ export async function reconcilePurchases(state: ServiceState) {
 async function reconcileSubscriptions(state: ServiceState) {
   const now = state.clock();
   const subscriptions = state.db
-    .prepare<[bigint, bigint, bigint], { stripe_subscription_id: string }>(
-      "SELECT stripe_subscription_id FROM subscriptions WHERE status NOT IN ('canceled','incomplete_expired') AND updated_at_ms<=CASE WHEN COALESCE(paid_through_ms,0)<=? THEN ? ELSE ? END ORDER BY checked_at_ms,id LIMIT 100",
+    .prepare<[bigint, bigint, bigint], StoredSubscription>(
+      "SELECT stripe_subscription_id,status,cancel_at_period_end FROM subscriptions WHERE status NOT IN ('canceled','incomplete_expired') AND updated_at_ms<=CASE WHEN COALESCE(paid_through_ms,0)<=? THEN ? ELSE ? END ORDER BY checked_at_ms,id LIMIT 100",
     )
     .all(now, now - LAPSED_RECHECK_MS, now - RECHECK_MS);
   for (const row of subscriptions) {
     checkDeadline();
-    const subscription = stripeId(row.stripe_subscription_id);
-    state.db
-      .prepare(
-        "UPDATE subscriptions SET checked_at_ms=? WHERE stripe_subscription_id=?",
-      )
-      .run(state.clock(), subscription);
-    let current: StripeObject;
-    try {
-      current = await get(state, `subscriptions/${subscription}`);
-    } catch (error) {
-      logRetry("reconciliation", error);
-      continue;
-    }
-    if (typeof current.latest_invoice === "string") {
-      try {
-        await processEventInner(
-          state,
-          reconciliationEvent(
-            state,
-            "invoice.paid",
-            stripeId(current.latest_invoice),
-          ),
-          false,
-        );
-      } catch (error) {
-        logRetry("invoice", error);
-      }
-    }
-    try {
-      await processEventInner(
-        state,
-        reconciliationEvent(
-          state,
-          "customer.subscription.updated",
-          subscription,
-        ),
-        false,
-      );
-    } catch (error) {
-      logRetry("subscription", error);
-    }
+    await rereadSubscription(state, row);
   }
+}
+
+async function rereadSubscription(
+  state: ServiceState,
+  stored: StoredSubscription,
+) {
+  const subscription = stripeId(stored.stripe_subscription_id);
+  state.db
+    .prepare(
+      "UPDATE subscriptions SET checked_at_ms=? WHERE stripe_subscription_id=?",
+    )
+    .run(state.clock(), subscription);
+  const apply = async (phase: string, type: string, id: string) => {
+    try {
+      const event = reconciliationEvent(state, type, id);
+      await processEventInner(state, event, false);
+      return true;
+    } catch (error) {
+      logRetry(phase, error);
+      return false;
+    }
+  };
+  let current: StripeObject;
+  try {
+    current = await get(state, `subscriptions/${subscription}`);
+  } catch (error) {
+    logRetry("reconciliation", error);
+    return;
+  }
+  const invoice = current.latest_invoice;
+  const invoiceRead =
+    typeof invoice !== "string" ||
+    (await apply("invoice", "invoice.paid", stripeId(invoice)));
+  const changed =
+    current.status !== stored.status ||
+    (current.cancel_at_period_end === true) !==
+      (stored.cancel_at_period_end !== 0n);
+  // Applying the status completes the read, so an unread invoice stays due.
+  if (invoiceRead || changed)
+    await apply("subscription", "customer.subscription.updated", subscription);
 }
 
 export async function refreshRenewal(state: ServiceState, account: bigint) {

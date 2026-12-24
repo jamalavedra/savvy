@@ -703,6 +703,12 @@ export async function reconcileOrganizationBilling(state: ServiceState) {
       await refreshOrganizationLocked(state, org.id);
     } catch {
       console.warn("organization billing reconciliation requires retry");
+      // Reading the subscription counts as a check; a later step still failed.
+      state.db
+        .prepare(
+          "UPDATE organization_subscriptions SET checked_at_ms=min(checked_at_ms,?) WHERE organization_id=?",
+        )
+        .run(now - RECHECK_MS, org.id);
     } finally {
       release?.();
     }
