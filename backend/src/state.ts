@@ -1,7 +1,7 @@
 import type { Config } from "./config.js";
 import type { Db } from "./db.js";
 import type { Authorizer } from "./authorize.js";
-import type { LiveSession } from "./sessions.js";
+import type { AudioAdmission, LiveSession } from "./sessions.js";
 import { ApiError } from "./errors.js";
 
 import { assertFundingCapability } from "./capability.js";
@@ -28,6 +28,8 @@ export class ServiceState {
   readonly billingInFlight = new Set<string>();
   billingCalls = 0;
   readonly sessions = new Map<bigint, LiveSession>();
+  /** Audio rate limits by account. They span a second, so a restart may forget them. */
+  readonly audioAdmissions = new Map<bigint, AudioAdmission>();
   readonly cancellations = new Map<
     bigint,
     Map<

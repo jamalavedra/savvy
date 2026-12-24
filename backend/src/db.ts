@@ -13,7 +13,7 @@ import {
 
 import { resolve, dirname, basename, join } from "node:path";
 import { LIFECYCLES, PAUSE_REASONS } from "./transition.js";
-import { SCHEMA } from "./service-schema.js";
+import { INDEXES, SCHEMA } from "./service-schema.js";
 
 /** Columns whose values the schema restricts, as [table, column, values]. */
 const CONSTRAINED_COLUMNS: [string, string, readonly string[]][] = [
@@ -292,6 +292,8 @@ function migrateSchema(db: Db) {
       ["subscriptions", "checked_at_ms", "INTEGER NOT NULL DEFAULT 0"],
       ["reversals", "refunded", "INTEGER NOT NULL DEFAULT 0"],
       ["reversals", "disputed", "INTEGER NOT NULL DEFAULT 0"],
+      ["billing_sync", "started_ms", "INTEGER"],
+      ["billing_sync", "swept_ms", "INTEGER"],
     ];
     for (const [table, field, definition] of columns) {
       const exists = db
@@ -301,6 +303,7 @@ function migrateSchema(db: Db) {
         db.exec(`ALTER TABLE ${table} ADD COLUMN ${field} ${definition}`);
     }
     addLifecycleConstraints(db);
+    db.exec(INDEXES);
     db.exec(`
       INSERT OR IGNORE INTO stripe_customers(stripe_customer_id,owner_kind,owner_id)
         SELECT stripe_customer_id,'account',id FROM accounts WHERE stripe_customer_id IS NOT NULL;
@@ -324,6 +327,23 @@ function migrateSchema(db: Db) {
   }).immediate();
 }
 
+/**
+ * better-sqlite3 compiles on every `prepare`, and callers prepare where they
+ * query, so audio frames recompiled the same few statements.
+ */
+function reuseStatements(db: Database.Database) {
+  const prepare = db.prepare.bind(db);
+  const statements = new Map<string, Database.Statement>();
+  db.prepare = ((source: string) => {
+    let statement = statements.get(source);
+    if (!statement) {
+      statement = prepare(source);
+      statements.set(source, statement);
+    }
+    return statement;
+  }) as typeof db.prepare;
+}
+
 export function openServiceDatabase(path: string): Database.Database {
   const db = openPrivateDatabase(path);
   try {
@@ -334,6 +354,7 @@ export function openServiceDatabase(path: string): Database.Database {
     // The single writer owns its database; contention is an operational fault.
     db.pragma("busy_timeout = 50");
     migrateService(db);
+    reuseStatements(db);
     return db;
   } catch (error) {
     db.close();

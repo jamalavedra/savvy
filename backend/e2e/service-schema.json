@@ -276,6 +276,45 @@
     ],
     "indexes": [
       {
+        "name": "allowance_grants_unmetered",
+        "unique": 0,
+        "origin": "c",
+        "partial": 1,
+        "columns": [
+          {
+            "seqno": 0,
+            "cid": 3,
+            "name": "kind"
+          }
+        ]
+      },
+      {
+        "name": "allowance_grants_seat_period",
+        "unique": 0,
+        "origin": "c",
+        "partial": 1,
+        "columns": [
+          {
+            "seqno": 0,
+            "cid": 15,
+            "name": "seat_period_id"
+          }
+        ]
+      },
+      {
+        "name": "allowance_grants_account",
+        "unique": 0,
+        "origin": "c",
+        "partial": 0,
+        "columns": [
+          {
+            "seqno": 0,
+            "cid": 1,
+            "name": "account_id"
+          }
+        ]
+      },
+      {
         "name": "sqlite_autoindex_allowance_grants_1",
         "unique": 1,
         "origin": "u",
@@ -493,6 +532,19 @@
     "foreignKeys": [],
     "indexes": [
       {
+        "name": "billing_events_pending",
+        "unique": 0,
+        "origin": "c",
+        "partial": 1,
+        "columns": [
+          {
+            "seqno": 0,
+            "cid": 3,
+            "name": "status"
+          }
+        ]
+      },
+      {
         "name": "sqlite_autoindex_billing_events_1",
         "unique": 1,
         "origin": "u",
@@ -522,6 +574,22 @@
         "cid": 1,
         "name": "cursor",
         "type": "TEXT",
+        "notnull": 0,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 2,
+        "name": "started_ms",
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 3,
+        "name": "swept_ms",
+        "type": "INTEGER",
         "notnull": 0,
         "dflt_value": null,
         "pk": 0
@@ -741,6 +809,19 @@
       }
     ],
     "indexes": [
+      {
+        "name": "checkouts_open",
+        "unique": 0,
+        "origin": "c",
+        "partial": 1,
+        "columns": [
+          {
+            "seqno": 0,
+            "cid": 10,
+            "name": "checked_at_ms"
+          }
+        ]
+      },
       {
         "name": "sqlite_autoindex_checkouts_2",
         "unique": 1,
@@ -985,6 +1066,19 @@
       }
     ],
     "indexes": [
+      {
+        "name": "managed_sessions_active",
+        "unique": 0,
+        "origin": "c",
+        "partial": 1,
+        "columns": [
+          {
+            "seqno": 0,
+            "cid": 3,
+            "name": "state"
+          }
+        ]
+      },
       {
         "name": "sqlite_autoindex_managed_sessions_1",
         "unique": 1,
@@ -2060,6 +2154,37 @@
     ],
     "indexes": [
       {
+        "name": "provider_requests_recent",
+        "unique": 0,
+        "origin": "c",
+        "partial": 0,
+        "columns": [
+          {
+            "seqno": 0,
+            "cid": 1,
+            "name": "account_id"
+          },
+          {
+            "seqno": 1,
+            "cid": 11,
+            "name": "created_at_ms"
+          }
+        ]
+      },
+      {
+        "name": "provider_requests_pending",
+        "unique": 0,
+        "origin": "c",
+        "partial": 1,
+        "columns": [
+          {
+            "seqno": 0,
+            "cid": 4,
+            "name": "state"
+          }
+        ]
+      },
+      {
         "name": "sqlite_autoindex_provider_requests_1",
         "unique": 1,
         "origin": "u",
@@ -2850,6 +2975,32 @@
       }
     ],
     "indexes": [
+      {
+        "name": "subscriptions_live",
+        "unique": 0,
+        "origin": "c",
+        "partial": 1,
+        "columns": [
+          {
+            "seqno": 0,
+            "cid": 8,
+            "name": "checked_at_ms"
+          }
+        ]
+      },
+      {
+        "name": "subscriptions_account",
+        "unique": 0,
+        "origin": "c",
+        "partial": 0,
+        "columns": [
+          {
+            "seqno": 0,
+            "cid": 1,
+            "name": "account_id"
+          }
+        ]
+      },
       {
         "name": "sqlite_autoindex_subscriptions_1",
         "unique": 1,

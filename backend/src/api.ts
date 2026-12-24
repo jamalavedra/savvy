@@ -429,7 +429,7 @@ export async function managedRequest(
     }
     if (path === "/readyz" && req.method === "GET") {
       state.requireAdmission();
-      state.db.prepare("SELECT COUNT(*) FROM accounts").get();
+      state.db.prepare("SELECT 1 FROM accounts LIMIT 1").get();
       res.writeHead(204).end();
       return;
     }

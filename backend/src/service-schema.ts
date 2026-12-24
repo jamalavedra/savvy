@@ -1,4 +1,5 @@
-export const SCHEMA = `CREATE TABLE IF NOT EXISTS audio_pacing (
+export const SCHEMA = `-- Unused: the previous release still writes it. Drop it once that release is retired.
+        CREATE TABLE IF NOT EXISTS audio_pacing (
             account_id INTEGER NOT NULL REFERENCES accounts(id), source TEXT NOT NULL,
             debt INTEGER NOT NULL, updated_ms INTEGER NOT NULL, PRIMARY KEY(account_id,source)
         );
@@ -125,7 +126,7 @@ export const SCHEMA = `CREATE TABLE IF NOT EXISTS audio_pacing (
         );
         CREATE TABLE IF NOT EXISTS stripe_payments (payment_id TEXT PRIMARY KEY, invoice_id TEXT NOT NULL, account_id INTEGER NOT NULL REFERENCES accounts(id));
         CREATE TABLE IF NOT EXISTS reversals (origin TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id), refunded INTEGER NOT NULL DEFAULT 0, disputed INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS billing_sync (id INTEGER PRIMARY KEY CHECK(id=1), cursor TEXT);
+        CREATE TABLE IF NOT EXISTS billing_sync (id INTEGER PRIMARY KEY CHECK(id=1), cursor TEXT, started_ms INTEGER, swept_ms INTEGER);
         INSERT OR IGNORE INTO billing_sync(id) VALUES(1);
         CREATE TABLE IF NOT EXISTS billing_events (
             id INTEGER PRIMARY KEY,
@@ -230,4 +231,30 @@ CREATE TABLE IF NOT EXISTS stripe_customers (
 CREATE TABLE IF NOT EXISTS service_capabilities (
     key TEXT PRIMARY KEY, value TEXT NOT NULL, set_at_ms INTEGER NOT NULL
 );
+`;
+
+/**
+ * Queries that run per checkpoint, per request or per boot must not scan a table
+ * that grows with use; an idle Durable Object boots every minute. The partial
+ * indexes hold only the few rows those queries want. Created after the column
+ * and table migrations they depend on.
+ */
+export const INDEXES = `CREATE INDEX IF NOT EXISTS allowance_grants_account ON allowance_grants(account_id);
+CREATE INDEX IF NOT EXISTS allowance_grants_seat_period
+    ON allowance_grants(seat_period_id) WHERE seat_period_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS allowance_grants_unmetered
+    ON allowance_grants(kind) WHERE kind='unmetered';
+CREATE INDEX IF NOT EXISTS subscriptions_account ON subscriptions(account_id);
+CREATE INDEX IF NOT EXISTS managed_sessions_active
+    ON managed_sessions(state) WHERE state='active';
+CREATE INDEX IF NOT EXISTS provider_requests_pending
+    ON provider_requests(state) WHERE state='pending';
+CREATE INDEX IF NOT EXISTS provider_requests_recent
+    ON provider_requests(account_id,created_at_ms);
+CREATE INDEX IF NOT EXISTS subscriptions_live
+    ON subscriptions(checked_at_ms) WHERE status NOT IN ('canceled','incomplete_expired');
+CREATE INDEX IF NOT EXISTS checkouts_open
+    ON checkouts(checked_at_ms) WHERE state IN ('pending','payment_pending');
+CREATE INDEX IF NOT EXISTS billing_events_pending
+    ON billing_events(status) WHERE status='pending';
 `;

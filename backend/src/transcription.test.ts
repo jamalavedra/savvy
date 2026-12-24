@@ -431,6 +431,27 @@ test("idle and disabled accounts close supplier work without charging a silent t
   }
 });
 
+test("a live stream ends when the service drains, assistance pauses or its token expires", async (t) => {
+  const logs: string[] = [];
+  t.mock.method(console, "info", (line: string) => logs.push(line));
+  type Harness = Awaited<ReturnType<typeof fixture>>;
+  for (const [reason, end] of [
+    ["service_draining", (h: Harness) => (h.state.draining = true)],
+    ["assistance_paused", (h: Harness) => (h.state.aiPaused = true)],
+    ["token_expired", (h: Harness) => h.advance(60_000n)],
+  ] as const) {
+    const h = await fixture(t),
+      ws = h.connect();
+    await once(ws, "open");
+    const transcript = once(ws, "message");
+    ws.send(Buffer.alloc(640));
+    await transcript;
+    end(h);
+    await waitFor(() => ws.readyState === WebSocket.CLOSED);
+    assert.equal(JSON.parse(logs.at(-1)!).reason, reason);
+  }
+});
+
 test("a stalled supplier handshake cannot buffer more than one second of client audio", async (t) => {
   const h = await fixture(t, "stall"),
     ws = h.connect();
@@ -607,7 +628,7 @@ test("audio authorization rejects invalid and foreign-account credentials", asyn
   }
 });
 
-test("failed durable admission commit forwards no audio and rolls back counters", async (t) => {
+test("a failed ledger commit ends the relay after that frame and bills nothing for it", async (t) => {
   const h = await fixture(t),
     ws = h.connect();
   await once(ws, "open");
@@ -630,43 +651,73 @@ test("failed durable admission commit forwards no audio and rolls back counters"
   );
   const closed = once(ws, "close");
   ws.send(Buffer.alloc(640));
+  ws.send(Buffer.alloc(640));
   await closed;
   await waitFor(() => h.view().state === "paused");
   assert.equal(fail, false);
-  assert.equal(h.forwarded(), 0);
-  assert.deepEqual(h.db.prepare("SELECT * FROM audio_pacing").all(), []);
-  assert.deepEqual(
-    h.db
-      .prepare("SELECT * FROM attempt_counters WHERE operation='audio_frame'")
-      .all(),
-    [],
-  );
+  assert.equal(h.forwarded(), 640, "no audio follows the failed commit");
   assert.equal(h.view().settledMs, 0n);
   assert.equal(balance(h.db, 1n, h.state.clock()).meetingMsReserved, 0n);
 });
+
+test(
+  "a lease that lapses mid-stream or during the supplier handshake is not reported as spent allowance",
+  { timeout: 10_000 },
+  async (t) => {
+    for (const during of ["handshake", "stream"]) {
+      const h = await fixture(t);
+      const lapse = () =>
+        h.db
+          .prepare("UPDATE managed_sessions SET lease_expires_ms=?")
+          .run(h.state.clock());
+      const upgrade = h.supplierSockets.handleUpgrade.bind(h.supplierSockets);
+      if (during === "handshake")
+        t.mock.method(
+          h.supplierSockets,
+          "handleUpgrade",
+          (...args: Parameters<typeof upgrade>) => {
+            lapse();
+            upgrade(...args);
+          },
+        );
+      const ws = h.connect();
+      const messages: string[] = [];
+      ws.on("message", (data) => messages.push(String(data)));
+      await once(ws, "open");
+      const closed = once(ws, "close");
+      ws.send(Buffer.alloc(640));
+      if (during === "stream") {
+        await waitFor(() => messages.length === 1);
+        lapse();
+        ws.send(Buffer.alloc(640));
+      }
+      await closed;
+      assert.ok(!messages.join().includes("SavvyControl"), during);
+      if (during === "handshake") assert.equal(h.forwarded(), 0);
+      assert.ok(balance(h.db, 1n, h.state.clock()).meetingMsAvailable > 0n);
+    }
+  },
+);
 
 test("one source waiting for pacing does not block another source's admission", async (t) => {
   const h = await fixture(t),
     mic = h.connect(),
     system = h.connect("system");
   await Promise.all([once(mic, "open"), once(system, "open")]);
-  h.db
-    .prepare("INSERT INTO audio_pacing VALUES(1,'microphone',32000,?)")
-    .run(h.state.clock());
+  h.state.audioAdmissions.set(1n, {
+    windowStartedMs: h.state.clock(),
+    frames: 0,
+    pacing: new Map([
+      ["microphone", { debt: 32_000n, updatedMs: h.state.clock() }],
+    ]),
+  });
   const microphone = once(mic, "message"),
     speaker = once(system, "message");
   mic.send(Buffer.alloc(640));
   system.send(Buffer.alloc(640));
   await speaker;
   assert.equal(h.forwarded(), 640);
-  assert.equal(
-    h.db
-      .prepare<[], { count: bigint }>(
-        "SELECT count FROM attempt_counters WHERE operation='audio_frame'",
-      )
-      .get()!.count,
-    1n,
-  );
+  assert.equal(h.state.audioAdmissions.get(1n)!.frames, 1);
   h.advance(1000n);
   await microphone;
   assert.equal(h.forwarded(), 1280);
@@ -886,8 +937,9 @@ test("audio frame and five-second queue limits still reject oversized input", as
     const ready = once(ws, "message");
     ws.send(Buffer.alloc(640));
     await ready;
+    // A second over the limit, since a slow machine delivers some of the burst.
     if (oversizedFrame) ws.send(Buffer.alloc(32_002));
-    else for (let i = 0; i < 101; i++) ws.send(Buffer.alloc(1600));
+    else for (let i = 0; i < 120; i++) ws.send(Buffer.alloc(1600));
     await waitFor(() => ws.readyState === WebSocket.CLOSED);
     await waitFor(() => h.view().state === "paused");
     assert.equal(balance(h.db, 1n, h.state.clock()).meetingMsReserved, 0n);

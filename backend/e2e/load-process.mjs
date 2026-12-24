@@ -9,6 +9,7 @@ process.on("message", (message) => {
 });
 const delay = monitorEventLoopDelay({ resolution: 10 });
 delay.enable();
+const booted = process.cpuUsage();
 const sessions = new Map();
 const originalSet = state.sessions.set.bind(state.sessions);
 state.sessions.set = (id, live) => {
@@ -42,11 +43,14 @@ state.sessions.set = (id, live) => {
 };
 process.on("exit", () => {
   delay.disable();
+  const cpu = process.cpuUsage(booted);
   writeFileSync(
     process.env.SAVVY_LOAD_METRICS,
     JSON.stringify(
       {
         eventLoopP99Ms: delay.percentile(99) / 1e6,
+        cpuMs: (cpu.user + cpu.system) / 1000,
+        maxRssBytes: process.resourceUsage().maxRSS * 1024,
         sessions: [...sessions].map(([id, value]) => ({
           id: Number(id),
           unionMs: Number(value.union),

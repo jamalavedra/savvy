@@ -12,7 +12,11 @@
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
-    "run_worker_first": true,
+    // Hashed bundles skip the Worker and the object, cached by public/_headers.
+    // A path with no file still reaches the Worker, so a missing bundle is an
+    // uncached 404 (a "!/assets/*" rule would cache it for a year), and
+    // index.html is served only with the page headers.
+    "run_worker_first": ["/index.html", "/v1/*", "/api/*"],
     "html_handling": "none",
   },
   "durable_objects": {

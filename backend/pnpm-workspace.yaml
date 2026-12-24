@@ -4,4 +4,5 @@ allowBuilds:
 overrides:
   source-map-js: 1.2.2
   nodemailer: 10.1.4
+  miniflare>ws: 8.23.2
 minimumReleaseAge: 10080

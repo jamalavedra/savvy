@@ -20,6 +20,8 @@ export const CHECKPOINT_MS = 5_000n;
 export const AUDIO_IDLE_MS = 5_000n;
 export const LEASE_MS = RESERVATION_MS;
 export const BYTES_PER_SECOND = 32_000n;
+const FRAME_WINDOW_MS = 1000n;
+const FRAMES_PER_WINDOW = 200;
 export type Source = "microphone" | "system";
 export function parseSource(value: string): Source {
   if (value !== "microphone" && value !== "system")
@@ -57,6 +59,11 @@ interface SourceState {
 export interface LiveSession {
   sources: Map<Source, SourceState>;
   deliveredUntilMs: bigint;
+}
+export interface AudioAdmission {
+  windowStartedMs: bigint;
+  frames: number;
+  pacing: Map<Source, { debt: bigint; updatedMs: bigint }>;
 }
 export interface SessionRow extends FundingRow {
   id: bigint;
@@ -271,9 +278,10 @@ export function createSession(
   }
   const funding = resolveFundingContext(db, account, choice, now);
   reserveAttempt(db, account, "session", now, 3_600_000n, 120n);
+  // A session's usage keys start with its row id, so their index answers this.
   db.prepare(
-    "DELETE FROM managed_sessions WHERE account_id=? AND state='stopped' AND settled_ms=0 AND reserved_ms=0 AND updated_at_ms<? AND NOT EXISTS(SELECT 1 FROM session_reservations WHERE session_id=managed_sessions.id) AND NOT EXISTS(SELECT 1 FROM usage_events WHERE account_id=? AND session_id=managed_sessions.local_session_id)",
-  ).run(account, now - 86_400_000n, account);
+    "DELETE FROM managed_sessions WHERE account_id=? AND state='stopped' AND settled_ms=0 AND reserved_ms=0 AND updated_at_ms<? AND NOT EXISTS(SELECT 1 FROM session_reservations WHERE session_id=managed_sessions.id) AND NOT EXISTS(SELECT 1 FROM usage_events WHERE operation_key>='session:'||managed_sessions.id||':' AND operation_key<'session:'||managed_sessions.id||';')",
+  ).run(account, now - 86_400_000n);
   const empty = db
     .prepare<[bigint], { n: bigint }>(
       "SELECT count(*) AS n FROM managed_sessions WHERE account_id=? AND settled_ms=0",
@@ -410,62 +418,79 @@ export function healthyAudio(state: ServiceState, row: bigint, now: bigint) {
         4000n * 32n,
   );
 }
+export interface AudioFrame {
+  source: Source;
+  generation: bigint;
+  bytes: number;
+  now: bigint;
+}
+
+/**
+ * Admits one frame against the source's and the account's real-time pacing and
+ * the account's frame rate, or throws without counting it. The limits live in
+ * memory: one process owns every account, and they are kept across reconnects.
+ */
 export function checkAudio(
   state: ServiceState,
-  row: bigint,
-  source: Source,
-  generation: bigint,
-  bytes: number,
-  now: bigint,
+  session: SessionRow,
+  frame: AudioFrame,
 ) {
+  const { source, generation, bytes, now } = frame;
   if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes % 2 !== 0)
     throw new ApiError("invalid_request", "invalid PCM frame");
-  const account = state.db
-    .prepare<[bigint], { account_id: bigint }>(
-      "SELECT account_id FROM managed_sessions WHERE id=?",
-    )
-    .get(row)?.account_id;
-  if (account === undefined)
-    throw new ApiError(
-      "session_conflict",
-      "this meeting session is not active",
-    );
-  const entry = state.sessions.get(row)?.sources.get(source) ?? freshSource();
+  const entry =
+    state.sessions.get(session.id)?.sources.get(source) ?? freshSource();
   if (entry.generation !== generation)
     throw new ApiError("session_conflict", "superseded audio connection");
-  const sourceDebt =
-    max(entry.bytes - max(now - entry.startedMs, 0n) * 32n, 0n) + BigInt(bytes);
-  if (sourceDebt > BYTES_PER_SECOND)
+  paced(
+    { debt: entry.bytes, updatedMs: entry.startedMs },
+    frame,
+    "audio is being uploaded faster than real time",
+  );
+  const account = audioAdmission(state, session.account_id, now);
+  if (account.frames >= FRAMES_PER_WINDOW)
+    throw new ApiError(
+      "rate_limited",
+      "operation limit reached",
+      max(1n, account.windowStartedMs + FRAME_WINDOW_MS - now),
+    );
+  const debt = paced(
+    account.pacing.get(source) ?? { debt: 0n, updatedMs: now },
+    frame,
+    "audio exceeds account real-time pacing",
+  );
+  account.frames++;
+  account.pacing.set(source, { debt, updatedMs: now });
+}
+
+/** Adds a frame to a debt that real time pays off, or throws with the wait. */
+function paced(
+  previous: { debt: bigint; updatedMs: bigint },
+  { bytes, now }: AudioFrame,
+  message: string,
+) {
+  const paid = max(now - previous.updatedMs, 0n) * 32n;
+  const debt = max(previous.debt - paid, 0n) + BigInt(bytes);
+  if (debt > BYTES_PER_SECOND)
     throw new ApiError(
       "invalid_request",
-      "audio is being uploaded faster than real time",
-      (sourceDebt - BYTES_PER_SECOND + 31n) / 32n,
+      message,
+      (debt - BYTES_PER_SECOND + 31n) / 32n,
     );
-  state.db
-    .transaction(() => {
-      reserveAttempt(state.db, account, "audio_frame", now, 1000n, 200n);
-      const previous = state.db
-        .prepare<[bigint, string], { debt: bigint; updated_ms: bigint }>(
-          "SELECT debt,updated_ms FROM audio_pacing WHERE account_id=? AND source=?",
-        )
-        .get(account, source);
-      const debt =
-        max(
-          (previous?.debt ?? 0n) -
-            max(now - (previous?.updated_ms ?? now), 0n) * 32n,
-          0n,
-        ) + BigInt(bytes);
-      if (debt > BYTES_PER_SECOND)
-        throw new ApiError(
-          "invalid_request",
-          "audio exceeds account real-time pacing",
-          (debt - BYTES_PER_SECOND + 31n) / 32n,
-        );
-      state.db
-        .prepare("INSERT OR REPLACE INTO audio_pacing VALUES(?,?,?,?)")
-        .run(account, source, debt, now);
-    })
-    .immediate();
+  return debt;
+}
+
+function audioAdmission(state: ServiceState, account: bigint, now: bigint) {
+  let admission = state.audioAdmissions.get(account);
+  if (!admission) {
+    admission = { windowStartedMs: now, frames: 0, pacing: new Map() };
+    state.audioAdmissions.set(account, admission);
+  }
+  if (now - admission.windowStartedMs >= FRAME_WINDOW_MS) {
+    admission.windowStartedMs = now;
+    admission.frames = 0;
+  }
+  return admission;
 }
 
 export function onAudio(
@@ -476,7 +501,7 @@ export function onAudio(
   bytes: number,
   now: bigint,
   expected?: { version: bigint; generation: bigint; admittedAt?: bigint },
-): "continue" | "exhausted" {
+): "continue" | "exhausted" | "lapsed" {
   if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes % 2)
     throw new ApiError("invalid_request", "invalid PCM frame");
   let updated: { row: bigint; live: LiveSession } | undefined;
@@ -490,12 +515,9 @@ export function onAudio(
           sourceGeneration(state, session.id, source) !== expected.generation)
       )
         throw new ApiError("session_conflict", "stale audio owner");
-      if (
-        session.state !== "active" ||
-        session.lease_expires_ms === null ||
-        session.lease_expires_ms <= now
-      )
-        return "exhausted";
+      const lease = session.lease_expires_ms;
+      if (session.state !== "active" || lease === null || lease <= now)
+        return "lapsed";
       if (
         db
           .prepare<[bigint], { disabled: bigint }>(
@@ -558,30 +580,34 @@ export function onAudio(
         session.billable_since_ms !== null &&
         previousEnd > 0n &&
         now > previousEnd
-      )
+      ) {
         settleTo(db, session, previousEnd, true);
-      session = requireSession(db, account, id);
-      if (session.billable_since_ms === null)
+        session = requireSession(db, account, id);
+      }
+      if (session.billable_since_ms === null) {
         db.prepare(
           "UPDATE managed_sessions SET billable_since_ms=?,updated_at_ms=? WHERE id=?",
         ).run(now, now, session.id);
-      session = requireSession(db, account, id);
-      const since = session.billable_since_ms ?? now;
+        session.billable_since_ms = now;
+      }
       let exhausted = false;
+      let reserved = session.reserved_ms;
       // Gaps settle coverage and reset `since`; replenish by remaining
       // reservation too, before a later contiguous frame can overrun it.
       const checkpoint =
-        now - since >= min(CHECKPOINT_MS, session.reserved_ms) ||
-        session.reserved_ms <= RESERVATION_MS - CHECKPOINT_MS;
-      if (checkpoint) [, exhausted] = settleTo(db, session, now, false);
-      session = requireSession(db, account, id);
-      const reserved = checkpoint
-        ? setReservation(db, session, RESERVATION_MS, now)
-        : session.reserved_ms;
+        now - session.billable_since_ms >= min(CHECKPOINT_MS, reserved) ||
+        reserved <= RESERVATION_MS - CHECKPOINT_MS;
+      if (checkpoint) {
+        [, exhausted] = settleTo(db, session, now, false);
+        reserved = setReservation(db, session, RESERVATION_MS, now);
+      }
       if (reserved === 0n) exhausted = true;
-      db.prepare(
-        "UPDATE managed_sessions SET lease_expires_ms=?,updated_at_ms=? WHERE id=?",
-      ).run(now + LEASE_MS, now, session.id);
+      // Every frame leaves at least LEASE_MS on the lease. A checkpoint of slack
+      // on top means one write per checkpoint instead of one per 50 ms frame.
+      if (checkpoint || lease < now + LEASE_MS)
+        db.prepare(
+          "UPDATE managed_sessions SET lease_expires_ms=?,updated_at_ms=? WHERE id=?",
+        ).run(now + LEASE_MS + CHECKPOINT_MS, now, session.id);
       if (exhausted) {
         finishInterval(db, account, id, now);
         transition(db, "managed_sessions", ["active"], "paused", {
@@ -594,7 +620,9 @@ export function onAudio(
       return exhausted ? "exhausted" : "continue";
     })
     .immediate();
-  if (updated) state.sessions.set(updated.row, updated.live);
+  // A pause drops the live session, which stops the other source's relay too.
+  if (updated && outcome === "exhausted") state.sessions.delete(updated.row);
+  else if (updated) state.sessions.set(updated.row, updated.live);
   return outcome;
 }
 
@@ -947,5 +975,9 @@ export function expireStaleSessions(state: ServiceState) {
     .run(now);
   for (const id of state.sessions.keys())
     if (!active.has(id)) state.sessions.delete(id);
+  // An account quiet for two windows has no frame count or pacing debt left.
+  for (const [account, { windowStartedMs }] of state.audioAdmissions)
+    if (now - windowStartedMs >= 2n * FRAME_WINDOW_MS)
+      state.audioAdmissions.delete(account);
   return rows.length;
 }

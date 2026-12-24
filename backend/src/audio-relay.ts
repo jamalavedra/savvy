@@ -31,6 +31,9 @@ export const CLOSED = 3;
 // ponytail: one-process ceiling of 128 audio sockets; raise only after load checks.
 const MAX_SOCKETS = 128;
 const MONITOR_MS = 100;
+// Changes made by this process show in memory at once; this re-read catches a
+// seat period that ran out or an account disabled by hand.
+const LEDGER_CHECK_TICKS = 10;
 // A blocked object (an open storage transaction) runs no timers and receives no
 // frames. A block long enough to trip the idle cutoff is not the client going
 // idle, and the audio sent meanwhile is dropped unbilled, since pacing cannot
@@ -78,8 +81,6 @@ export interface AudioTicket {
   language: string;
 }
 
-type Admit = (run: () => bigint | undefined) => Promise<bigint | undefined>;
-
 const LANGUAGES = new Set(
   "multi en es ca fr de it pt nl da sv no fi pl tr ja ko zh hi id ru uk el cs ro hu bg vi th".split(
     " ",
@@ -112,42 +113,6 @@ export function upstreamUrl(base: string, language: string) {
   return url.toString();
 }
 
-function batchAdmissions(state: ServiceState): Admit {
-  const admissions: {
-    run: () => bigint | undefined;
-    resolve: (value: bigint | undefined) => void;
-    reject: (error: unknown) => void;
-  }[] = [];
-  return (run) =>
-    new Promise<bigint | undefined>((resolve, reject) => {
-      admissions.push({ run, resolve, reject });
-      if (admissions.length !== 1) return;
-      setImmediate(() => {
-        const batch = admissions.splice(0);
-        const complete: (() => void)[] = [];
-        try {
-          // Each check keeps its savepoint; release frames only after one durable commit.
-          state.db
-            .transaction(() => {
-              for (const request of batch) {
-                try {
-                  const value = request.run();
-                  complete.push(() => request.resolve(value));
-                } catch (error) {
-                  complete.push(() => request.reject(error));
-                }
-              }
-            })
-            .immediate();
-        } catch (error) {
-          for (const request of batch) request.reject(error);
-          return;
-        }
-        for (const finish of complete) finish();
-      });
-    });
-}
-
 function reserveConnect(state: ServiceState, accountId: bigint) {
   state.db
     .transaction(() => {
@@ -176,14 +141,11 @@ export class AudioRelay {
   #slots = new Map<string, Promise<void>>();
   #pending = 0;
   #closing = false;
-  #admit: Admit;
 
   constructor(
     readonly state: ServiceState,
     readonly connectSupplier: ConnectSupplier,
-  ) {
-    this.#admit = batchAdmissions(state);
-  }
+  ) {}
 
   /** Counts one upgrade in flight, or throws when the ceiling is reached. */
   begin() {
@@ -277,10 +239,6 @@ export class AudioRelay {
     });
   }
 
-  admit(run: () => bigint | undefined) {
-    return this.#admit(run);
-  }
-
   async close() {
     this.#closing = true;
     for (const client of this.#active.keys()) client.terminate();
@@ -312,6 +270,7 @@ class Relay {
   tokenExpiry: bigint;
   monitor: ReturnType<typeof setInterval> | undefined;
   lastTick = performance.now();
+  ticks = 0;
   frozenBytes = 0;
   thawTicks = 0;
   droppedBytes = 0;
@@ -336,6 +295,18 @@ class Relay {
     this.lastRefresh = state.clock() - 5000n;
   }
 
+  /**
+   * Whether this relay still holds its source. A pause, stop, seat loss, expiry
+   * sweep or newer connection drops or replaces the live source, so this needs
+   * no query. A lease that lapsed before the sweep shows only in `valid`.
+   */
+  owns() {
+    return (
+      sourceGeneration(this.state, this.session.id, this.source) ===
+      this.generation
+    );
+  }
+
   valid() {
     const { state, session } = this;
     const current = requireSession(
@@ -348,7 +319,7 @@ class Relay {
       current.lease_version === session.lease_version &&
       current.lease_expires_ms !== null &&
       current.lease_expires_ms > state.clock() &&
-      sourceGeneration(state, session.id, this.source) === this.generation
+      this.owns()
     );
   }
 
@@ -441,17 +412,21 @@ class Relay {
     this.finishResolve();
   }
 
+  /** Waits out pacing; `undefined` means this relay may no longer deliver. */
   async admitChunk(chunk: Uint8Array) {
     const { state, session, source, generation } = this;
     while (!this.stopping) {
+      state.requireAssistance();
+      const now = state.clock();
+      if (now >= this.tokenExpiry || !this.owns()) return undefined;
       try {
-        return await this.relays.admit(() => {
-          state.requireAssistance();
-          const now = state.clock();
-          if (this.stopping || now >= this.tokenExpiry || !this.valid()) return;
-          checkAudio(state, session.id, source, generation, chunk.length, now);
-          return now;
+        checkAudio(state, session, {
+          source,
+          generation,
+          bytes: chunk.length,
+          now,
         });
+        return now;
       } catch (error) {
         if (
           !(error instanceof ApiError) ||
@@ -495,19 +470,14 @@ class Relay {
     const { upstream, state, session } = this;
     if (this.pumping || this.stopping || upstream?.readyState !== OPEN) return;
     this.pumping = true;
+    let ended = false;
     try {
-      while (this.queue.length && !this.stopping) {
+      while (this.queue.length && !this.stopping && !ended) {
         const chunk = this.queue.shift()!;
         await this.pace();
         if (this.stopping) break;
         const admittedAt = await this.admitChunk(chunk);
-        if (
-          admittedAt === undefined ||
-          this.stopping ||
-          state.clock() >= this.tokenExpiry ||
-          !this.valid()
-        )
-          break;
+        if (admittedAt === undefined || this.stopping || !this.owns()) break;
         await this.forward(upstream, chunk);
         if (this.stopping && this.supplierFailure) break;
         this.queuedBytes -= chunk.length;
@@ -526,16 +496,15 @@ class Relay {
         );
         this.lastDelivered = state.clock();
         this.deliveredBytes += chunk.length;
-        if (outcome === "exhausted") {
+        ended = outcome !== "continue";
+        if (outcome === "exhausted")
           await this.client
             .send('{"type":"SavvyControl","reason":"quota_exhausted"}')
             .catch(() => {});
-          break;
-        }
       }
       if (
         !this.stopping &&
-        (!this.valid() || state.clock() >= this.tokenExpiry)
+        (ended || !this.owns() || state.clock() >= this.tokenExpiry)
       )
         void this.finish("lease_or_token_expired");
     } finally {
@@ -634,36 +603,47 @@ class Relay {
     this.thawTicks = THAW_MS / MONITOR_MS;
   }
 
+  /** Why the stream must end according to the ledger, if it must. */
+  ledgerReason(now: bigint) {
+    const { state, session, upstream } = this;
+    if (!this.valid()) return "lease_invalid";
+    const disabled = state.db
+      .prepare<[bigint], { disabled: bigint }>(
+        "SELECT disabled FROM accounts WHERE id=?",
+      )
+      .get(session.account_id)?.disabled;
+    if (disabled !== 0n) return "account_disabled";
+    if (upstream?.readyState === OPEN)
+      onIdleCheck(state, session.account_id, session.local_session_id, now);
+    return undefined;
+  }
+
+  /** Why the stream must end according to this process, if it must. */
+  liveReason(now: bigint) {
+    const { state, upstream } = this;
+    if (state.draining) return "service_draining";
+    if (state.aiPaused) return "assistance_paused";
+    if (now >= this.tokenExpiry) return "token_expired";
+    if (!this.owns()) return "lease_invalid";
+    if (
+      upstream?.readyState === OPEN &&
+      now - this.lastDelivered >= AUDIO_IDLE_MS
+    )
+      return "audio_idle";
+    return undefined;
+  }
+
   check() {
     if (this.stopping) return;
-    const { state, session, upstream } = this;
     this.noticeFreeze();
     if (this.frozenBytes && --this.thawTicks < 0) this.frozenBytes = 0;
     try {
-      const now = state.clock();
-      const disabled = state.db
-        .prepare<[bigint], { disabled: bigint }>(
-          "SELECT disabled FROM accounts WHERE id=?",
-        )
-        .get(session.account_id)?.disabled;
-      let reason: string | undefined;
-      if (state.draining) reason = "service_draining";
-      else if (state.aiPaused) reason = "assistance_paused";
-      else if (now >= this.tokenExpiry) reason = "token_expired";
-      else if (!this.valid()) reason = "lease_invalid";
-      else if (disabled === undefined || disabled !== 0n)
-        reason = "account_disabled";
-      else if (
-        upstream?.readyState === OPEN &&
-        now - this.lastDelivered >= AUDIO_IDLE_MS
-      )
-        reason = "audio_idle";
-      if (reason) {
-        void this.finish(reason);
-        return;
-      }
-      if (upstream?.readyState === OPEN)
-        onIdleCheck(state, session.account_id, session.local_session_id, now);
+      const now = this.state.clock();
+      const ledgerDue = this.ticks++ % LEDGER_CHECK_TICKS === 0;
+      const reason =
+        this.liveReason(now) ??
+        (ledgerDue ? this.ledgerReason(now) : undefined);
+      if (reason) void this.finish(reason);
     } catch {
       void this.finish("monitor_failed");
     }
@@ -801,7 +781,11 @@ class Relay {
         return await this.finished;
       }
       if (!(await this.handshake(this.connect()))) return await this.finished;
-      if (this.stopping) return await this.finished;
+      // The lease can lapse while the supplier answers.
+      if (this.stopping || !this.valid()) {
+        void this.finish("lease_invalid");
+        return await this.finished;
+      }
       this.lastDelivered = this.state.clock();
       this.startPump();
       return await this.finished;

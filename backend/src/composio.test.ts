@@ -1002,3 +1002,45 @@ test("Drive download stops at the source limit without a content-length header",
       error instanceof ApiError && error.code === "context_too_large",
   );
 });
+
+test("a refused document download is closed, since no deadline is left to do it", async (t) => {
+  const h = await fixture(t);
+  const session = await h.client.sessions.use();
+  const execute = session.proxyExecute;
+  let refusal: ResponseInit = {};
+  session.proxyExecute = async (args) => ({
+    ...(await execute(args)),
+    ...(args.endpoint.startsWith("/files/record-1/export") && {
+      binaryData: { size: 0, url: "https://files.composio.dev/test" },
+    }),
+  });
+  h.setResponse(() => ({
+    id: "record-1",
+    name: "Notes",
+    mimeType: "application/vnd.google-apps.document",
+  }));
+  let closed = 0;
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async () =>
+      new Response(
+        new ReadableStream({ cancel: () => void closed++ }),
+        refusal,
+      ),
+  );
+  for (refusal of [
+    { status: 403 },
+    { headers: { "content-length": String(SOURCE_LIMIT + 1) } },
+  ])
+    await assert.rejects(
+      h.service.fetch(1n, {
+        provider: "googledrive",
+        kind: "document",
+        accountId: "account-one",
+        recordId: "record-1",
+      }),
+      { code: "provider_unavailable" },
+    );
+  assert.equal(closed, 2);
+});

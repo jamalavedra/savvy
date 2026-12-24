@@ -24,8 +24,9 @@ class MonitorTests(unittest.TestCase):
         self.database = pathlib.Path(self.directory.name) / "service.sqlite"
         self.db = sqlite3.connect(self.database)
         self.addCleanup(self.db.close)
-        schema = (ROOT / "backend/src/service-schema.ts").read_text()
-        self.db.executescript(schema[schema.index("`") + 1 : schema.rindex("`")])
+        # The first template in the module is SCHEMA.
+        schema = (ROOT / "backend/src/service-schema.ts").read_text().split("`")[1]
+        self.db.executescript(schema)
         self.db.commit()
         for context in [
             patch.object(monitor, "DATABASE", self.database),

@@ -22,4 +22,6 @@ export const caveat = Caveat({
   weight: ["600"],
   variable: "--font-hand",
   display: "swap",
+  // Its CSS lands in a chunk most pages share, which would preload 50 KB there.
+  preload: false,
 });
