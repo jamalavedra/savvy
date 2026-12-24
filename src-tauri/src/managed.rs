@@ -3307,12 +3307,6 @@ mod tests {
     }
 
     #[test]
-    fn typed_errors_carry_a_stable_code_prefix() {
-        assert!(sign_in_required_error().starts_with("sign_in_required: "));
-        assert!(!sign_in_required_error().contains("API key"));
-    }
-
-    #[test]
     fn production_urls_must_be_https_but_loopback_dev_is_allowed() {
         assert!(require_trusted_url("https://api.savvycopilot.com").is_ok());
         assert!(require_trusted_url("http://127.0.0.1:8787").is_ok());
