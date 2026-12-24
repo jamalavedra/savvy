@@ -205,7 +205,12 @@ test("fractional PCM carry settles the same duration regardless of frame boundar
     settleDisconnectedSource(h.state, 1n, ID, "microphone", generation);
     assert.equal(h.view().settledMs, 1000n);
     assert.throws(() =>
-      checkAudio(h.state, row, "microphone", generation, 2, h.state.clock()),
+      checkAudio(h.state, row, {
+        source: "microphone",
+        generation,
+        bytes: 2,
+        now: h.state.clock(),
+      }),
     );
   }
 });
@@ -242,7 +247,12 @@ test("supplier write latency cannot shift pacing or bill the pre-delivery gap", 
     row = h.create(),
     start = h.state.clock();
   const generation = attachSource(h.state, row, "microphone", start);
-  checkAudio(h.state, row, "microphone", generation, 32_000, start);
+  checkAudio(h.state, row, {
+    source: "microphone",
+    generation,
+    bytes: 32_000,
+    now: start,
+  });
   h.advance(100n);
   onAudio(h.state, 1n, ID, "microphone", 32_000, h.state.clock(), {
     version: 1n,
@@ -253,7 +263,12 @@ test("supplier write latency cannot shift pacing or bill the pre-delivery gap", 
   assert.equal(source.lastAudioMs, start + 100n);
   assert.equal(source.audioEndUnits, (start + 1100n) * 32n);
   h.advance(900n);
-  checkAudio(h.state, row, "microphone", generation, 32_000, h.state.clock());
+  checkAudio(h.state, row, {
+    source: "microphone",
+    generation,
+    bytes: 32_000,
+    now: h.state.clock(),
+  });
   h.advance(100n);
   onAudio(h.state, 1n, ID, "microphone", 32_000, h.state.clock(), {
     version: 1n,
@@ -272,7 +287,12 @@ test("pacing reports the wait without committing a rejected admission", (t) => {
       row = h.create(),
       now = h.state.clock();
     const generation = attachSource(h.state, row, "microphone", now);
-    checkAudio(h.state, row, "microphone", generation, 32_000, now);
+    checkAudio(h.state, row, {
+      source: "microphone",
+      generation,
+      bytes: 32_000,
+      now,
+    });
     if (delivered)
       onAudio(h.state, 1n, ID, "microphone", 32_000, now, {
         version: 1n,
@@ -281,12 +301,23 @@ test("pacing reports the wait without committing a rejected admission", (t) => {
       });
     const before = structuredClone(h.state.audioAdmissions.get(1n));
     assert.throws(
-      () => checkAudio(h.state, row, "microphone", generation, 2, now),
+      () =>
+        checkAudio(h.state, row, {
+          source: "microphone",
+          generation,
+          bytes: 2,
+          now,
+        }),
       { code: "invalid_request", retryAfterMs: 1n },
     );
     assert.deepEqual(h.state.audioAdmissions.get(1n), before);
     h.advance(1n);
-    checkAudio(h.state, row, "microphone", generation, 2, h.state.clock());
+    checkAudio(h.state, row, {
+      source: "microphone",
+      generation,
+      bytes: 2,
+      now: h.state.clock(),
+    });
     assert.equal(h.state.audioAdmissions.get(1n)!.frames, 2);
   }
 });
@@ -295,7 +326,12 @@ test("account pacing survives reconnect and stale owners cannot mutate health or
   const h = fixture(t),
     row = h.create();
   const first = attachSource(h.state, row, "microphone", h.state.clock());
-  checkAudio(h.state, row, "microphone", first, 32_000, h.state.clock());
+  checkAudio(h.state, row, {
+    source: "microphone",
+    generation: first,
+    bytes: 32_000,
+    now: h.state.clock(),
+  });
   onAudio(h.state, 1n, ID, "microphone", 32_000, h.state.clock(), {
     version: 1n,
     generation: first,
@@ -312,16 +348,33 @@ test("account pacing survives reconnect and stale owners cannot mutate health or
   );
   assert.deepEqual(h.state.sessions.get(row.id), before);
   assert.throws(
-    () => checkAudio(h.state, row, "microphone", next, 2, h.state.clock()),
+    () =>
+      checkAudio(h.state, row, {
+        source: "microphone",
+        generation: next,
+        bytes: 2,
+        now: h.state.clock(),
+      }),
     { code: "invalid_request" },
   );
   detachSource(h.state, row.id, "microphone", first);
   assert.equal(sourceGeneration(h.state, row.id, "microphone"), next);
   assert.equal(healthyAudio(h.state, row.id, h.state.clock()), false);
   h.advance(1000n);
-  checkAudio(h.state, row, "microphone", next, 32_000, h.state.clock());
+  checkAudio(h.state, row, {
+    source: "microphone",
+    generation: next,
+    bytes: 32_000,
+    now: h.state.clock(),
+  });
   assert.throws(
-    () => checkAudio(h.state, row, "microphone", next, 3, h.state.clock()),
+    () =>
+      checkAudio(h.state, row, {
+        source: "microphone",
+        generation: next,
+        bytes: 3,
+        now: h.state.clock(),
+      }),
     { code: "invalid_request" },
   );
 });
@@ -498,19 +551,40 @@ test("provider pause preserves observed coverage and frame admission limits surv
     row = h.create();
   const generation = attachSource(h.state, row, "microphone", h.state.clock());
   for (let count = 0; count < 200; count++)
-    checkAudio(h.state, row, "microphone", generation, 2, h.state.clock());
+    checkAudio(h.state, row, {
+      source: "microphone",
+      generation,
+      bytes: 2,
+      now: h.state.clock(),
+    });
   assert.throws(
     () =>
-      checkAudio(h.state, row, "microphone", generation, 2, h.state.clock()),
+      checkAudio(h.state, row, {
+        source: "microphone",
+        generation,
+        bytes: 2,
+        now: h.state.clock(),
+      }),
     { code: "rate_limited" },
   );
   const next = attachSource(h.state, row, "microphone", h.state.clock());
   assert.throws(
-    () => checkAudio(h.state, row, "microphone", next, 2, h.state.clock()),
+    () =>
+      checkAudio(h.state, row, {
+        source: "microphone",
+        generation: next,
+        bytes: 2,
+        now: h.state.clock(),
+      }),
     { code: "rate_limited" },
   );
   h.advance(1000n);
-  checkAudio(h.state, row, "microphone", next, 3200, h.state.clock());
+  checkAudio(h.state, row, {
+    source: "microphone",
+    generation: next,
+    bytes: 3200,
+    now: h.state.clock(),
+  });
   onAudio(h.state, 1n, ID, "microphone", 3200, h.state.clock(), {
     version: 1n,
     generation: next,
@@ -861,7 +935,12 @@ test("an exhausted source ends the other source and quiet accounts leave no limi
   const now = h.state.clock();
   const mic = attachSource(h.state, row, "microphone", now);
   const system = attachSource(h.state, row, "system", now);
-  checkAudio(h.state, row, "microphone", mic, 32_000, now);
+  checkAudio(h.state, row, {
+    source: "microphone",
+    generation: mic,
+    bytes: 32_000,
+    now,
+  });
   const frame = (source: Source, generation: bigint, bytes: number) =>
     onAudio(h.state, 1n, ID, source, bytes, h.state.clock(), {
       version: 1n,

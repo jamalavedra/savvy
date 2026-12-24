@@ -420,7 +420,12 @@ class Relay {
       const now = state.clock();
       if (now >= this.tokenExpiry || !this.owns()) return undefined;
       try {
-        checkAudio(state, session, source, generation, chunk.length, now);
+        checkAudio(state, session, {
+          source,
+          generation,
+          bytes: chunk.length,
+          now,
+        });
         return now;
       } catch (error) {
         if (
@@ -613,25 +618,31 @@ class Relay {
     return undefined;
   }
 
+  /** Why the stream must end according to this process, if it must. */
+  liveReason(now: bigint) {
+    const { state, upstream } = this;
+    if (state.draining) return "service_draining";
+    if (state.aiPaused) return "assistance_paused";
+    if (now >= this.tokenExpiry) return "token_expired";
+    if (!this.owns()) return "lease_invalid";
+    if (
+      upstream?.readyState === OPEN &&
+      now - this.lastDelivered >= AUDIO_IDLE_MS
+    )
+      return "audio_idle";
+    return undefined;
+  }
+
   check() {
     if (this.stopping) return;
-    const { state, upstream } = this;
     this.noticeFreeze();
     if (this.frozenBytes && --this.thawTicks < 0) this.frozenBytes = 0;
     try {
-      const now = state.clock();
-      let reason: string | undefined;
-      if (state.draining) reason = "service_draining";
-      else if (state.aiPaused) reason = "assistance_paused";
-      else if (now >= this.tokenExpiry) reason = "token_expired";
-      else if (!this.owns()) reason = "lease_invalid";
-      else if (
-        upstream?.readyState === OPEN &&
-        now - this.lastDelivered >= AUDIO_IDLE_MS
-      )
-        reason = "audio_idle";
-      else if (this.ticks++ % LEDGER_CHECK_TICKS === 0)
-        reason = this.ledgerReason(now);
+      const now = this.state.clock();
+      const ledgerDue = this.ticks++ % LEDGER_CHECK_TICKS === 0;
+      const reason =
+        this.liveReason(now) ??
+        (ledgerDue ? this.ledgerReason(now) : undefined);
       if (reason) void this.finish(reason);
     } catch {
       void this.finish("monitor_failed");

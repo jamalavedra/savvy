@@ -418,6 +418,13 @@ export function healthyAudio(state: ServiceState, row: bigint, now: bigint) {
         4000n * 32n,
   );
 }
+export interface AudioFrame {
+  source: Source;
+  generation: bigint;
+  bytes: number;
+  now: bigint;
+}
+
 /**
  * Admits one frame against the source's and the account's real-time pacing and
  * the account's frame rate, or throws without counting it. The limits live in
@@ -426,55 +433,64 @@ export function healthyAudio(state: ServiceState, row: bigint, now: bigint) {
 export function checkAudio(
   state: ServiceState,
   session: SessionRow,
-  source: Source,
-  generation: bigint,
-  bytes: number,
-  now: bigint,
+  frame: AudioFrame,
 ) {
+  const { source, generation, bytes, now } = frame;
   if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes % 2 !== 0)
     throw new ApiError("invalid_request", "invalid PCM frame");
   const entry =
     state.sessions.get(session.id)?.sources.get(source) ?? freshSource();
   if (entry.generation !== generation)
     throw new ApiError("session_conflict", "superseded audio connection");
-  const sourceDebt =
-    max(entry.bytes - max(now - entry.startedMs, 0n) * 32n, 0n) + BigInt(bytes);
-  if (sourceDebt > BYTES_PER_SECOND)
-    throw new ApiError(
-      "invalid_request",
-      "audio is being uploaded faster than real time",
-      (sourceDebt - BYTES_PER_SECOND + 31n) / 32n,
-    );
-  let account = state.audioAdmissions.get(session.account_id);
-  if (!account) {
-    account = { windowStartedMs: now, frames: 0, pacing: new Map() };
-    state.audioAdmissions.set(session.account_id, account);
-  }
-  if (now - account.windowStartedMs >= FRAME_WINDOW_MS) {
-    account.windowStartedMs = now;
-    account.frames = 0;
-  }
+  paced(
+    { debt: entry.bytes, updatedMs: entry.startedMs },
+    frame,
+    "audio is being uploaded faster than real time",
+  );
+  const account = audioAdmission(state, session.account_id, now);
   if (account.frames >= FRAMES_PER_WINDOW)
     throw new ApiError(
       "rate_limited",
       "operation limit reached",
       max(1n, account.windowStartedMs + FRAME_WINDOW_MS - now),
     );
-  const previous = account.pacing.get(source);
-  const debt =
-    max(
-      (previous?.debt ?? 0n) -
-        max(now - (previous?.updatedMs ?? now), 0n) * 32n,
-      0n,
-    ) + BigInt(bytes);
+  const debt = paced(
+    account.pacing.get(source) ?? { debt: 0n, updatedMs: now },
+    frame,
+    "audio exceeds account real-time pacing",
+  );
+  account.frames++;
+  account.pacing.set(source, { debt, updatedMs: now });
+}
+
+/** Adds a frame to a debt that real time pays off, or throws with the wait. */
+function paced(
+  previous: { debt: bigint; updatedMs: bigint },
+  { bytes, now }: AudioFrame,
+  message: string,
+) {
+  const paid = max(now - previous.updatedMs, 0n) * 32n;
+  const debt = max(previous.debt - paid, 0n) + BigInt(bytes);
   if (debt > BYTES_PER_SECOND)
     throw new ApiError(
       "invalid_request",
-      "audio exceeds account real-time pacing",
+      message,
       (debt - BYTES_PER_SECOND + 31n) / 32n,
     );
-  account.frames++;
-  account.pacing.set(source, { debt, updatedMs: now });
+  return debt;
+}
+
+function audioAdmission(state: ServiceState, account: bigint, now: bigint) {
+  let admission = state.audioAdmissions.get(account);
+  if (!admission) {
+    admission = { windowStartedMs: now, frames: 0, pacing: new Map() };
+    state.audioAdmissions.set(account, admission);
+  }
+  if (now - admission.windowStartedMs >= FRAME_WINDOW_MS) {
+    admission.windowStartedMs = now;
+    admission.frames = 0;
+  }
+  return admission;
 }
 
 export function onAudio(
