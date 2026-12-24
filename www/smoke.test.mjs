@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, readdir, readFile } from "node:fs/promises";
+import { access, readdir, readFile, stat } from "node:fs/promises";
 import { test } from "node:test";
 import { faqItems } from "./src/content/faq.ts";
 import { getAllPosts } from "./src/lib/blog.ts";
@@ -134,4 +134,44 @@ test("worker redirects the apex domain to www with a 308", async () => {
   const www = await worker.fetch(new Request(`${SITE_URL}/`), env);
   assert.equal(await www.text(), "asset");
   assert.equal(www.headers.get("strict-transport-security"), "max-age=31536000");
+});
+
+test("worker caches hashed files for good but never an error or a page", async () => {
+  const cacheControl = async (path, status) => {
+    const env = {
+      ASSETS: {
+        fetch: () =>
+          new Response(status === 304 ? null : "asset", {
+            status,
+            headers: { "cache-control": "public, max-age=0, must-revalidate" },
+          }),
+      },
+    };
+    const response = await worker.fetch(new Request(`${SITE_URL}${path}`), env);
+    assert.equal(response.status, status);
+    return response.headers.get("cache-control");
+  };
+  const hashed = "/_next/static/chunks/abc.js";
+  assert.match(await cacheControl(hashed, 200), /immutable/);
+  assert.match(await cacheControl(hashed, 304), /immutable/);
+  for (const [path, status] of [
+    [hashed, 404],
+    ["/", 200],
+    ["/images/mascot/savvy-muted.png", 200],
+  ]) {
+    assert.match(await cacheControl(path, status), /must-revalidate/, `${status} ${path}`);
+  }
+});
+
+test("no page preloads more than the site's own fonts, and the tab icon stays small", async () => {
+  for (const page of [
+    "index.html",
+    "pricing/index.html",
+    `blog/${getAllPosts()[0].slug}/index.html`,
+  ]) {
+    const html = await readFile(`out/${page}`, "utf8");
+    // Nunito and three weights of Plex Mono: every visitor downloads these.
+    assert.equal([...html.matchAll(/<link rel="preload" href="[^"]+\.woff2"/g)].length, 4, page);
+  }
+  assert.ok((await stat("out/icon.png")).size < 40_000);
 });
