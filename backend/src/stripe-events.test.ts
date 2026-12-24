@@ -874,9 +874,11 @@ test("expired paid-through renewal uses the same account slot and a failed old e
 
 test(
   "a stalled reconciliation phase cancels its provider request and releases capacity for purchase recovery",
-  { timeout: 15000 },
+  // Shorter than the 10 s limit on each request, so only the phase's own passes.
+  { timeout: 5000 },
   async (t) => {
     const h = await fixture(t);
+    const phase = phaseLimit(t, 1);
     h.db
       .prepare(
         "INSERT INTO billing_events(stripe_event_id,event_type,status,created_at_ms) VALUES('evt_stalled','invoice.paid','pending',0)",
@@ -889,6 +891,7 @@ test(
     });
     h.setFetch(async (path) => {
       if (path === "/v1/events/evt_stalled") {
+        phase.slowCall();
         await stalled;
         return event("evt_stalled", "invoice.paid", "in_missing");
       }
@@ -1649,7 +1652,20 @@ test(
     const blocked = new Promise<void>((resolve) => {
       release = resolve;
     });
+    // Expire the stalled call's own 10 s deadline once the call has arrived.
+    const timer = globalThis.setTimeout;
+    let expire!: () => void;
+    t.mock.method(
+      globalThis,
+      "setTimeout",
+      (...args: Parameters<typeof setTimeout>) => {
+        if (args[1] !== 10_000) return timer(...args);
+        expire = args[0];
+        return timer(() => {}, 0);
+      },
+    );
     h.setPost(async () => {
+      expire();
       await blocked;
       return {
         status: 200,
@@ -1660,7 +1676,6 @@ test(
       };
     });
     try {
-      const began = performance.now();
       assert.equal(
         (
           await h.post("/v1/billing/checkout", {
@@ -1670,7 +1685,6 @@ test(
         ).status,
         503,
       );
-      assert.ok(performance.now() - began >= 9900);
       assert.equal(
         accountSummary(h.db, 1n, h.state.clock()).pendingPurchases[0].attemptId,
         "timed_out",

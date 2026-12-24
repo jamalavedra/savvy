@@ -774,19 +774,19 @@ test("late pacing timers recover queued audio without accumulating delivery lag"
     h.advance(50n);
   });
   const started = performance.now();
-  for (let i = 0; i < 100; i++) ws.send(Buffer.alloc(1600));
-  while (received < 100 && performance.now() - started < 6000)
+  for (let i = 0; i < 40; i++) ws.send(Buffer.alloc(1600));
+  while (received < 40 && performance.now() - started < 3000)
     await new Promise((resolve) => timeout(resolve, 10));
   assert.ok(lateTimers > 10, "pacing timers must actually run late");
-  assert.equal(received, 100, "all queued frames recover within six seconds");
-  assert.ok(performance.now() - started >= 4900, "audio stays paced");
-  assert.equal(h.forwarded(), 160_640);
+  assert.equal(received, 40, "all queued frames recover within three seconds");
+  assert.ok(performance.now() - started >= 1900, "audio stays paced");
+  assert.equal(h.forwarded(), 64_640);
   assert.equal(ws.readyState, WebSocket.OPEN);
   const closed = once(ws, "close");
   ws.close();
   await closed;
   await waitFor(() => h.view().state === "paused");
-  assert.equal(h.view().settledMs, 5020n);
+  assert.equal(h.view().settledMs, 2020n);
   assert.equal(balance(h.db, 1n, h.state.clock()).meetingMsReserved, 0n);
 });
 

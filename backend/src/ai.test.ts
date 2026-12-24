@@ -1925,52 +1925,63 @@ test("selected private context reaches the supplier but only usage metadata reac
 });
 
 test(
-  "stalled brief and advice stop at their actual outer deadlines and release allowance",
-  { timeout: 140_000 },
+  "stalled brief and advice stop at their outer deadlines and release allowance",
+  { timeout: 20_000 },
   async (t) => {
-    await Promise.all(
-      [true, false].map(async (isBrief) => {
-        const h = await fixture(t);
-        h.live();
-        const gate = barrier();
-        h.generationGate(gate.wait);
-        const began = performance.now();
-        const pending = isBrief
-          ? h.post("/v1/briefs", { idempotencyKey: "deadline", request })
-          : h.post(`/v1/sessions/${SESSION}/recommendations`, {
-              idempotencyKey: "deadline",
-              leaseVersion: 1,
-              request: adviceRequest,
-            });
-        await gate.entered;
-        try {
-          const result = await pending;
-          const elapsed = performance.now() - began;
-          const deadline = isBrief ? 120_000 : 30_000;
-          assert.equal(result.status, 503, JSON.stringify(result.body));
-          assert.equal(result.body.code, "provider_unavailable");
-          assert.ok(
-            elapsed >= deadline - 500 && elapsed < deadline + 5000,
-            `deadline ${deadline}, elapsed ${elapsed}`,
-          );
-          assert.equal(balance(h.db, 1n, h.state.clock()).briefsAvailable, 20n);
-          assert.equal(balance(h.db, 1n, h.state.clock()).briefsReserved, 0n);
-          assert.equal(h.state.aiInFlight.size, 0);
-          assert.equal(h.state.cancellations.size, 0);
-          assert.equal(requireSession(h.db, 1n, SESSION).state, "paused");
-          assert.deepEqual(
-            h.db
-              .prepare(
-                "SELECT state FROM provider_requests WHERE request_key='deadline'",
-              )
-              .get(),
-            { state: "failed" },
-          );
-        } finally {
-          gate.release();
-        }
-      }),
-    );
+    const timer = globalThis.setTimeout;
+    for (const isBrief of [true, false]) {
+      const h = await fixture(t);
+      h.live();
+      const gate = barrier();
+      h.generationGate(gate.wait);
+      // Hold the long deadlines and expire them by hand instead of waiting.
+      const deadlines: { ms: number; expire: () => void }[] = [];
+      const held = t.mock.method(
+        globalThis,
+        "setTimeout",
+        (...args: Parameters<typeof setTimeout>) => {
+          const [expire, ms = 0] = args;
+          if (ms < 30_000) return timer(...args);
+          deadlines.push({ ms, expire });
+          return timer(() => {}, 0);
+        },
+      );
+      const pending = isBrief
+        ? h.post("/v1/briefs", { idempotencyKey: "deadline", request })
+        : h.post(`/v1/sessions/${SESSION}/recommendations`, {
+            idempotencyKey: "deadline",
+            leaseVersion: 1,
+            request: adviceRequest,
+          });
+      await gate.entered;
+      held.mock.restore();
+      try {
+        // The request's own deadline starts first, then the supplier call's.
+        assert.deepEqual(
+          deadlines.map(({ ms }) => ms),
+          [isBrief ? 120_000 : 30_000, 120_000],
+        );
+        deadlines[0]!.expire();
+        const result = await pending;
+        assert.equal(result.status, 503, JSON.stringify(result.body));
+        assert.equal(result.body.code, "provider_unavailable");
+        assert.equal(balance(h.db, 1n, h.state.clock()).briefsAvailable, 20n);
+        assert.equal(balance(h.db, 1n, h.state.clock()).briefsReserved, 0n);
+        assert.equal(h.state.aiInFlight.size, 0);
+        assert.equal(h.state.cancellations.size, 0);
+        assert.equal(requireSession(h.db, 1n, SESSION).state, "paused");
+        assert.deepEqual(
+          h.db
+            .prepare(
+              "SELECT state FROM provider_requests WHERE request_key='deadline'",
+            )
+            .get(),
+          { state: "failed" },
+        );
+      } finally {
+        gate.release();
+      }
+    }
   },
 );
 
