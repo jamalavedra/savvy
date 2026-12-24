@@ -90,7 +90,7 @@ jobs:
         run: pnpm build && cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Install browser
-        run: pnpm --dir backend exec playwright install chromium
+        run: pnpm --dir backend exec playwright install --only-shell chromium
 
       - name: Browser sign-in fixture
         run: pnpm --dir backend test:browser
@@ -137,7 +137,7 @@ jobs:
         run: pnpm build && cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Install browser
-        run: pnpm --dir backend exec playwright install chromium
+        run: pnpm --dir backend exec playwright install --only-shell chromium
 
       - name: Native auth fixture
         run: pnpm --dir backend test:native-auth
@@ -163,7 +163,7 @@ jobs:
         run: pnpm --dir backend test
 
       - name: Install browser
-        run: pnpm --dir backend exec playwright install chromium
+        run: pnpm --dir backend exec playwright install --only-shell chromium
 
       - name: Browser sign-in fixture
         run: pnpm --dir backend test:browser
