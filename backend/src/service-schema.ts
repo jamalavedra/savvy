@@ -1,4 +1,5 @@
-export const SCHEMA = `CREATE TABLE IF NOT EXISTS audio_pacing (
+export const SCHEMA = `-- Unused: the previous release still writes it. Drop it once that release is retired.
+        CREATE TABLE IF NOT EXISTS audio_pacing (
             account_id INTEGER NOT NULL REFERENCES accounts(id), source TEXT NOT NULL,
             debt INTEGER NOT NULL, updated_ms INTEGER NOT NULL, PRIMARY KEY(account_id,source)
         );

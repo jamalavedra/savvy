@@ -21,6 +21,7 @@ import {
   settleDisconnectedSource,
   expireStaleSessions,
   recoverRestart,
+  CHECKPOINT_MS,
   LEASE_MS,
   onIdleCheck,
   healthyAudio,
@@ -204,7 +205,7 @@ test("fractional PCM carry settles the same duration regardless of frame boundar
     settleDisconnectedSource(h.state, 1n, ID, "microphone", generation);
     assert.equal(h.view().settledMs, 1000n);
     assert.throws(() =>
-      checkAudio(h.state, row.id, "microphone", generation, 2, h.state.clock()),
+      checkAudio(h.state, row, "microphone", generation, 2, h.state.clock()),
     );
   }
 });
@@ -241,7 +242,7 @@ test("supplier write latency cannot shift pacing or bill the pre-delivery gap", 
     row = h.create(),
     start = h.state.clock();
   const generation = attachSource(h.state, row, "microphone", start);
-  checkAudio(h.state, row.id, "microphone", generation, 32_000, start);
+  checkAudio(h.state, row, "microphone", generation, 32_000, start);
   h.advance(100n);
   onAudio(h.state, 1n, ID, "microphone", 32_000, h.state.clock(), {
     version: 1n,
@@ -252,14 +253,7 @@ test("supplier write latency cannot shift pacing or bill the pre-delivery gap", 
   assert.equal(source.lastAudioMs, start + 100n);
   assert.equal(source.audioEndUnits, (start + 1100n) * 32n);
   h.advance(900n);
-  checkAudio(
-    h.state,
-    row.id,
-    "microphone",
-    generation,
-    32_000,
-    h.state.clock(),
-  );
+  checkAudio(h.state, row, "microphone", generation, 32_000, h.state.clock());
   h.advance(100n);
   onAudio(h.state, 1n, ID, "microphone", 32_000, h.state.clock(), {
     version: 1n,
@@ -278,29 +272,22 @@ test("pacing reports the wait without committing a rejected admission", (t) => {
       row = h.create(),
       now = h.state.clock();
     const generation = attachSource(h.state, row, "microphone", now);
-    checkAudio(h.state, row.id, "microphone", generation, 32_000, now);
+    checkAudio(h.state, row, "microphone", generation, 32_000, now);
     if (delivered)
       onAudio(h.state, 1n, ID, "microphone", 32_000, now, {
         version: 1n,
         generation,
         admittedAt: now,
       });
-    const before = h.db.prepare("SELECT * FROM audio_pacing").all();
+    const before = structuredClone(h.state.audioAdmissions.get(1n));
     assert.throws(
-      () => checkAudio(h.state, row.id, "microphone", generation, 2, now),
+      () => checkAudio(h.state, row, "microphone", generation, 2, now),
       { code: "invalid_request", retryAfterMs: 1n },
     );
-    assert.deepEqual(h.db.prepare("SELECT * FROM audio_pacing").all(), before);
+    assert.deepEqual(h.state.audioAdmissions.get(1n), before);
     h.advance(1n);
-    checkAudio(h.state, row.id, "microphone", generation, 2, h.state.clock());
-    assert.equal(
-      h.db
-        .prepare<[], { count: bigint }>(
-          "SELECT count FROM attempt_counters WHERE operation='audio_frame'",
-        )
-        .get()!.count,
-      2n,
-    );
+    checkAudio(h.state, row, "microphone", generation, 2, h.state.clock());
+    assert.equal(h.state.audioAdmissions.get(1n)!.frames, 2);
   }
 });
 
@@ -308,7 +295,7 @@ test("account pacing survives reconnect and stale owners cannot mutate health or
   const h = fixture(t),
     row = h.create();
   const first = attachSource(h.state, row, "microphone", h.state.clock());
-  checkAudio(h.state, row.id, "microphone", first, 32_000, h.state.clock());
+  checkAudio(h.state, row, "microphone", first, 32_000, h.state.clock());
   onAudio(h.state, 1n, ID, "microphone", 32_000, h.state.clock(), {
     version: 1n,
     generation: first,
@@ -325,23 +312,23 @@ test("account pacing survives reconnect and stale owners cannot mutate health or
   );
   assert.deepEqual(h.state.sessions.get(row.id), before);
   assert.throws(
-    () => checkAudio(h.state, row.id, "microphone", next, 2, h.state.clock()),
+    () => checkAudio(h.state, row, "microphone", next, 2, h.state.clock()),
     { code: "invalid_request" },
   );
   detachSource(h.state, row.id, "microphone", first);
   assert.equal(sourceGeneration(h.state, row.id, "microphone"), next);
   assert.equal(healthyAudio(h.state, row.id, h.state.clock()), false);
   h.advance(1000n);
-  checkAudio(h.state, row.id, "microphone", next, 32_000, h.state.clock());
+  checkAudio(h.state, row, "microphone", next, 32_000, h.state.clock());
   assert.throws(
-    () => checkAudio(h.state, row.id, "microphone", next, 3, h.state.clock()),
+    () => checkAudio(h.state, row, "microphone", next, 3, h.state.clock()),
     { code: "invalid_request" },
   );
 });
 
 test("restart and lease expiry absorb uncheckpointed time and release revoked reservations", (t) => {
   for (const [audioMs, durableMs, idleMs, revoked] of [
-    [6500n, 5000n, 30_000n, true],
+    [6500n, 5000n, LEASE_MS + CHECKPOINT_MS, true],
     [12_000n, 10_000n, 120_000n, false],
   ] as const) {
     for (const restart of [true, false]) {
@@ -511,19 +498,19 @@ test("provider pause preserves observed coverage and frame admission limits surv
     row = h.create();
   const generation = attachSource(h.state, row, "microphone", h.state.clock());
   for (let count = 0; count < 200; count++)
-    checkAudio(h.state, row.id, "microphone", generation, 2, h.state.clock());
+    checkAudio(h.state, row, "microphone", generation, 2, h.state.clock());
   assert.throws(
     () =>
-      checkAudio(h.state, row.id, "microphone", generation, 2, h.state.clock()),
+      checkAudio(h.state, row, "microphone", generation, 2, h.state.clock()),
     { code: "rate_limited" },
   );
   const next = attachSource(h.state, row, "microphone", h.state.clock());
   assert.throws(
-    () => checkAudio(h.state, row.id, "microphone", next, 2, h.state.clock()),
+    () => checkAudio(h.state, row, "microphone", next, 2, h.state.clock()),
     { code: "rate_limited" },
   );
   h.advance(1000n);
-  checkAudio(h.state, row.id, "microphone", next, 3200, h.state.clock());
+  checkAudio(h.state, row, "microphone", next, 3200, h.state.clock());
   onAudio(h.state, 1n, ID, "microphone", 3200, h.state.clock(), {
     version: 1n,
     generation: next,
@@ -753,7 +740,7 @@ test("a restored SQLite snapshot preserves identities and unique grants while ab
     );
     recoverRestart(restored);
     assert.equal(requireSession(restoredDb, 1n, ID).state, "active");
-    h.advance(LEASE_MS);
+    h.advance(LEASE_MS + CHECKPOINT_MS);
     assert.equal(expireStaleSessions(restored), 1);
     const row = requireSession(restoredDb, 1n, ID);
     assert.equal(row.state, "stopped");
@@ -837,6 +824,64 @@ test("reservation changes touch only the session's own grants", (t) => {
     .all()
     .map((row) => row.account_id);
   assert.deepEqual(touched, [1n]);
+});
+
+test("frames between checkpoints write nothing, and the lease outlives the last frame by 30 s", (t) => {
+  const h = fixture(t),
+    row = h.create();
+  h.db.exec(
+    "CREATE TEMP TABLE session_writes(at INTEGER); CREATE TEMP TRIGGER count_session_writes AFTER UPDATE ON managed_sessions BEGIN INSERT INTO session_writes VALUES(NEW.updated_at_ms); END;",
+  );
+  const lease = () => requireSession(h.db, 1n, ID).lease_expires_ms!;
+  for (let frame = 0; frame < 1200; frame++) {
+    for (const source of ["microphone", "system"] as const)
+      onAudio(h.state, 1n, ID, source, 1600, h.state.clock());
+    assert.ok(lease() - h.state.clock() >= LEASE_MS, `frame ${frame}`);
+    h.advance(50n);
+  }
+  const writes = h.db
+    .prepare<[], { at: bigint; n: bigint }>(
+      "SELECT at,count(*) AS n FROM session_writes GROUP BY at",
+    )
+    .all();
+  // The first frames open the interval and extend the lease; then one
+  // checkpoint every 5 s.
+  assert.equal(writes.length, 13);
+  assert.ok(writes.every(({ n }) => n <= 3n));
+  h.advance(LEASE_MS - 51n);
+  assert.equal(expireStaleSessions(h.state), 0, "a 30 s gap can still resume");
+  h.advance(CHECKPOINT_MS + 1n);
+  assert.equal(expireStaleSessions(h.state), 1);
+  assert.equal(requireSession(h.db, 1n, row.local_session_id).state, "stopped");
+});
+
+test("an exhausted source ends the other source and quiet accounts leave no limits behind", (t) => {
+  const h = fixture(t, 1000n),
+    row = h.create();
+  const now = h.state.clock();
+  const mic = attachSource(h.state, row, "microphone", now);
+  const system = attachSource(h.state, row, "system", now);
+  checkAudio(h.state, row, "microphone", mic, 32_000, now);
+  const frame = (source: Source, generation: bigint, bytes: number) =>
+    onAudio(h.state, 1n, ID, source, bytes, h.state.clock(), {
+      version: 1n,
+      generation,
+    });
+  assert.equal(frame("microphone", mic, 32_000), "continue");
+  h.advance(1000n);
+  assert.equal(frame("microphone", mic, 32), "exhausted");
+  assert.equal(h.view().pauseReason, "exhausted");
+  assert.notEqual(sourceGeneration(h.state, row.id, "system"), system);
+  assert.throws(() => frame("system", system, 32), {
+    code: "session_conflict",
+  });
+  assert.equal(h.view().settledMs, 1000n);
+  h.advance(999n);
+  expireStaleSessions(h.state);
+  assert.equal(h.state.audioAdmissions.size, 1);
+  h.advance(1n);
+  expireStaleSessions(h.state);
+  assert.equal(h.state.audioAdmissions.size, 0);
 });
 
 test("pause and stop right after a one-second frame bill the forwarded second", (t) => {

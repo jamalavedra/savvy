@@ -122,6 +122,8 @@ test("Fireworks uses Messages without count_tokens or fallbacks and accounts for
   );
 });
 import {
+  CHECKPOINT_MS,
+  LEASE_MS,
   createSession,
   onAudio,
   requireSession,
@@ -2107,7 +2109,7 @@ test("invalid output and cancellation floods hit durable attempt ceilings, and e
       "INSERT INTO provider_requests(account_id,request_key,operation,state,created_at_ms) VALUES(1,'late','advice','pending',?)",
     )
     .run(h.state.clock());
-  h.advance(30_001n);
+  h.advance(LEASE_MS + CHECKPOINT_MS + 1n);
   assert.throws(
     () =>
       h.db
