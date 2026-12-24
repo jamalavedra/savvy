@@ -7,8 +7,10 @@ opening a pull request — it runs formatting, typecheck, lint, the frontend and
 a production build, and Clippy with warnings denied. CI runs the same command.
 
 CI runs the full test suite on macOS and Windows, produces a Windows preview installer, and
-runs `cargo check` on Linux. Native audio and window behavior require testing on the target
-OS. Complete the Windows release acceptance checklist in the README before publishing.
+runs `cargo check` on Linux. A pull request that changes only the backend, website, deploy
+scripts or docs skips macOS, the installer and the Linux check; `main` always runs them. Native
+audio and window behavior require testing on the target OS. Complete the Windows release
+acceptance checklist in the README before publishing.
 
 ## Implementation rules
 

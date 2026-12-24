@@ -14,6 +14,33 @@ permissions:
   contents: read
 
 jobs:
+  # Pull requests that change only the backend, website, deploy scripts or docs
+  # skip the jobs marked `needs: changes`, which cover just the desktop app. Any
+  # other path runs every job. So do pushes to main, and a failure here.
+  changes:
+    name: Changes
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    outputs:
+      app: ${{ steps.paths.outputs.app }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Check whether the desktop app is affected
+        id: paths
+        run: |
+          # The first parent of a pull request's merge commit is its base branch.
+          git diff --name-only --no-renames HEAD^1 HEAD > "$RUNNER_TEMP/paths"
+          if grep -vE '^(backend|www|deploy|docs|plan)/|^[^/]*\.md$' "$RUNNER_TEMP/paths"; then
+            echo "app=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "app=false" >> "$GITHUB_OUTPUT"
+          fi
+
   # These results do not depend on the operating system, so they run once.
   static:
     name: Static checks
@@ -62,6 +89,8 @@ jobs:
   # to wait for one, so all macOS checks share a single job.
   verify:
     name: verify (macos-26)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.app != 'false' }}
     runs-on: macos-26
     steps:
       - name: Checkout repository
@@ -113,6 +142,7 @@ jobs:
 
   # Windows jobs stay on windows-2022: pnpm 10's node-gyp 11 cannot build
   # better-sqlite3 with the VS 2026-only image.
+  # Always runs: its sign-in fixture tests the app against the backend.
   windows-rust:
     name: Windows Rust
     runs-on: windows-2022
@@ -180,6 +210,8 @@ jobs:
 
   windows-installer:
     name: Windows preview installer
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.app != 'false' }}
     runs-on: windows-2022
     steps:
       - name: Checkout repository
@@ -207,6 +239,8 @@ jobs:
   # Linux remains compile-only; its native meeting integrations are not enabled.
   cross-platform-check:
     name: Linux compile check
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.app != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -285,21 +319,29 @@ jobs:
   windows:
     name: verify (windows-2022)
     if: always()
-    needs: [windows-rust, windows-node, windows-installer]
+    needs: [changes, windows-rust, windows-node, windows-installer]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every Windows job to pass
         env:
           RESULTS: ${{ toJSON(needs) }}
-        run: jq -e 'map_values(.result) | ., all(. == "success")' <<< "$RESULTS"
+        run: |
+          # A job may be skipped only when `changes` found the app unaffected.
+          jq -e '(.changes.outputs.app == "false") as $skip
+            | del(.changes) | map_values(.result)
+            | ., all(. == "success" or ($skip and . == "skipped"))' <<< "$RESULTS"
 
   linux:
     name: cross-platform-check (ubuntu-24.04, x86_64-unknown-linux-gnu)
     if: always()
-    needs: [static, cross-platform-check, linux-backend, linux-worker]
+    needs: [changes, static, cross-platform-check, linux-backend, linux-worker]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every Linux job to pass
         env:
           RESULTS: ${{ toJSON(needs) }}
-        run: jq -e 'map_values(.result) | ., all(. == "success")' <<< "$RESULTS"
+        run: |
+          # A job may be skipped only when `changes` found the app unaffected.
+          jq -e '(.changes.outputs.app == "false") as $skip
+            | del(.changes) | map_values(.result)
+            | ., all(. == "success" or ($skip and . == "skipped"))' <<< "$RESULTS"
