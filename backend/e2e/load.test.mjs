@@ -21,6 +21,13 @@ const { WebSocket, WebSocketServer } = require("ws");
 const { SMTPServer } = require("smtp-server");
 const Database = require("better-sqlite3");
 const run = promisify(execFile);
+// The recorded result is the five-minute run; a shorter one compares changes.
+const SECONDS = Number(process.env.SAVVY_LOAD_SECONDS ?? 300);
+const RESULTS =
+  process.env.SAVVY_LOAD_RESULTS ??
+  (SECONDS === 300
+    ? join(root, "backend/e2e/load-results.json")
+    : join(tmpdir(), "savvy-load-results.json"));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const p95 = (samples) =>
   [...samples].sort((a, b) => a - b)[Math.ceil(samples.length * 0.95) - 1];
@@ -209,7 +216,7 @@ test(
         failure;
       const start = performance.now();
       const audio = (async () => {
-        for (let frame = 0; frame < 6000; frame++) {
+        for (let frame = 0; frame < SECONDS * 20; frame++) {
           await sleep(Math.max(0, start + frame * 50 - performance.now()));
           for (const ws of sockets) {
             assert.equal(ws.readyState, WebSocket.OPEN, output);
@@ -220,7 +227,7 @@ test(
         }
       })();
       const traffic = (async () => {
-        for (let i = 0; i < 60; i++) {
+        for (let i = 0; i < SECONDS / 5; i++) {
           await sleep(Math.max(0, start + i * 5000 - performance.now()));
           await Promise.all(
             accounts.map(async ({ credential }) => {
@@ -263,7 +270,7 @@ test(
         failure = error;
       });
       if (failure) throw failure;
-      await sleep(Math.max(0, start + 300000 - performance.now()));
+      await sleep(Math.max(0, start + SECONDS * 1000 - performance.now()));
       // Let the bounded paced queue deliver its tail before testing shutdown.
       for (let i = 0; supplierFrames < sentFrames && i < 100; i++)
         await sleep(20);
@@ -354,11 +361,7 @@ test(
         ...metrics,
         rows,
       };
-      await writeFile(
-        process.env.SAVVY_LOAD_RESULTS ??
-          join(root, "backend/e2e/load-results.json"),
-        JSON.stringify(result, null, 2) + "\n",
-      );
+      await writeFile(RESULTS, JSON.stringify(result, null, 2) + "\n");
       child = spawn(
         process.execPath,
         [join(root, "backend/e2e/load-process.mjs")],
@@ -395,11 +398,7 @@ test(
       }
       result.restartPreservedStoppedSessions = true;
       result.shutdownDuringDelayedCheckout = true;
-      await writeFile(
-        process.env.SAVVY_LOAD_RESULTS ??
-          join(root, "backend/e2e/load-results.json"),
-        JSON.stringify(result, null, 2) + "\n",
-      );
+      await writeFile(RESULTS, JSON.stringify(result, null, 2) + "\n");
       assert.ok(result.accountP95Ms < 1000);
       assert.ok(result.authP95Ms < 1000);
       assert.ok(metrics.eventLoopP99Ms < 100);

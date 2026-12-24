@@ -130,6 +130,9 @@ pnpm --dir backend test:web-return
 pnpm --dir backend test:load
 ```
 
+`test:load` runs for five minutes and records its result; `SAVVY_LOAD_SECONDS=40`
+compares a change quickly on an idle machine and leaves the record alone.
+
 Backend tests include actual 120-second brief and 30-second advice deadlines.
 Supplier fixtures are synthetic. The browser check uses real Better Auth and a local
 SMTP catcher. Set `SAVVY_CHROMIUM` to an installed Chromium executable or install

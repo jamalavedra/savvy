@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { DurableObject } from "cloudflare:workers";
 import worker, { SavvyBackend as Backend } from "../index.ts";
+import { installUsage, note, readUsage, resetUsage } from "./usage.ts";
 
 const PROBE = "/__probe/";
 const DEEPGRAM = "/__deepgram/";
@@ -9,8 +10,20 @@ const SECOND_OF_AUDIO = 32_000;
 type TestEnv = Env & { DEEPGRAM: DurableObjectNamespace };
 
 // The production object plus probes the tests use to mint tokens, read the
-// alarm, send an invitation, hold a Better Auth transaction and reset the object.
+// alarm, send an invitation, hold a Better Auth transaction, reset the object
+// and count its billable storage operations.
 export class SavvyBackend extends Backend {
+  constructor(ctx: DurableObjectState, env: Env) {
+    installUsage(ctx.storage);
+    note("boots");
+    super(ctx, env);
+  }
+
+  override async alarm() {
+    note("alarmsRun");
+    await super.alarm();
+  }
+
   protected override supplierFetch(url: string, init: RequestInit) {
     const fake = (this.env as TestEnv).DEEPGRAM.getByName("fake");
     return fake.fetch(url, init);
@@ -18,7 +31,10 @@ export class SavvyBackend extends Backend {
 
   override async fetch(request: Request) {
     const url = new URL(request.url);
-    if (!url.pathname.startsWith(PROBE)) return super.fetch(request);
+    if (!url.pathname.startsWith(PROBE)) {
+      note("fetches");
+      return super.fetch(request);
+    }
     const probe = url.pathname.slice(PROBE.length);
     const query = url.searchParams;
     if (probe === "token") {
@@ -43,6 +59,11 @@ export class SavvyBackend extends Backend {
     if (probe === "clear-alarm") {
       await this.ctx.storage.deleteAlarm();
       return Response.json(null);
+    }
+    if (probe === "usage") {
+      const usage = readUsage();
+      if (query.has("reset")) resetUsage();
+      return Response.json(usage);
     }
     if (probe === "fire") {
       await this.ctx.storage.setAlarm(Date.now());
