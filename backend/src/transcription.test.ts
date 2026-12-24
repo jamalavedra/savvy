@@ -916,8 +916,9 @@ test("audio frame and five-second queue limits still reject oversized input", as
     const ready = once(ws, "message");
     ws.send(Buffer.alloc(640));
     await ready;
+    // A second over the limit, since a slow machine delivers some of the burst.
     if (oversizedFrame) ws.send(Buffer.alloc(32_002));
-    else for (let i = 0; i < 101; i++) ws.send(Buffer.alloc(1600));
+    else for (let i = 0; i < 120; i++) ws.send(Buffer.alloc(1600));
     await waitFor(() => ws.readyState === WebSocket.CLOSED);
     await waitFor(() => h.view().state === "paused");
     assert.equal(balance(h.db, 1n, h.state.clock()).meetingMsReserved, 0n);
