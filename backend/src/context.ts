@@ -183,14 +183,16 @@ export function briefPrompt(request: BriefRequest) {
   ]);
 }
 export function advicePrompt(request: AdviceRequest) {
+  // From what a meeting keeps to what each request changes: Fireworks charges
+  // less for the longest prefix that matches a recent request.
   const context = {
-    trigger: request.trigger,
     hardConstraints: request.hardConstraints,
     meetingBrief: request.briefMarkdown,
-    evidence: request.evidence,
     meetingLedger: request.meetingLedger,
+    evidence: request.evidence,
     recentTranscript: request.recentTurns,
     focalTurnIds: request.focalTurnIds,
+    trigger: request.trigger,
   };
   const rule =
     request.trigger === "manual"
@@ -220,6 +222,27 @@ export function briefOutputSchema(request: BriefRequest) {
   }
   return schema;
 }
+/**
+ * The advice schema as the prompt states it. `adviceOutputSchema` adds each
+ * request's IDs to constrain the output; stating them would change the start of
+ * every prompt. The prompt already limits IDs to those in its context.
+ */
+export const statedAdviceSchema = (() => {
+  const schema = structuredClone(contracts.adviceSchema);
+  const properties = schema.properties as Record<
+    string,
+    Record<string, unknown>
+  >;
+  const memory = properties.memoryUpdates.items as Record<string, unknown>;
+  const memoryProperties = memory.properties as typeof properties;
+  for (const ids of [
+    properties.evidenceIds,
+    properties.turnIds,
+    memoryProperties.sourceTurnIds,
+  ])
+    ids.uniqueItems = true;
+  return schema;
+})();
 export function adviceOutputSchema(request: AdviceRequest) {
   const schema = structuredClone(contracts.adviceSchema);
   const properties = schema.properties as Record<

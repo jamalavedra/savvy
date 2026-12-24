@@ -20,6 +20,7 @@ import {
   recordOutcome,
 } from "./ai.js";
 import {
+  statedAdviceSchema,
   briefRequest,
   adviceRequest,
   briefOutputSchema,
@@ -261,7 +262,12 @@ export async function postBrief(
     try {
       await checkInput(state, upstream, 120_000, signal);
       brief = validateBrief(
-        await generate(state, upstream, 4096, account, key, signal),
+        await generate(state, upstream, {
+          maxTokens: 4096,
+          account,
+          key,
+          signal,
+        }),
         body.request,
       );
       signal.throwIfAborted();
@@ -356,6 +362,16 @@ export function completeRequest(
 // conservative byte bound, so leave enough room for a full generated brief.
 const adviceInputLimit = (state: ServiceState) =>
   state.config.aiProvider === "fireworks" ? 40_000 : 24_000;
+const adviceRequestBody = (
+  state: ServiceState,
+  request: z.infer<typeof adviceRequest>,
+) =>
+  requestBody(
+    state,
+    advicePrompt(request),
+    adviceOutputSchema(request),
+    statedAdviceSchema,
+  );
 export async function checkMeetingContext(
   state: ServiceState,
   account: bigint,
@@ -406,7 +422,7 @@ export async function checkMeetingContext(
       .immediate();
     await checkInput(
       state,
-      requestBody(state, advicePrompt(request), adviceOutputSchema(request)),
+      adviceRequestBody(state, request),
       adviceInputLimit(state) - 8_000,
       signal,
     );
@@ -511,14 +527,16 @@ export async function recommend(
     registered = true;
     signal = AbortSignal.any([signal, controller.signal]);
     try {
-      const upstream = requestBody(
-        state,
-        advicePrompt(body.request),
-        adviceOutputSchema(body.request),
-      );
+      const upstream = adviceRequestBody(state, body.request);
       await checkInput(state, upstream, adviceInputLimit(state), signal);
       const advice = validateAdvice(
-        await generate(state, upstream, 1024, account, key, signal),
+        await generate(state, upstream, {
+          maxTokens: 1024,
+          account,
+          key,
+          signal,
+          conversation: id,
+        }),
         body.request,
       );
       signal.throwIfAborted();

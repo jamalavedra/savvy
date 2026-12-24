@@ -49,10 +49,12 @@ test("provider failure logs contain only the HTTP status", async (t) => {
     generate(
       h.state,
       requestBody(h.state, "invented", contracts.adviceSchema),
-      1024,
-      1n,
-      "private-log",
-      new AbortController().signal,
+      {
+        maxTokens: 1024,
+        account: 1n,
+        key: "private-log",
+        signal: new AbortController().signal,
+      },
     ),
     (error: unknown) =>
       error instanceof ApiError && error.code === "provider_unavailable",
@@ -97,14 +99,12 @@ test("Fireworks uses Messages without count_tokens or fallbacks and accounts for
       error instanceof ApiError && error.code === "context_too_large",
   );
   assert.equal(h.calls.length, 1);
-  await generate(
-    h.state,
-    body,
-    1024,
-    1n,
-    "budget",
-    new AbortController().signal,
-  );
+  await generate(h.state, body, {
+    maxTokens: 1024,
+    account: 1n,
+    key: "budget",
+    signal: new AbortController().signal,
+  });
   assert.equal(h.calls[1].body.max_tokens, 4096);
   assert.equal(
     (h.calls[1].body.output_config as { effort: string }).effort,
@@ -231,7 +231,11 @@ async function fixture(
     authorizer?: (db: Db, clock: () => bigint) => Authorizer;
   } = {},
 ) {
-  const calls: { path: string; body: Record<string, unknown> }[] = [];
+  const calls: {
+    path: string;
+    body: Record<string, unknown>;
+    affinity: string | string[] | undefined;
+  }[] = [];
   let output: unknown = brief;
   let status = 200;
   let tokenCount = 100;
@@ -242,7 +246,11 @@ async function fixture(
     let raw = "";
     for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw) as Record<string, unknown>;
-    calls.push({ path: req.url!, body });
+    calls.push({
+      path: req.url!,
+      body,
+      affinity: req.headers["x-session-affinity"],
+    });
     if (options.env?.SAVVY_FIREWORKS_API_KEY) {
       assert.equal(req.headers.authorization, "Bearer synthetic");
       assert.equal(req.headers["x-api-key"], undefined);
@@ -1120,6 +1128,65 @@ test("validators reject output the desktop would reject after settlement", () =>
     },
   ])
     assert.throws(() => validateBrief(invalid, parsed), /output limits/);
+});
+
+test("consecutive advice requests share their prompt up to what the meeting changed", async (t) => {
+  const h = await fixture(t, { env: { SAVVY_FIREWORKS_API_KEY: "synthetic" } });
+  h.live();
+  const next = "00000000-0000-0000-0000-0000000000ff";
+  const briefMarkdown = "Cedar scope and pricing. ".repeat(200);
+  for (const [index, id] of [TURN, next].entries()) {
+    const evidenceId = index ? next : SOURCE;
+    h.setOutput({ ...advice, turnIds: [id], evidenceIds: [evidenceId] });
+    const result = await h.post(`/v1/sessions/${SESSION}/recommendations`, {
+      idempotencyKey: `prefix-${index}`,
+      leaseVersion: 1,
+      request: {
+        ...adviceRequest,
+        briefMarkdown,
+        trigger: "opportunity",
+        recentTurns: adviceRequest.recentTurns.map((turn) => ({ ...turn, id })),
+        evidence: adviceRequest.evidence.map((item) => ({
+          ...item,
+          id: evidenceId,
+        })),
+        focalTurnIds: [id],
+      },
+    });
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    h.audio();
+  }
+  const [first, second] = h.calls.map(({ body }) => ({
+    system: body.system as string,
+    prompt: (body.messages as { content: string }[])[0].content,
+    schema: (
+      body.output_config as { format: { schema: { properties: object } } }
+    ).format.schema.properties as Record<string, { items: unknown }>,
+  }));
+  assert.equal(second.system, first.system);
+  assert.match(first.system, /Output schema: \{/);
+  assert.ok(!first.system.includes(TURN));
+  // Repeated IDs void a paid answer, so the prompt has to rule them out.
+  assert.equal(first.system.match(/"uniqueItems":true/g)?.length, 3);
+  let shared = 0;
+  while (first.prompt[shared] === second.prompt[shared]) shared++;
+  assert.ok(
+    first.prompt.slice(0, shared).includes(JSON.stringify(briefMarkdown)),
+    "the brief is part of the shared prefix",
+  );
+  // The schema that constrains decoding still names this request's IDs only.
+  assert.deepEqual(second.schema.turnIds.items, {
+    type: "string",
+    enum: [next],
+  });
+  assert.deepEqual(second.schema.evidenceIds.items, {
+    type: "string",
+    enum: [next],
+  });
+  assert.deepEqual(
+    h.calls.map(({ affinity }) => affinity),
+    [SESSION, SESSION],
+  );
 });
 
 test("tiny keepalives cannot authorize paid advice but sustained audio can", async (t) => {
