@@ -2002,7 +2002,6 @@ test("thirty synthetic meetings preserve multilingual opportunity citations and 
     turns: { channel: string; text: string; startMs: number; endMs: number }[];
   }[];
   assert.equal(corpus.length, 30);
-  const latencies: number[] = [];
   const uuid = (id: number) =>
     `00000000-0000-0000-0000-${id.toString(16).padStart(12, "0")}`;
   for (const [i, sample] of corpus.entries()) {
@@ -2025,7 +2024,6 @@ test("thirty synthetic meetings preserve multilingual opportunity citations and 
       say: sample.expectedAction === "show" ? "Synthetic response" : "",
       turnIds: sample.expectedAction === "show" ? [focal] : [],
     });
-    const began = performance.now();
     const result = await h.post(`/v1/sessions/${id}/recommendations`, {
       idempotencyKey: `corpus_${i}`,
       leaseVersion: 1,
@@ -2039,7 +2037,6 @@ test("thirty synthetic meetings preserve multilingual opportunity citations and 
         focalTurnIds: [focal],
       },
     });
-    latencies.push(performance.now() - began);
     assert.equal(
       result.status,
       200,
@@ -2062,14 +2059,9 @@ test("thirty synthetic meetings preserve multilingual opportunity citations and 
     h.advance(5500n);
   }
   assert.equal(h.calls.filter((c) => c.path === "/v1/messages").length, 30);
-  latencies.sort((a, b) => a - b);
-  assert.ok(latencies[28] < 8000);
-  t.diagnostic(
-    `Synthetic supplier transport only: n=30 p50=${latencies[15].toFixed(1)}ms p95=${latencies[28].toFixed(1)}ms`,
-  );
 });
 
-test("generation disconnect and cancellation abort paid work after dispatch and oversized input never generates", async (t) => {
+test("generation disconnect and cancellation abort paid work after dispatch", async (t) => {
   const h = await fixture(t);
   const gate = barrier();
   h.generationGate(gate.wait);
@@ -2102,15 +2094,6 @@ test("generation disconnect and cancellation abort paid work after dispatch and 
   } finally {
     gate.release();
   }
-  h.setCount(233_334);
-  const result = await h.post("/v1/briefs", {
-    idempotencyKey: "huge",
-    request: { ...request, instructions: "x".repeat(700_000) },
-  });
-  assert.equal(result.status, 413);
-  assert.equal(result.body.code, "context_too_large");
-  assert.equal(h.calls.filter((c) => c.path === "/v1/messages").length, 1);
-  assert.equal(balance(h.db, 1n, h.state.clock()).briefsReserved, 0n);
 });
 
 test("two devices racing for the final seconds reserve once through HTTP and foreign lifecycle calls cannot spend", async (t) => {

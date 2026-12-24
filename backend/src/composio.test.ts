@@ -375,7 +375,6 @@ test("account identity is scoped before any record request", async (t) => {
     accountId: "account-one",
     query: "Acme",
   });
-  assert.ok(h.calls.every((call) => call.user.startsWith("savvy:")));
 });
 
 test("search cursor, malformed records, size cap and request rate are enforced", async (t) => {

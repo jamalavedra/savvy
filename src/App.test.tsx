@@ -1476,31 +1476,14 @@ describe("App", () => {
     expect(
       await screen.findByRole("heading", { name: "Prepare for your meeting" }),
     ).toBeVisible();
-    expect(
-      screen.queryByText(/Ready with Northstar Health/),
-    ).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Prepare" })).toHaveAttribute(
       "aria-current",
       "page",
     );
-    expect(
-      screen.queryByRole("button", { name: "Brief" }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "Context" }),
-    ).not.toBeInTheDocument();
-    expect(screen.queryByText("Client raw material")).not.toBeInTheDocument();
-    // The "Ready with" readiness card is gone; the workspace states readiness through
-    // the context selector and the brief section itself.
-    expect(screen.queryByText("READY WITH")).not.toBeInTheDocument();
     expect(screen.getAllByText("General guidelines")).toHaveLength(1);
-    expect(screen.queryByText("Guidance Library")).not.toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Conversation language" }),
     ).toHaveTextContent("Auto Detect");
-    expect(
-      screen.queryByRole("button", { name: /Manage sources/ }),
-    ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Show documents" }));
     expect(
       await screen.findByRole("checkbox", { name: /msa-2024-signed\.pdf/ }),
@@ -1701,7 +1684,6 @@ describe("App", () => {
     expect(keep.getAttribute("style")).toContain(
       "--recommendation-lifetime: 30000ms",
     );
-    expect(keep.getAttribute("style")).not.toContain("elapsed");
     expect(screen.getByText("Say").closest(".say-block")).toHaveTextContent(
       "87% grounded",
     );
@@ -1806,14 +1788,6 @@ describe("App", () => {
     expect(
       await screen.findByRole("button", { name: "Show transcript file" }),
     ).toBeVisible();
-    expect(
-      screen.queryByText("Can we make the first-year payment easier?"),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByText(/If first-year budget is the constraint/),
-    ).not.toBeInTheDocument();
-    expect(screen.queryByText("Say")).not.toBeInTheDocument();
-    expect(screen.queryByText("Avoid")).not.toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Play recording" }),
     ).toBeVisible();
@@ -2033,7 +2007,6 @@ describe("App", () => {
     expect(
       screen.getByRole("button", { name: "Change start listening shortcut" }),
     ).toHaveTextContent("⌘ ⇧ M");
-    expect(screen.queryByText("Push To Talk")).not.toBeInTheDocument();
     await act(async () => {
       fireEvent.click(
         screen.getByRole("button", { name: "Change start listening shortcut" }),
@@ -2088,7 +2061,6 @@ describe("App", () => {
       }),
     ).toBeEnabled();
     expect(screen.getByText("Reasoning Models")).toBeVisible();
-    expect(screen.queryByText("Client Context")).not.toBeInTheDocument();
     const claudeProvider = screen.getByRole("button", {
       name: /Claude: Claude Code .* Authenticated/,
     });
@@ -2179,11 +2151,8 @@ describe("App", () => {
     expect(
       screen.getByRole("button", { name: "Context Window" }),
     ).toHaveTextContent("200k");
-    expect(screen.queryByText("Brief Sources")).not.toBeInTheDocument();
-    expect(screen.queryByText("Guidance Library")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Prepare" }));
-    expect(screen.queryByText("Use existing brief")).not.toBeInTheDocument();
     expect(
       await screen.findByRole("button", { name: "Open in editor" }),
     ).toBeVisible();

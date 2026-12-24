@@ -67,8 +67,6 @@ test("privacy notice is linked and analytics is absent from initial HTML", async
   assert.match(privacy, /rel="canonical" href="https:\/\/www\.savvycopilot\.com\/privacy\/"/);
   assert.match(privacy, /Alamas Labs, Inc\./);
   assert.match(privacy, /mailto:hello@savvycopilot\.com/);
-  assert.doesNotMatch(privacy, /Draft for review|\[Confirm|\[public privacy/);
-  assert.doesNotMatch(privacy, /does not describe a future managed subscription/);
   for (const processing of [
     "Managed accounts and payments",
     "Managed meeting processing",

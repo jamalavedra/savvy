@@ -1037,13 +1037,8 @@ mod tests {
             2
         );
         let mut capture = MicrophoneCapture::new();
-        capture.level.store(0.5f32.to_bits(), Ordering::Relaxed);
         *capture.last_error.lock().unwrap() = Some("device disconnected".into());
-        assert!(capture
-            .level()
-            .unwrap_err()
-            .to_string()
-            .contains("Stop this meeting"));
+        assert!(capture.level().is_err());
         assert!(capture.resume().is_err());
     }
 

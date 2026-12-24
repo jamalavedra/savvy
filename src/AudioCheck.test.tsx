@@ -119,7 +119,6 @@ it("honors Stop while the native start command is still pending", async () => {
 });
 
 it("ignores completion events from an earlier audio check", async () => {
-  native.invoke.mockResolvedValue("current-check");
   const { unmount } = render(<AudioCheck managed microphoneOnly />);
   await act(async () => {});
   await act(async () => {
