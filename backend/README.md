@@ -133,10 +133,15 @@ pnpm --dir backend test:native-auth
 pnpm --dir backend test:package
 pnpm --dir backend test:web-return
 pnpm --dir backend test:load
+pnpm --dir backend test:workerd
 ```
 
 `test:load` runs for five minutes and records its result; `SAVVY_LOAD_SECONDS=40`
 compares a change quickly on an idle machine and leaves the record alone.
+`test:workerd` includes budgets for the rows a meeting, a request and an idle minute
+may read and write. Cloudflare bills rows written, and audio arrives 40 frames a second
+per meeting, so per-frame state belongs in memory and reaches SQLite at the five-second
+checkpoint.
 
 Backend tests include actual 120-second brief and 30-second advice deadlines.
 Supplier fixtures are synthetic. The browser check uses real Better Auth and a local
