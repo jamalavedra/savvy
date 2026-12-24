@@ -14,52 +14,21 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    strategy:
-      fail-fast: false
-      matrix:
-        # pnpm 10's node-gyp 11 cannot build better-sqlite3 with the VS 2026-only image.
-        platform: [macos-26, windows-2022]
-    runs-on: ${{ matrix.platform }}
+  # These results do not depend on the operating system, so they run once.
+  static:
+    name: Static checks
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+      - name: Set up Node
+        uses: ./.github/actions/setup-node
 
-      - name: Setup Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 22
-          cache: pnpm
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-
-      # The backend and website keep their own lockfiles; verify runs their checks too.
-      - name: Install backend dependencies
-        run: pnpm --dir backend install --frozen-lockfile
-
-      - name: Install website dependencies
-        run: pnpm --dir www install --frozen-lockfile
-
-      - name: Format and frontend checks
-        run: pnpm format:check && pnpm typecheck && pnpm lint && pnpm test
-
-      - name: Rust tests
-        run: pnpm test:rust
-
-      - name: Backend checks
-        run: pnpm --dir backend typecheck && pnpm --dir backend test
-
-      - name: Build and lint
-        run: pnpm build && cargo clippy --workspace --all-targets --locked -- -D warnings && pnpm --dir backend build
+      - name: Check formatting, types and lint
+        run: pnpm format:check && pnpm typecheck && pnpm lint
 
       - name: Audit frontend dependencies
         run: pnpm audit --audit-level=moderate
@@ -69,6 +38,56 @@ jobs:
 
       - name: Audit website dependencies
         run: pnpm --dir www audit --audit-level=moderate
+
+      # Licenses, advisories, and dependency sources. The policy and every
+      # exemption live in deny.toml, which names the targets to check.
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@5b4d68e2e660441203ab128a23676f1e4faf1532 # v2.86.3
+        with:
+          tool: cargo-deny
+
+      - name: Check dependencies
+        run: cargo deny check
+
+      # pnpm enforces minimumReleaseAge itself; Cargo needs this check.
+      - name: Enforce crate release cooldown
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_REF"
+          node scripts/check-crate-age.mjs FETCH_HEAD
+
+  # GitHub often has no macOS runner free, and every extra job is another chance
+  # to wait for one, so all macOS checks share a single job.
+  verify:
+    name: verify (macos-26)
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: ./.github/actions/setup-node
+        with:
+          packages: . backend www
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: Frontend tests
+        run: pnpm test
+
+      - name: Rust tests
+        run: pnpm test:rust
+
+      - name: Backend tests
+        run: pnpm --dir backend test
+
+      - name: Build and lint
+        run: pnpm build && cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Install browser
         run: pnpm --dir backend exec playwright install chromium
@@ -83,8 +102,6 @@ jobs:
         run: pnpm --dir backend test:native-auth
 
       - name: Package fixture
-        # Exercises Unix deploy scripts; Windows packaging is built below.
-        if: runner.os != 'Windows'
         run: pnpm --dir backend test:package
 
       - name: Web return fixture
@@ -94,32 +111,93 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: pnpm --dir backend test:load
 
-      # Licenses, advisories, and dependency sources. The policy and every
-      # exemption live in deny.toml.
-      - name: Install cargo-deny
-        uses: taiki-e/install-action@5b4d68e2e660441203ab128a23676f1e4faf1532 # v2.86.3
+  # Windows jobs stay on windows-2022: pnpm 10's node-gyp 11 cannot build
+  # better-sqlite3 with the VS 2026-only image.
+  windows-rust:
+    name: Windows Rust
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          tool: cargo-deny
+          persist-credentials: false
 
-      - name: Check dependencies
-        run: cargo deny check
+      - name: Set up Node
+        uses: ./.github/actions/setup-node
+        with:
+          packages: . backend
 
-      # pnpm enforces minimumReleaseAge itself; Cargo needs this check.
-      - name: Enforce crate release cooldown
-        if: github.event_name == 'pull_request' && runner.os != 'Windows'
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          git fetch --no-tags --depth=1 origin "$BASE_REF"
-          node scripts/check-crate-age.mjs FETCH_HEAD
+      - name: Rust cache
+        uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: Rust tests
+        run: pnpm test:rust
+
+      - name: Build and lint
+        run: pnpm build && cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Install browser
+        run: pnpm --dir backend exec playwright install chromium
+
+      - name: Native auth fixture
+        run: pnpm --dir backend test:native-auth
+
+  windows-node:
+    name: Windows app and backend
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: ./.github/actions/setup-node
+        with:
+          packages: . backend www
+
+      - name: Frontend tests
+        run: pnpm test
+
+      - name: Backend tests
+        run: pnpm --dir backend test
+
+      - name: Install browser
+        run: pnpm --dir backend exec playwright install chromium
+
+      - name: Browser sign-in fixture
+        run: pnpm --dir backend test:browser
+
+      - name: Desktop fixture
+        run: pnpm --dir backend test:desktop
+
+      - name: Web return fixture
+        run: pnpm --dir backend test:web-return
+
+      - name: Mixed managed load
+        if: github.event_name == 'workflow_dispatch'
+        run: pnpm --dir backend test:load
+
+  windows-installer:
+    name: Windows preview installer
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: ./.github/actions/setup-node
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
       - name: Build Windows preview installer
-        if: runner.os == 'Windows'
         shell: bash
         run: pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
       - name: Upload Windows preview installer
-        if: runner.os == 'Windows'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: savvy-windows-x64-preview
@@ -128,13 +206,8 @@ jobs:
 
   # Linux remains compile-only; its native meeting integrations are not enabled.
   cross-platform-check:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-    runs-on: ${{ matrix.platform }}
+    name: Linux compile check
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -142,7 +215,6 @@ jobs:
           persist-credentials: false
 
       - name: Install Linux system dependencies
-        if: runner.os == 'Linux'
         timeout-minutes: 10
         run: |
           # The Azure mirror can stall package downloads; retain Ubuntu's HTTPS mirrors.
@@ -154,33 +226,80 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          key: ${{ matrix.target }}
+          key: x86_64-unknown-linux-gnu
+
+      - name: Set up Node
+        uses: ./.github/actions/setup-node
 
       # The frontend must exist before tauri-build runs, and `cargo check` does not
       # invoke the beforeBuildCommand.
-      - name: Setup pnpm
-        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
-
-      - name: Setup Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 22
-          cache: pnpm
-
       - name: Build frontend
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm build
+        run: pnpm build
 
       - name: Cargo check
         run: cargo check --workspace --all-targets --locked
 
-      - name: Linux backend checks
-        if: runner.os == 'Linux'
-        run: |
-          pnpm --dir backend install --frozen-lockfile
-          pnpm --dir backend typecheck
-          pnpm --dir backend test
-          pnpm --dir backend test:workerd
-          pnpm --dir backend build
-          pnpm --dir backend test:package
+  linux-backend:
+    name: Linux backend
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The backend's type check also reads the app's shared components.
+      - name: Set up Node
+        uses: ./.github/actions/setup-node
+        with:
+          packages: . backend
+
+      - name: Type check
+        run: pnpm --dir backend typecheck
+
+      - name: Backend tests
+        run: pnpm --dir backend test
+
+      - name: Package fixture
+        run: pnpm --dir backend test:package
+
+  linux-worker:
+    name: Linux Worker tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: ./.github/actions/setup-node
+        with:
+          packages: . backend
+
+      - name: Worker tests
+        run: pnpm --dir backend test:workerd
+
+  # Branch protection requires the next two names, and `verify (macos-26)` above.
+  # A new job blocks merging only once it is in one of these `needs` lists.
+  windows:
+    name: verify (windows-2022)
+    if: always()
+    needs: [windows-rust, windows-node, windows-installer]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every Windows job to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'map_values(.result) | ., all(. == "success")' <<< "$RESULTS"
+
+  linux:
+    name: cross-platform-check (ubuntu-24.04, x86_64-unknown-linux-gnu)
+    if: always()
+    needs: [static, cross-platform-check, linux-backend, linux-worker]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every Linux job to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'map_values(.result) | ., all(. == "success")' <<< "$RESULTS"
