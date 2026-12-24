@@ -292,6 +292,8 @@ function migrateSchema(db: Db) {
       ["subscriptions", "checked_at_ms", "INTEGER NOT NULL DEFAULT 0"],
       ["reversals", "refunded", "INTEGER NOT NULL DEFAULT 0"],
       ["reversals", "disputed", "INTEGER NOT NULL DEFAULT 0"],
+      ["billing_sync", "started_ms", "INTEGER"],
+      ["billing_sync", "swept_ms", "INTEGER"],
     ];
     for (const [table, field, definition] of columns) {
       const exists = db

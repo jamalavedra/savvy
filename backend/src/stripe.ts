@@ -13,6 +13,7 @@ import {
   reserveAttempt,
   insertGrant,
   recordUsage,
+  max,
   MS_PER_HOUR,
 } from "./billing.js";
 import {
@@ -23,6 +24,13 @@ import {
 } from "./catalog.js";
 import { randomUUID, createHmac, timingSafeEqual } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
+
+const DAY_MS = 86_400_000n;
+const SWEEP_OVERLAP_MS = 3_600_000n;
+// Webhooks, the event sweep and an account's own reads report changes first.
+// These re-reads only catch what all three missed.
+export const RECHECK_MS = 3_600_000n;
+export const LAPSED_RECHECK_MS = 300_000n;
 
 export const billingDeadline = new AsyncLocalStorage<AbortSignal>();
 function checkDeadline() {
@@ -1031,77 +1039,98 @@ async function reconcilePending(state: ServiceState) {
   }
 }
 
+/**
+ * Records the events webhooks missed. Stripe lists 30 days of them, newest
+ * first, so a sweep stops an hour before the start of the last one that
+ * finished; the first sweep of each day covers all 30, for events listed late.
+ * An interrupted sweep resumes from the last page it completed.
+ */
 async function reconcileEvents(state: ServiceState) {
-  const saved = state.db
-    .prepare<[], { cursor: string | null }>(
-      "SELECT cursor FROM billing_sync WHERE id=1",
-    )
-    .get()!.cursor;
-  let cursor = saved ? `&starting_after=${stripeId(saved)}` : "";
+  const sync = state.db
+    .prepare<
+      [],
+      {
+        cursor: string | null;
+        started_ms: bigint | null;
+        swept_ms: bigint | null;
+      }
+    >("SELECT cursor,started_ms,swept_ms FROM billing_sync WHERE id=1")
+    .get()!;
+  // An earlier release saves a cursor without its start, so begin again.
+  let cursor = sync.started_ms === null ? null : sync.cursor;
+  const started = cursor === null ? state.clock() : sync.started_ms!;
+  const swept = sync.swept_ms;
+  const since =
+    swept !== null && swept / DAY_MS === started / DAY_MS
+      ? `&created[gte]=${max(0n, swept - SWEEP_OVERLAP_MS) / 1000n}`
+      : "";
   for (let page = 0; page < 10; page++) {
     checkDeadline();
-    const events = await get(state, `events?limit=100${cursor}`);
+    const after = cursor === null ? "" : `&starting_after=${stripeId(cursor)}`;
+    const events = await get(state, `events?limit=100${since}${after}`);
     if (!Array.isArray(events.data))
       throw new ApiError("provider_unavailable", "invalid event list");
-    let pageCursor: string | undefined;
-    for (const value of events.data) {
-      checkDeadline();
-      let event: StripeObject, id: string;
-      try {
-        event = stripeObject(value);
-        id = stripeId(event.id);
-      } catch (error) {
-        logRetry("event without usable identity", error);
-        continue;
-      }
-      const kind = typeof event.type === "string" ? event.type : "invalid";
-      let object = "",
-        rejected = false;
-      try {
-        if (typeof event.type !== "string")
-          throw new ApiError("invalid_request", "missing event type");
-        object = eventObjectId(event, kind);
-      } catch (error) {
-        rejected = true;
-        logRetry("rejected event envelope", error);
-      }
-      state.db
-        .transaction(() => {
-          state.db
-            .prepare(
-              "INSERT OR IGNORE INTO billing_events(stripe_event_id,event_type,status,related_ids,created_at_ms) VALUES(?,?,?,?,?)",
-            )
-            .run(
-              id,
-              kind,
-              rejected ? "rejected" : "pending",
-              object,
-              state.clock(),
-            );
-          state.db
-            .prepare("UPDATE billing_sync SET cursor=? WHERE id=1")
-            .run(id);
-        })
-        .immediate();
-      pageCursor = id;
-      if (rejected) continue;
-      try {
-        await processEvent(state, event);
-      } catch (error) {
-        logRetry("event", error);
-      }
-    }
+    const last = await recordEvents(state, events.data);
     if (events.has_more !== true) {
-      state.db.prepare("UPDATE billing_sync SET cursor=NULL WHERE id=1").run();
+      state.db
+        .prepare(
+          "UPDATE billing_sync SET cursor=NULL,started_ms=NULL,swept_ms=? WHERE id=1",
+        )
+        .run(started);
       break;
     }
-    if (!pageCursor)
+    if (last === undefined)
       throw new ApiError(
         "provider_unavailable",
         "event page has no usable cursor",
       );
-    cursor = `&starting_after=${pageCursor}`;
+    cursor = last;
+    state.db
+      .prepare("UPDATE billing_sync SET cursor=?,started_ms=? WHERE id=1")
+      .run(cursor, started);
   }
+}
+
+/** Records and processes one page, returning the last usable event ID on it. */
+async function recordEvents(state: ServiceState, page: unknown[]) {
+  let last: string | undefined;
+  for (const value of page) {
+    checkDeadline();
+    let event: StripeObject, id: string;
+    try {
+      event = stripeObject(value);
+      id = stripeId(event.id);
+    } catch (error) {
+      logRetry("event without usable identity", error);
+      continue;
+    }
+    const kind = typeof event.type === "string" ? event.type : "invalid";
+    let object = "",
+      rejected = false;
+    try {
+      if (typeof event.type !== "string")
+        throw new ApiError("invalid_request", "missing event type");
+      object = eventObjectId(event, kind);
+    } catch (error) {
+      rejected = true;
+      logRetry("rejected event envelope", error);
+    }
+    const { changes } = state.db
+      .prepare(
+        "INSERT OR IGNORE INTO billing_events(stripe_event_id,event_type,status,related_ids,created_at_ms) VALUES(?,?,?,?,?)",
+      )
+      .run(id, kind, rejected ? "rejected" : "pending", object, state.clock());
+    last = id;
+    // A known event is settled or left to reconcilePending. Trying it again here
+    // would let a page of failing lookups use up every sweep.
+    if (rejected || changes === 0) continue;
+    try {
+      await processEvent(state, event);
+    } catch (error) {
+      logRetry("event", error);
+    }
+  }
+  return last;
 }
 
 export async function reconcilePurchases(state: ServiceState) {
@@ -1281,12 +1310,18 @@ export async function reconcilePurchases(state: ServiceState) {
   }
 }
 
+/**
+ * Re-reads subscriptions whose status was last applied too long ago. That is
+ * `updated_at_ms`: a failed read, or an account read that only looked for a
+ * renewal, moves `checked_at_ms`, which here only sets the order.
+ */
 async function reconcileSubscriptions(state: ServiceState) {
+  const now = state.clock();
   const subscriptions = state.db
-    .prepare<[], { stripe_subscription_id: string }>(
-      "SELECT stripe_subscription_id FROM subscriptions WHERE status NOT IN ('canceled','incomplete_expired') ORDER BY checked_at_ms,id LIMIT 100",
+    .prepare<[bigint, bigint, bigint], { stripe_subscription_id: string }>(
+      "SELECT stripe_subscription_id FROM subscriptions WHERE status NOT IN ('canceled','incomplete_expired') AND updated_at_ms<=CASE WHEN COALESCE(paid_through_ms,0)<=? THEN ? ELSE ? END ORDER BY checked_at_ms,id LIMIT 100",
     )
-    .all();
+    .all(now, now - LAPSED_RECHECK_MS, now - RECHECK_MS);
   for (const row of subscriptions) {
     checkDeadline();
     const subscription = stripeId(row.stripe_subscription_id);
@@ -1335,7 +1370,7 @@ async function reconcileSubscriptions(state: ServiceState) {
 
 export async function refreshRenewal(state: ServiceState, account: bigint) {
   if (!state.config.billing) return;
-  await refreshOrganizationForAccount(state, account);
+  await refreshOrganizationForAccount(state, account, { ifNeeded: true });
   let release: () => void;
   try {
     release = acquireBilling(state, `account:${account}`);

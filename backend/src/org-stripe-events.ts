@@ -18,6 +18,8 @@ import {
   type Checkout,
 } from "./org-stripe.js";
 import {
+  LAPSED_RECHECK_MS,
+  RECHECK_MS,
   acquireBilling,
   billingDeadline,
   field,
@@ -620,23 +622,38 @@ export async function refreshOrganizationLocked(
       current,
     );
 }
+/**
+ * Selects teams `o` whose subscription `s` needs a read: a purchase or seat
+ * change is unsettled, or the last read is too old. Binds the current time, the
+ * oldest acceptable read once the paid time ran out, and the oldest otherwise.
+ */
+const NEEDS_READ = `(COALESCE(s.checked_at_ms,0)<=CASE WHEN s.status NOT IN ('canceled','incomplete_expired') AND COALESCE(s.paid_through_ms,0)<=? THEN ? ELSE ? END
+      OR EXISTS(SELECT 1 FROM organization_checkouts c WHERE c.organization_id=o.id AND c.state IN ('pending','payment_pending','unknown'))
+      OR EXISTS(SELECT 1 FROM organization_quantity_changes q WHERE q.organization_id=o.id AND q.state IN ('pending','unknown')))`;
+
+/**
+ * Reads a member's team billing from Stripe, at most every 5 s. With
+ * `ifNeeded`, a paid-up team with nothing unsettled is left to the hourly read,
+ * so its members' account and meeting requests do not wait for Stripe.
+ */
 export async function refreshOrganizationForAccount(
   state: ServiceState,
   account: bigint,
+  { ifNeeded = false } = {},
 ) {
   if (!state.config.billing) return;
+  const now = state.clock();
   const member = state.db
     .prepare<
-      [bigint],
+      bigint[],
       { organization_id: bigint; checked_at_ms: bigint | null }
     >(
-      "SELECT m.organization_id,s.checked_at_ms FROM organization_members m LEFT JOIN organization_subscriptions s ON s.organization_id=m.organization_id WHERE m.account_id=?",
+      `SELECT o.id AS organization_id,s.checked_at_ms FROM organization_members m JOIN organizations o ON o.id=m.organization_id LEFT JOIN organization_subscriptions s ON s.organization_id=o.id WHERE m.account_id=?${ifNeeded ? ` AND ${NEEDS_READ}` : ""}`,
     )
-    .get(account);
+    .get(account, ...(ifNeeded ? [now, now, now - RECHECK_MS] : []));
   if (
     !member ||
-    (member.checked_at_ms !== null &&
-      state.clock() - member.checked_at_ms < 5_000n)
+    (member.checked_at_ms !== null && now - member.checked_at_ms < 5_000n)
   )
     return;
   let release: (() => void) | undefined;
@@ -672,12 +689,13 @@ export async function refreshOrganizationForAccount(
 }
 export async function reconcileOrganizationBilling(state: ServiceState) {
   if (!state.config.billing) return;
+  const now = state.clock();
   const orgs = state.db
-    .prepare<[], { id: bigint }>(
-      `SELECT o.id FROM organizations o LEFT JOIN organization_subscriptions s ON s.organization_id=o.id WHERE o.stripe_customer_id IS NOT NULL
+    .prepare<[bigint, bigint, bigint], { id: bigint }>(
+      `SELECT o.id FROM organizations o LEFT JOIN organization_subscriptions s ON s.organization_id=o.id WHERE o.stripe_customer_id IS NOT NULL AND ${NEEDS_READ}
     ORDER BY COALESCE(s.checked_at_ms,0),o.id LIMIT 100`,
     )
-    .all();
+    .all(now, now - LAPSED_RECHECK_MS, now - RECHECK_MS);
   for (const org of orgs) {
     let release: (() => void) | undefined;
     try {

@@ -577,6 +577,22 @@
         "notnull": 0,
         "dflt_value": null,
         "pk": 0
+      },
+      {
+        "cid": 2,
+        "name": "started_ms",
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt_value": null,
+        "pk": 0
+      },
+      {
+        "cid": 3,
+        "name": "swept_ms",
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt_value": null,
+        "pk": 0
       }
     ],
     "foreignKeys": [],

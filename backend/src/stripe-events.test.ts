@@ -1,6 +1,7 @@
 import { setCapability } from "./capability.js";
 import { createOrganization, assignSeat } from "./org.js";
 import { organizationCheckout } from "./org-stripe.js";
+import { refreshOrganizationForAccount } from "./org-stripe-events.js";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -86,19 +87,25 @@ test("malformed event envelopes cannot starve an older refund across pages", asy
       ),
     )
     .immediate();
-  h.objects.set("/v1/events?limit=100", {
-    data: [
-      event("evt_new", "unhandled.event", "unused"),
-      {},
-      { id: "evt_bad_type" },
-      { id: "evt_bad_object", type: "invoice.paid" },
-    ],
-    has_more: true,
-  });
-  h.objects.set("/v1/events?limit=100&starting_after=evt_bad_object", {
-    data: [event("evt_refund", "charge.refunded", "ch_refund")],
-    has_more: false,
-  });
+  // The replay the same day asks only for events since the first sweep.
+  for (const range of ["", "&created[gte]=0"]) {
+    h.objects.set(`/v1/events?limit=100${range}`, {
+      data: [
+        event("evt_new", "unhandled.event", "unused"),
+        {},
+        { id: "evt_bad_type" },
+        { id: "evt_bad_object", type: "invoice.paid" },
+      ],
+      has_more: true,
+    });
+    h.objects.set(
+      `/v1/events?limit=100${range}&starting_after=evt_bad_object`,
+      {
+        data: [event("evt_refund", "charge.refunded", "ch_refund")],
+        has_more: false,
+      },
+    );
+  }
   h.objects.set("/v1/charges/ch_refund", {
     customer: "cus_test",
     payment_intent: "pi_refund",
@@ -124,6 +131,236 @@ test("malformed event envelopes cannot starve an older refund across pages", asy
       cursor: null,
     });
   }
+});
+
+/** Lists events as Stripe does: newest first, by `created` and cursor, in pages. */
+function eventList(h: Awaited<ReturnType<typeof fixture>>) {
+  const listed: { id: string; created: number }[] = [];
+  h.setFetch(async (path, query) => {
+    if (path !== "/v1/events") return undefined;
+    const params = new URLSearchParams(query);
+    const since = Number(params.get("created[gte]") ?? 0);
+    const after = params.get("starting_after");
+    let events = listed
+      .filter(({ created }) => created >= since)
+      .sort((a, b) => b.created - a.created);
+    if (after)
+      events = events.slice(events.findIndex((e) => e.id === after) + 1);
+    return { data: events.slice(0, 100), has_more: events.length > 100 };
+  });
+  const nowS = () => Number(h.state.clock() / 1000n);
+  return {
+    add(id: string, ageS: number) {
+      listed.push({
+        ...event(id, "product.created", "prod_one"),
+        created: nowS() - ageS,
+      });
+    },
+    known: (id: string) =>
+      h.db
+        .prepare("SELECT 1 FROM billing_events WHERE stripe_event_id=?")
+        .get(id) !== undefined,
+    async sweep() {
+      const from = h.calls.length;
+      await reconcile(h.state);
+      return h.calls
+        .slice(from)
+        .filter((call) => call.startsWith("/v1/events?"));
+    },
+  };
+}
+const DAY_S = 86_400;
+
+test("a sweep after a finished one lists an hour of events, and the first of each day lists all", async (t) => {
+  const h = await fixture(t);
+  h.advance(1_700_006_400_000n - h.state.clock()); // 00:00 UTC
+  const stripe = eventList(h);
+  for (let i = 0; i < 250; i++) stripe.add(`evt_old_${i}`, DAY_S + i);
+  assert.equal((await stripe.sweep()).length, 3);
+  assert.ok(stripe.known("evt_old_249"));
+  h.db.exec(
+    "CREATE TEMP TABLE event_writes(n INTEGER); CREATE TEMP TRIGGER count_event_writes AFTER INSERT ON billing_events BEGIN INSERT INTO event_writes VALUES(1); END; CREATE TEMP TRIGGER count_sync_writes AFTER UPDATE ON billing_sync BEGIN INSERT INTO event_writes VALUES(1); END;",
+  );
+  h.advance(60_000n);
+  assert.deepEqual(await stripe.sweep(), [
+    `/v1/events?limit=100&created[gte]=${1_700_006_400 - 3600}`,
+  ]);
+  assert.deepEqual(
+    h.db.prepare("SELECT count(*) AS n FROM event_writes").get(),
+    { n: 1n },
+    "an idle sweep writes only its own time",
+  );
+  stripe.add("evt_listed_late", 1800);
+  stripe.add("evt_listed_very_late", 3 * 3600);
+  h.advance(60_000n);
+  await stripe.sweep();
+  assert.ok(stripe.known("evt_listed_late"));
+  assert.ok(!stripe.known("evt_listed_very_late"));
+  h.advance(BigInt(DAY_S - 120) * 1000n);
+  assert.equal((await stripe.sweep()).length, 3);
+  assert.ok(stripe.known("evt_listed_very_late"));
+});
+
+test("an interrupted sweep resumes at its page and still finds events created meanwhile", async (t) => {
+  const h = await fixture(t);
+  h.advance(1_700_010_000_000n - h.state.clock());
+  const stripe = eventList(h);
+  for (let i = 0; i < 1150; i++) stripe.add(`evt_${i}`, 7200 + i);
+  const sync = () =>
+    h.db.prepare("SELECT cursor,started_ms,swept_ms FROM billing_sync").get();
+  const started = h.state.clock();
+  assert.equal((await stripe.sweep()).length, 10);
+  assert.deepEqual(sync(), {
+    cursor: "evt_999",
+    started_ms: started,
+    swept_ms: null,
+  });
+  h.advance(60_000n);
+  stripe.add("evt_meanwhile", 30);
+  assert.deepEqual(await stripe.sweep(), [
+    "/v1/events?limit=100&starting_after=evt_999",
+    "/v1/events?limit=100&starting_after=evt_1099",
+  ]);
+  assert.ok(stripe.known("evt_1149"));
+  assert.ok(!stripe.known("evt_meanwhile"));
+  assert.deepEqual(sync(), {
+    cursor: null,
+    started_ms: null,
+    swept_ms: started,
+  });
+  h.advance(60_000n);
+  assert.equal((await stripe.sweep()).length, 1);
+  assert.ok(stripe.known("evt_meanwhile"));
+  // An earlier release leaves a cursor without the time its sweep began.
+  h.db.prepare("UPDATE billing_sync SET cursor='evt_500',swept_ms=NULL").run();
+  assert.equal((await stripe.sweep())[0], "/v1/events?limit=100");
+});
+
+test("events whose lookups keep failing cannot hold back the pages after them", async (t) => {
+  const h = await fixture(t);
+  h.advance(1_700_010_000_000n - h.state.clock());
+  // Each phase may run 5 s; run the deadlines 50 times faster.
+  const timer = globalThis.setTimeout;
+  t.mock.method(
+    globalThis,
+    "setTimeout",
+    (...args: Parameters<typeof setTimeout>) => {
+      if ((args[1] ?? 0) >= 5000) args[1]! /= 50;
+      return timer(...args);
+    },
+  );
+  const created = Number(h.state.clock() / 1000n);
+  // Two pages of invoices Stripe no longer returns, then an older refund.
+  const page = (from: number) =>
+    Array.from({ length: 100 }, (_, i) => ({
+      ...event(`evt_dead_${from + i}`, "invoice.paid", `in_dead_${from + i}`),
+      created,
+    }));
+  h.db
+    .transaction(() =>
+      insertGrant(
+        h.db,
+        1n,
+        "pi_refund",
+        "pack",
+        10_000n,
+        1n,
+        h.state.clock(),
+        null,
+      ),
+    )
+    .immediate();
+  let slowMs = 8;
+  h.setFetch(async (path, query) => {
+    if (path === "/v1/events") {
+      const after = new URLSearchParams(query).get("starting_after");
+      if (!after) return { data: page(0), has_more: true };
+      if (after === "evt_dead_99") return { data: page(100), has_more: true };
+      return {
+        data: [
+          { ...event("evt_refund", "charge.refunded", "ch_one"), created },
+        ],
+        has_more: false,
+      };
+    }
+    if (path === "/v1/charges/ch_one")
+      return {
+        customer: "cus_test",
+        payment_intent: "pi_refund",
+        amount_refunded: 1,
+      };
+    await new Promise((resolve) => setTimeout(resolve, slowMs));
+    return undefined;
+  });
+  t.mock.method(console, "warn", () => {});
+  const recorded = () =>
+    h.db
+      .prepare<[], { n: bigint }>("SELECT count(*) AS n FROM billing_events")
+      .get()!.n;
+  await reconcile(h.state);
+  const first = recorded();
+  assert.ok(first > 0n && first < 100n, `the deadline cut in at ${first}`);
+  slowMs = 0;
+  for (let minute = 0; minute < 15 && recorded() < 201n; minute++) {
+    h.advance(60_000n);
+    await reconcile(h.state);
+  }
+  assert.equal(recorded(), 201n);
+  assert.equal(balance(h.db, 1n, h.state.clock()).meetingMsAvailable, 0n);
+  // Every dead lookup now takes longer than a whole phase may run.
+  h.db.prepare("DELETE FROM billing_events").run();
+  h.db.prepare("UPDATE billing_sync SET swept_ms=NULL").run();
+  slowMs = 1000;
+  await reconcile(h.state);
+  const stuck = recorded();
+  await reconcile(h.state);
+  assert.ok(recorded() > stuck, "each sweep gets past the event that hung");
+});
+
+test("a subscription is re-read hourly, or every five minutes once its paid time ran out", async (t) => {
+  const h = await fixture(t);
+  h.advance(1_700_000_000_000n);
+  h.objects.set("/v1/events", { data: [], has_more: false });
+  const paidThrough = h.state.clock() + 7_200_000n;
+  h.db
+    .prepare(
+      "INSERT INTO subscriptions(account_id,stripe_subscription_id,price_id,status,paid_through_ms,updated_at_ms) VALUES(1,'sub_one','price_monthly','active',?,0)",
+    )
+    .run(paidThrough);
+  h.objects.set("/v1/subscriptions/sub_one", {
+    customer: "cus_test",
+    status: "active",
+    items: { data: [{ price: "price_monthly" }] },
+  });
+  const reads = async (ms: bigint) => {
+    h.advance(ms);
+    const from = h.calls.length;
+    await reconcile(h.state);
+    return h.calls.slice(from).includes("/v1/subscriptions/sub_one");
+  };
+  assert.equal(await reads(0n), true, "a new subscription is read at once");
+  assert.equal(await reads(60_000n), false);
+  assert.equal(await reads(3_480_000n), false);
+  assert.equal(await reads(60_000n), true);
+  assert.equal(await reads(3_600_000n), true, "the paid time ends here");
+  assert.equal(await reads(240_000n), false);
+  assert.equal(await reads(60_000n), true);
+  const current = h.objects.get("/v1/subscriptions/sub_one")!;
+  h.objects.delete("/v1/subscriptions/sub_one");
+  assert.equal(await reads(300_000n), true);
+  assert.equal(await reads(60_000n), true, "a failed read is tried again");
+  // Reading the account every minute looks for a renewal, not for the status.
+  h.objects.set("/v1/subscriptions/sub_one", current);
+  await reads(60_000n);
+  current.status = "canceled";
+  for (let minute = 0; minute < 5; minute++) {
+    h.advance(60_000n);
+    await refreshRenewal(h.state, 1n);
+    await reconcile(h.state);
+  }
+  assert.deepEqual(h.db.prepare("SELECT status FROM subscriptions").get(), {
+    status: "canceled",
+  });
 });
 
 async function fixture(t: TestContext) {
@@ -2194,6 +2431,65 @@ test("reconciliation retries a durable quantity intent with its original key and
       .get()!.n,
     5n,
   );
+});
+
+test("a team is re-read hourly, but every minute while a purchase or seat change is unsettled", async (t) => {
+  const h = await organizationFixture(t);
+  h.objects.set("/v1/events", { data: [], has_more: false });
+  const reads = async (ms: bigint) => {
+    h.advance(ms);
+    const from = h.calls.length;
+    await reconcile(h.state);
+    return h.calls.slice(from).filter((call) => !call.includes("/events"));
+  };
+  assert.ok(
+    (await reads(60_000n)).includes(
+      "/v1/checkout/sessions/cs_org?expand[]=line_items",
+    ),
+    "the unsettled purchase is followed at once",
+  );
+  const checked = () =>
+    h.db.prepare("SELECT checked_at_ms,status FROM organization_subscriptions");
+  assert.deepEqual(checked().get(), {
+    checked_at_ms: h.state.clock(),
+    status: "active",
+  });
+  h.db
+    .prepare("UPDATE organization_subscriptions SET paid_through_ms=?")
+    .run(h.state.clock() + 86_400_000n);
+  assert.deepEqual(await reads(60_000n), []);
+  const calls = async (read: () => Promise<void>) => {
+    const from = h.calls.length;
+    await read();
+    return h.calls.length - from;
+  };
+  const accountRead = () => refreshRenewal(h.state, 1n);
+  const teamPage = () => refreshOrganizationForAccount(h.state, 1n);
+  assert.equal(await calls(accountRead), 0, "a paid-up team is not re-read");
+  assert.ok((await calls(teamPage)) > 0, "its team page always is");
+  h.advance(6000n);
+  h.db
+    .prepare(
+      "INSERT INTO organization_quantity_changes(organization_id,request_key,quantity,retire_seat_ids,stripe_idempotency_key,stripe_subscription_id,stripe_item_id,price_id,state,created_at_ms) VALUES(?,'same',5,'[]','same-key','sub_org','si_org','price_monthly','unknown',?)",
+    )
+    .run(h.org, h.state.clock());
+  assert.ok((await reads(60_000n)).includes("/v1/subscriptions/sub_org"));
+  assert.deepEqual(
+    h.db.prepare("SELECT state FROM organization_quantity_changes").get(),
+    { state: "applied" },
+  );
+  assert.deepEqual(await reads(3_540_000n), []);
+  assert.ok((await reads(60_000n)).includes("/v1/subscriptions/sub_org"));
+  // Its paid time runs out: every five minutes, until the subscription ends.
+  h.db.prepare("UPDATE organization_subscriptions SET paid_through_ms=1").run();
+  h.subscription.latest_invoice = null;
+  h.advance(6000n);
+  assert.ok((await calls(accountRead)) > 0, "a renewal may be waiting");
+  assert.deepEqual(await reads(240_000n), []);
+  assert.ok((await reads(60_000n)).includes("/v1/subscriptions/sub_org"));
+  h.db.prepare("UPDATE organization_subscriptions SET status='canceled'").run();
+  assert.deepEqual(await reads(3_540_000n), []);
+  assert.ok((await reads(60_000n)).length > 0);
 });
 
 test("background sync settles a stale quantity change from Stripe's quantity without retrying its key", async (t) => {

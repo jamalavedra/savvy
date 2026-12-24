@@ -126,7 +126,7 @@ export const SCHEMA = `-- Unused: the previous release still writes it. Drop it 
         );
         CREATE TABLE IF NOT EXISTS stripe_payments (payment_id TEXT PRIMARY KEY, invoice_id TEXT NOT NULL, account_id INTEGER NOT NULL REFERENCES accounts(id));
         CREATE TABLE IF NOT EXISTS reversals (origin TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id), refunded INTEGER NOT NULL DEFAULT 0, disputed INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS billing_sync (id INTEGER PRIMARY KEY CHECK(id=1), cursor TEXT);
+        CREATE TABLE IF NOT EXISTS billing_sync (id INTEGER PRIMARY KEY CHECK(id=1), cursor TEXT, started_ms INTEGER, swept_ms INTEGER);
         INSERT OR IGNORE INTO billing_sync(id) VALUES(1);
         CREATE TABLE IF NOT EXISTS billing_events (
             id INTEGER PRIMARY KEY,

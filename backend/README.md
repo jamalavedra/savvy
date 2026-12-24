@@ -114,6 +114,11 @@ A non-loopback `BETTER_AUTH_URL` or `SAVVY_HOST` refuses to start unmetered unle
 startup. `GET /ready` reports `billing` as `stripe` or `unmetered`. When Stripe is
 configured again, startup revokes every unmetered grant. Removing it again restores them.
 
+Webhooks report Stripe changes first. Every minute the backend also lists the events
+created since an hour before its last finished sweep, and all 30 days Stripe keeps once
+a day. It follows unsettled purchases every minute, and re-reads each subscription
+hourly, or every five minutes once its paid time has run out.
+
 ## Checks
 
 ```sh
