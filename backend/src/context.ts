@@ -233,6 +233,10 @@ export const statedAdviceSchema = (() => {
     string,
     Record<string, unknown>
   >;
+  // Nothing else in the prompt explains this field. Without the request's turn
+  // IDs beside it, GLM-5.3 kept a third fewer notes until this line said why.
+  properties.memoryUpdates.description =
+    "What later advice must remember: each question, objection, commitment, decision, constraint or concession in recentTranscript that meetingLedger does not hold yet.";
   const memory = properties.memoryUpdates.items as Record<string, unknown>;
   const memoryProperties = memory.properties as typeof properties;
   for (const ids of [

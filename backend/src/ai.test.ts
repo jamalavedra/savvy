@@ -1168,6 +1168,12 @@ test("consecutive advice requests share their prompt up to what the meeting chan
   assert.ok(!first.system.includes(TURN));
   // Repeated IDs void a paid answer, so the prompt has to rule them out.
   assert.equal(first.system.match(/"uniqueItems":true/g)?.length, 3);
+  // Later requests only know what these notes and the latest turns tell them.
+  const stated = JSON.parse(first.system.slice(first.system.indexOf("{")));
+  assert.match(
+    stated.properties.memoryUpdates.description,
+    /^What later advice must remember/,
+  );
   let shared = 0;
   while (first.prompt[shared] === second.prompt[shared]) shared++;
   assert.ok(
