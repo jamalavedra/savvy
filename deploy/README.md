@@ -1,16 +1,242 @@
 # Deploying the backend
 
-Savvy managed assistance runs as one `backend/` package: one Node process, one
-listener and one systemd unit. It owns auth, billing, sessions, WebSockets and AI
-requests. Both SQLite databases live under `/var/lib/savvy/`. The marketing website
-is a static export; no second application server or worker is required.
+Production is the Cloudflare Worker `savvy-api` at `https://api.savvycopilot.com`. It
+moved there from Epistoma, a VPS, on 25 November 2026. One Durable Object in the EU
+serves everything: auth, billing, sessions, WebSockets and AI requests, with the auth
+and service tables in its SQLite storage. The website is the `savvy-www` Worker and is
+deployed by hand; see [`www/README.md`](../www/README.md).
 
-The production backend runs on Epistoma behind the Cloudflare Tunnel at
-`https://api.savvycopilot.com`. The website runs on the `savvy-www` Cloudflare
-Worker. Fixture tests do not replace installed-app acceptance: complete the checks
-at the end of this file against each candidate release before opening it to customers.
+The same `backend/` package also runs as one Node process.
+[Running on a server](#running-on-a-server) describes that setup, which served
+production before the move.
 
-## Build and package
+Fixture tests do not replace installed-app acceptance: complete the checks at the end
+of this file against each candidate release before opening it to customers.
+
+## How a release reaches production
+
+1. A push to `main` runs `Verify`.
+2. When it passes, `.github/workflows/deploy-cloudflare.yml` deploys that commit to the
+   staging Worker.
+3. The production job waits for an approval in the `production` environment. Give it on
+   the run's page, under **Review deployments**.
+4. It then exports the database to R2, deploys the Worker and checks `/ready`. If the
+   export fails, nothing is deployed.
+
+Every merge asks for an approval, even one that only changes documentation. Reject the
+requests you do not need: approving an old one later deploys that older commit.
+
+The deploy restarts the object at once. Live meetings lose their connection, and the
+desktop app reconnects them to the same session.
+
+A green staging job does not show that the new version works. The `staging` environment
+has no `API_URL`, so its `/ready` check is skipped with a notice. Before approving
+production, watch the staging Worker's log instead. Its alarm should run at least once a
+minute without errors:
+
+```sh
+pnpm --dir backend exec wrangler tail savvy-api-staging
+```
+
+To turn the check on, set `API_URL` in the `staging` environment to the staging Worker's
+address. GitHub's runners must be able to reach it.
+
+The production job runs only while the repository variable `PRODUCTION_LIVE` is `true`,
+as it has been since the move. Both GitHub environments hold `CLOUDFLARE_API_TOKEN` and
+`CLOUDFLARE_ACCOUNT_ID`. Production also holds `ADMIN_TOKEN`, for the export, and the
+variable `API_URL`, without which it refuses to deploy.
+
+## Workers, secrets and routes
+
+`backend/wrangler.jsonc` defines three Workers, each with one SQLite-backed Durable
+Object in the EU jurisdiction:
+
+| Env             | Worker              | Reached through | Backups bucket (EU)         |
+| --------------- | ------------------- | --------------- | --------------------------- |
+| top level (dev) | `savvy-api-dev`     | workers.dev     | `savvy-api-dev-backups`     |
+| `staging`       | `savvy-api-staging` | its route only  | `savvy-api-staging-backups` |
+| `production`    | `savvy-api`         | its route only  | `savvy-api-backups`         |
+
+The `wrangler` commands in this file need a sign-in to the Cloudflare account that owns
+`savvycopilot.com`. Run `pnpm --dir backend exec wrangler login`, with `--device` on a
+machine where no browser can open.
+
+Staging and production have no route in the file; it is added by hand. Create each bucket
+once, before the first deploy of its Worker:
+
+```sh
+pnpm --dir backend exec wrangler r2 bucket create savvy-api-staging-backups --jurisdiction eu
+pnpm --dir backend exec wrangler r2 bucket create savvy-api-backups --jurisdiction eu
+```
+
+Each Worker needs these secrets, set with `wrangler secret put <NAME> --env <env>`:
+`BETTER_AUTH_URL`, `BETTER_AUTH_SECRET`, `SAVVY_FIREWORKS_API_KEY`,
+`SAVVY_DEEPGRAM_API_KEY`, the four `SAVVY_STRIPE_*` names, `ADMIN_TOKEN`,
+`SAVVY_OIDC_AUDIENCE` and `SAVVY_OIDC_CLIENT_ID`. The object does not boot without the
+supplier keys, and without the two OIDC names it falls back to production's audience
+and client id, so staging would refuse every staging sign-in. `pnpm --dir backend build &&
+pnpm --dir backend check-deploy-env <env>` lists any that are missing.
+
+`GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` add Google sign-in, and `COMPOSIO_API_KEY`
+adds connected sources. The preflight does not check these three.
+
+A new object refuses traffic with 503 until it is sealed. After the first deploy,
+either run `transfer import` with the two database files of a server install (it seals
+against their manifest), or seal an empty object:
+
+```sh
+curl -fsS -X POST -H "authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"schema":[],"tables":[]}' "$API_URL/__admin/seal"
+```
+
+Email Service sign-in failures to watch. A suppressed address (soft bounce for 24 h,
+hard bounce for 7 days or permanently, complaint permanently) fails with
+`E_RECIPIENT_SUPPRESSED`, and the user sees "Email delivery failed. Try again later."
+Each retry also spends the 30 s resend cooldown. Keep **Drop suppressed recipients**
+off for the sending domain: with it on, the send succeeds and no code ever arrives.
+`E_DAILY_LIMIT_EXCEEDED` blocks every email sign-in for the account until the quota
+resets, and new accounts start with a low quota. Find both codes in Workers Logs.
+
+## Backup and restore
+
+Each production deploy first writes the whole database to `exports/<time>.ndjson` in the
+`savvy-api-backups` bucket. Nothing makes an export on a schedule, so the newest one is
+normally from the latest deploy. To make one now:
+
+```sh
+curl -fsS -X POST -H "authorization: Bearer $ADMIN_TOKEN" \
+  https://api.savvycopilot.com/__admin/export
+```
+
+Requests wait while it runs. The answer names the file.
+
+To open an export, write it back into the two SQLite files the Node backend uses. The
+restore creates only new files and checks them against the export's manifest:
+
+```sh
+umask 077
+pnpm --dir backend build
+pnpm --dir backend exec wrangler r2 object get "savvy-api-backups/exports/<time>.ndjson" \
+  --jurisdiction eu --remote --file /private/dir/export.ndjson
+pnpm --dir backend transfer restore /private/dir/export.ndjson \
+  /private/dir/auth.sqlite /private/dir/service.sqlite
+```
+
+An export holds every customer's data. Keep it in a 0700 directory outside Git, and keep
+a protected copy of `BETTER_AUTH_SECRET` separately: the restored signing keys are
+encrypted with it. `transfer import` accepts only an empty, unsealed object, so it cannot
+overwrite production.
+
+## Rollback
+
+A rollback changes the code and leaves the data as it is. Never restore an older
+financial database or erase pending payment intents to make an old release work.
+
+First check that the older release can serve the current database, using the
+`service-capabilities.json` from a build of that release:
+
+```sh
+SAVVY_ADMIN_TOKEN=... pnpm --dir backend rollback-preflight \
+  --url https://api.savvycopilot.com \
+  --candidate <release>/backend/build/service-capabilities.json
+```
+
+Then use one of these:
+
+- Re-run the `Deploy Cloudflare` run of the release you want. It keeps its verified
+  commit, exports the database and asks for approval like any other deploy. GitHub allows
+  this for 30 days after the first run.
+- Switch the Worker back directly. This is faster, but it makes no export, and Cloudflare
+  refuses it if `migrations` in `backend/wrangler.jsonc` changed in between:
+
+  ```sh
+  pnpm --dir backend exec wrangler deployments list --name savvy-api
+  pnpm --dir backend exec wrangler rollback <version-id> --name savvy-api \
+    --durable-objects-code-update-mode immediate
+  ```
+
+## Monitoring
+
+`GET /__admin/status`, with the same bearer token, returns aggregate health: the alarm's
+next and last run and the `savvy-monitor.py` invariants, with no identities.
+`ADMIN_TOKEN=... pnpm --dir backend soak-probe https://api.savvycopilot.com` polls it and
+`/ready` every minute and prints one JSON line per poll; `ok: false` names each problem,
+including an alarm over 3 minutes late. Nothing in this repository runs the probe on a
+schedule or sends an alert. Errors are in Workers Logs, or live with
+`pnpm --dir backend exec wrangler tail savvy-api`.
+
+## Ingress and configuration
+
+Desktop auth, managed HTTP and audio WebSockets use one public origin, which is
+`BETTER_AUTH_URL`. In production that is `https://api.savvycopilot.com`, with no
+trailing slash, and `SAVVY_OIDC_AUDIENCE` has the same value. Release desktop builds
+default to exactly these values, so the issuer check fails on any difference. Set
+the signing secret and the native client ID before the first sign-in. Never change
+any of these afterwards: installed desktops, refresh tokens and account identities
+depend on them. Any alias hostname must terminate at this same backend.
+
+Keep auth/API responses uncached and pass Authorization, raw Stripe webhook bodies, and
+WebSocket upgrades without interactive challenges. The Worker reads each visitor's
+address from `CF-Connecting-IP`; a server needs the proxy settings described below.
+
+### Connected-source rollout
+
+The release exposes Salesforce, HubSpot, Gmail, Outlook, Notion and Google Drive.
+Gong connection and read requests are disabled until live acceptance is complete;
+disconnect remains available for an existing Gong account. Keep its local source
+copies and selections intact.
+
+Connected sources need `COMPOSIO_API_KEY`. The staging and production Workers both had
+it on 24 December 2026. Readiness alone does not verify this optional feature. The key
+must permit session creation and proxy execution. Never print it, embed it in a
+desktop build, or copy staging databases or test grants to production.
+
+Composio identities combine a SHA-256 digest of the exact backend issuer with the
+internal account ID. Cached sessions are bound to that full identity. Different
+issuers can therefore share a Composio project without sharing their connected
+accounts, even when both databases allocate the same numeric ID. A different API
+key in the same project is not itself an isolation boundary. Preserve the issuer
+and verify issuer separation before rollout.
+
+The additive cache migration preserves legacy session rows but never reuses them
+until a matching identity is stored. Existing legacy `savvy:4` connections stay
+untouched in Composio; they are not transferred to the new staging identity.
+Reconnect the six providers under that identity and repeat live adapter/import
+acceptance before treating the new candidate as verified. User-owned local copies
+remain available, with the existing saved-copy or exclude choice after a failed
+refresh. Do not restore an older financial database to roll back a session cache.
+
+Preparing a candidate does not require merging it. Complete checks on the final commit,
+then build signed/notarized draft artifacts and run the production-client smoke before
+publishing the desktop release.
+
+### Suppliers and prices
+
+Configure Google identity, email, Stripe and the transcription and AI suppliers in the
+protected environment. The Workers send email through Cloudflare Email Service, a server
+through SMTP. Do not embed secrets in desktop builds. Offer prices come
+from `config/managed-catalog.json`, and the configured Stripe Prices must match it.
+The service records each sold Price, so renewals and delayed payments keep their
+original allowance after the catalog changes. Production requires
+`SAVVY_STRIPE_SECRET_KEY`, `SAVVY_STRIPE_WEBHOOK_SECRET`,
+`SAVVY_STRIPE_PRICE_MONTHLY` and `SAVVY_STRIPE_PRICE_PACK`, and must not set
+`SAVVY_ALLOW_UNMETERED`. Keep development grants disabled outside isolated local
+fixtures. Stripe-hosted return pages trigger refresh and never prove payment.
+
+## Running on a server
+
+Production ran this way on Epistoma until 25 November 2026. The `Deploy backend` workflow
+that updated the host has been disabled in GitHub since that day, so it no longer
+receives releases. The workflow is removed when Savvy leaves the VPS.
+
+Customers' data has gone to the Worker since the move, so any databases left on the host
+are out of date. To run production on a server again, start from a new export, restored
+as described [above](#backup-and-restore).
+
+### Build and package
+
+A server runs one Node process, one listener and one systemd unit. Both SQLite databases
+live under `/var/lib/savvy/`.
 
 Use the pinned Node/pnpm versions and install native SQLite dependencies on the
 host architecture:
@@ -50,55 +276,13 @@ closing both databases. Its own 140-second fallback exits unsuccessfully if drai
 cannot finish. Startup recovery releases unfinished reservations. Supplier recovery,
 purchases and sign-in never resume listening automatically.
 
-## Ingress and configuration
+### Epistoma's tunnel and staging
 
-Desktop auth, managed HTTP and audio WebSockets use one public origin, which is
-`BETTER_AUTH_URL`. In production that is `https://api.savvycopilot.com`, with no
-trailing slash, and `SAVVY_OIDC_AUDIENCE` has the same value. Release desktop builds
-default to exactly these values, so the issuer check fails on any difference. Set
-the signing secret and the native client ID before the first sign-in. Never change
-any of these afterwards: installed desktops, refresh tokens and account identities
-depend on them. Any alias hostname must terminate at this same backend.
-
-### Connected-source rollout
-
-The release exposes Salesforce, HubSpot, Gmail, Outlook, Notion and Google Drive.
-Gong connection and read requests are disabled until live acceptance is complete;
-disconnect remains available for an existing Gong account. Keep its local source
-copies and selections intact.
-
-Configure `COMPOSIO_API_KEY` privately in the production environment before
-connected-source rollout. It was absent in the read-only production check on
-25 October 2026. Readiness alone does not verify this optional feature. The key
-must permit session creation and proxy execution. Never print it, embed it in a
-desktop build, or copy staging databases or test grants to production.
-
-Composio identities combine a SHA-256 digest of the exact backend issuer with the
-internal account ID. Cached sessions are bound to that full identity. Different
-issuers can therefore share a Composio project without sharing their connected
-accounts, even when both databases allocate the same numeric ID. A different API
-key in the same project is not itself an isolation boundary. Preserve the issuer
-and verify issuer separation before rollout.
-
-The additive cache migration preserves legacy session rows but never reuses them
-until a matching identity is stored. Existing legacy `savvy:4` connections stay
-untouched in Composio; they are not transferred to the new staging identity.
-Reconnect the six providers under that identity and repeat live adapter/import
-acceptance before treating the new candidate as verified. User-owned local copies
-remain available, with the existing saved-copy or exclude choice after a failed
-refresh. Do not restore an older financial database to roll back a session cache.
-
-Merging into main can deploy the backend automatically after Verify passes.
-Preparing a candidate does not require merging it. The desktop candidate is
-version 0.1.4; complete checks on the final commit, then build signed/notarized
-draft artifacts and run the production-client smoke before publishing the release.
-
-On Epistoma, use the existing remotely managed Cloudflare Tunnel directly:
-`api.savvycopilot.com` routes to `http://127.0.0.1:8788` and the separate staging
-hostname routes to `http://127.0.0.1:8789`. Insert each ingress rule before the
-catch-all without changing unrelated routes. Create proxied DNS records pointing
-to the existing tunnel. Keep auth/API responses uncached and pass Authorization,
-raw Stripe webhook bodies, and WebSocket upgrades without interactive challenges.
+Before the move, Epistoma's remotely managed Cloudflare Tunnel sent
+`api.savvycopilot.com` to `http://127.0.0.1:8788` and the separate staging hostname to
+`http://127.0.0.1:8789`. For a server behind a tunnel, insert each ingress rule before
+the catch-all without changing unrelated routes, and create proxied DNS records pointing
+to the tunnel.
 
 Set `SAVVY_AUTH_TRUSTED_PROXIES=127.0.0.1` and
 `SAVVY_AUTH_PROXY_IP_HEADER=cf-connecting-ip`. Only exact trusted socket peers
@@ -117,7 +301,7 @@ raw bodies, Authorization and upgrades, but its `$remote_addr` forwarding would
 attribute every visitor to cloudflared if placed behind the tunnel. That topology
 needs explicit trusted real-client-IP handling and is not used on Epistoma.
 
-Staging uses its own `savvy-staging` user, `/var/lib/savvy-staging` state,
+Staging on Epistoma uses its own `savvy-staging` user, `/var/lib/savvy-staging` state,
 `/etc/savvy/staging.env`, `/opt/savvy/staging` release link, issuer/audience
 `https://staging-api.savvycopilot.com`, and client ID `savvy-desktop-staging`.
 Adapt the existing unit's user, group, working directory, environment file, state
@@ -126,17 +310,7 @@ only the staging hostname to the current test-machine egress IPs, except the
 signed `/v1/billing/webhook` route. Use real identity/SMTP and suppliers with
 Stripe test-mode credentials. Never copy staging state or test grants to production.
 
-Configure Google identity, SMTP, Stripe and the transcription and AI suppliers in the
-protected environment. Do not embed secrets in desktop builds. Offer prices come
-from `config/managed-catalog.json`, and the configured Stripe Prices must match it.
-The service records each sold Price, so renewals and delayed payments keep their
-original allowance after the catalog changes. Production requires
-`SAVVY_STRIPE_SECRET_KEY`, `SAVVY_STRIPE_WEBHOOK_SECRET`,
-`SAVVY_STRIPE_PRICE_MONTHLY` and `SAVVY_STRIPE_PRICE_PACK`, and must not set
-`SAVVY_ALLOW_UNMETERED`. Keep development grants disabled outside isolated local
-fixtures. Stripe-hosted return pages trigger refresh and never prove payment.
-
-## First install
+### First install
 
 1. Create `/var/lib/savvy/` owned by the `savvy` user, mode 0700.
 2. Write `/etc/savvy/backend.env` with a new random `BETTER_AUTH_SECRET` of at least
@@ -149,11 +323,11 @@ fixtures. Stripe-hosted return pages trigger refresh and never prove payment.
 4. Start the unit. Check `GET /ready` and `GET /readyz`, sign in from a desktop
    build that points at this origin, and read the account before opening purchases.
 
-## Upgrade, backup and rollback
+### Upgrade, backup and rollback
 
-The `Deploy backend` GitHub workflow runs after a successful main-branch
-`Verify` run, in the protected `epistoma` environment, whose secrets hold the SSH
-target, key and known host. It runs `deploy/epistoma-main.sh` for that exact
+While it is enabled, the `Deploy backend` GitHub workflow runs after a successful
+main-branch `Verify` run, in the protected `epistoma` environment, whose secrets hold the
+SSH target, key and known host. It runs `deploy/epistoma-main.sh` for that exact
 commit as an unprivileged build account. The script builds and packages the
 release in that account's home, then hands the package to the host's
 `savvy-install-release`, the only command the account may run as root. The
@@ -242,6 +416,9 @@ make an old release pass. Reconcile uncertain checkouts before reopening purchas
 
 ### Team rollout and activation
 
+The `capability` commands below open a database file, so they work only on a server
+install. The Worker has no equivalent yet.
+
 Ship the capability-1 schema/personal-compatibility checkpoint with acquisition
 disabled. It is not a paid-seat rollback target. Complete the organization browser,
 native Mac/Windows and Stripe TEST staging acceptance before declaring the complete
@@ -273,9 +450,10 @@ Do not announce team checkout or enable acquisition until staging TEST-018 throu
 TEST-021 and production TEST-016 are recorded against the final candidate. No
 production purchase is authorized by these acceptance instructions.
 
-### Production monitoring
+### Server monitoring
 
-Install the Savvy-only monitor after the backend and backup units are installed.
+This monitor reads the server's own databases, so its ledger checks say nothing about the
+Worker. Install it after the backend and backup units are installed.
 It runs each minute and writes aggregate JSON to the local journal. It checks
 origin and public readiness, backend/backup failures, reservations more than one
 minute past their lease/deadline, pending billing events older than five minutes,
@@ -303,67 +481,6 @@ readiness must also be observed every minute from a separate machine during the
 24-hour launch gate, and an existing external monitor should be connected before
 leaving production unattended. A failed monitor does not stop or restart the
 backend automatically.
-
-## Cloudflare Workers (migration in progress)
-
-The backend is moving to one SQLite-backed Durable Object per Worker in the EU
-jurisdiction. `backend/wrangler.jsonc` defines three Workers:
-
-| Env             | Worker              | Reached through | Backups bucket (EU)         |
-| --------------- | ------------------- | --------------- | --------------------------- |
-| top level (dev) | `savvy-api-dev`     | workers.dev     | `savvy-api-dev-backups`     |
-| `staging`       | `savvy-api-staging` | its route only  | `savvy-api-staging-backups` |
-| `production`    | `savvy-api`         | its route only  | `savvy-api-backups`         |
-
-Staging and production have no route in the file; add it by hand at cutover.
-Create each bucket once, before the first deploy of its Worker:
-
-```sh
-pnpm --dir backend exec wrangler r2 bucket create savvy-api-staging-backups --jurisdiction eu
-pnpm --dir backend exec wrangler r2 bucket create savvy-api-backups --jurisdiction eu
-```
-
-Each Worker needs these secrets, set with `wrangler secret put <NAME> --env <env>`:
-`BETTER_AUTH_URL`, `BETTER_AUTH_SECRET`, `SAVVY_FIREWORKS_API_KEY`,
-`SAVVY_DEEPGRAM_API_KEY`, the four `SAVVY_STRIPE_*` names, `ADMIN_TOKEN`,
-`SAVVY_OIDC_AUDIENCE` and `SAVVY_OIDC_CLIENT_ID`. The object does not boot without the
-supplier keys, and without the two OIDC names it falls back to production's audience
-and client id, so staging would refuse every staging sign-in. `pnpm --dir backend build &&
-pnpm --dir backend check-deploy-env <env>` lists any that are missing.
-
-`.github/workflows/deploy-cloudflare.yml` deploys staging after each green `Verify`
-on main; to redeploy, re-run that workflow run, which keeps its verified commit. The production job runs only when the repository variable `PRODUCTION_LIVE`
-is `true` (set at cutover), and then waits for the `production` environment's approval. Both GitHub
-environments hold `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`; production also
-holds `ADMIN_TOKEN`, which the workflow uses to call `POST /__admin/export` before
-deploying and fails if the export fails. Set the environment variable `API_URL` to the
-Worker's route origin once the route exists. Staging skips its `/ready` check with a
-notice until then; production refuses to deploy without it.
-
-Email Service sign-in failures to watch. A suppressed address (soft bounce for 24 h,
-hard bounce for 7 days or permanently, complaint permanently) fails with
-`E_RECIPIENT_SUPPRESSED`, and the user sees "Email delivery failed. Try again later."
-Each retry also spends the 30 s resend cooldown. Keep **Drop suppressed recipients**
-off for the sending domain: with it on, the send succeeds and no code ever arrives.
-`E_DAILY_LIMIT_EXCEEDED` blocks every email sign-in for the account until the quota
-resets, and new accounts start with a low quota. Find both codes in Workers Logs.
-
-A new object refuses traffic with 503 until it is sealed. After the first deploy,
-either run `transfer import` with the VPS databases (it seals against their manifest), or
-seal an empty object:
-
-```sh
-curl -fsS -X POST -H "authorization: Bearer $ADMIN_TOKEN" \
-  -d '{"schema":[],"tables":[]}' "$API_URL/__admin/seal"
-```
-
-`GET /__admin/status` (same token) returns aggregate soak health: the alarm's next and
-last run and the `savvy-monitor.py` invariants, with no identities. `ADMIN_TOKEN=... pnpm
---dir backend soak-probe "$API_URL"` polls it and `/ready` every minute and prints one
-JSON line per poll; `ok: false` names each problem, including an alarm over 3 minutes late.
-
-The VPS workflow, `deploy-backend.yml`, keeps deploying production until the
-cutover and is removed when Savvy leaves the VPS.
 
 ## Acceptance still required
 

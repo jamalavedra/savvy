@@ -5,8 +5,9 @@ meeting sessions, transcription WebSockets, briefs and advice. Billing reconcili
 and session expiry run inside that process. The desktop app is Rust/Tauri and the
 marketing website is statically exported.
 
-The backend has not been deployed. [`deploy/README.md`](../deploy/README.md) lists
-the acceptance checks that remain before it can be.
+In production the same code runs in a Cloudflare Durable Object.
+[`deploy/README.md`](../deploy/README.md) covers deploys, backups and rollback, and lists
+the acceptance checks.
 
 ## Local setup
 
