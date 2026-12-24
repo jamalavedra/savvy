@@ -155,8 +155,34 @@ test("unknown paths and audio without an upgrade get 404", async () => {
   );
   const html = await page.text();
   assert.match(html, /<div id="root">/);
-  const script = /src="(\/assets\/[^"]+\.js)"/.exec(html)![1]!;
-  assert.equal((await server.fetch(script)).status, 200);
+  assert.equal(page.headers.get("cache-control"), "no-store");
+  await probe("usage", "reset");
+  for (const asset of html.match(/\/assets\/[^"]+\.(js|css)/g)!) {
+    const response = await server.fetch(asset);
+    assert.equal(response.status, 200);
+    assert.ok((await response.arrayBuffer()).byteLength > 1000, asset);
+    assert.equal(
+      response.headers.get("cache-control"),
+      "public, max-age=31536000, immutable",
+    );
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  }
+  assert.equal(
+    (await probe<{ fetches: number }>("usage")).fetches,
+    0,
+    "bundles never reach the object",
+  );
+  const gone = await server.fetch("/assets/index-gone.js");
+  assert.equal(gone.status, 404);
+  assert.equal(gone.headers.get("cache-control"), "no-store");
+  for (const file of ["/index.html", "/_headers"])
+    assert.equal((await server.fetch(file)).status, 404, file);
+  const root = await server.fetch("/");
+  assert.equal(root.status, 200);
+  assert.match(
+    root.headers.get("content-security-policy")!,
+    /frame-ancestors 'none'/,
+  );
   const discovery = await server.fetch("/.well-known/openid-configuration");
   assert.equal(discovery.status, 200);
 });

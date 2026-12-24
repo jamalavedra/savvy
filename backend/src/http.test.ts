@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { request, createServer, type IncomingMessage } from "node:http";
 import { Readable } from "node:stream";
+import { once } from "node:events";
 import { spawn } from "node:child_process";
 import { mkdtemp, rm, link, symlink } from "node:fs/promises";
 import { join } from "node:path";
@@ -11,6 +12,7 @@ import Database from "better-sqlite3";
 import { createAuth } from "./auth.js";
 import { migrate } from "./migrate.js";
 import { readBody } from "./api.js";
+import { createHandler } from "./app.js";
 
 for (const proxyHeader of ["x-savvy-proxy-ip", "cf-connecting-ip"])
   test(
@@ -272,4 +274,38 @@ test("API bodies over 1 MiB are refused by declared or streamed length", async (
     code: "context_too_large",
   });
   assert.equal((await readBody(body({}, 1_048_576))).length, 1_048_576);
+});
+
+test("hashed bundles are cached for good, but pages and missing bundles never are", async (t) => {
+  const unused = {} as never;
+  const server = createServer(
+    createHandler(unused, unused, {
+      trustsPeer: () => false,
+      proxyIpHeader: "x-savvy-proxy-ip",
+      authBase: "http://127.0.0.1",
+      google: false,
+      email: false,
+      readUi: async (path) =>
+        path.includes("gone") ? null : new TextEncoder().encode(path),
+    }),
+  );
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const { port } = server.address() as { port: number };
+  for (const [path, status, cached] of [
+    ["/assets/index-abc.js", 200, true],
+    ["/assets/index-abc.css", 200, true],
+    ["/assets/index-gone.js", 404, false],
+    ["/sign-in", 200, false],
+  ] as const) {
+    const response = await fetch(`http://127.0.0.1:${port}${path}`);
+    await response.arrayBuffer();
+    assert.equal(response.status, status, path);
+    assert.equal(
+      response.headers.get("cache-control"),
+      cached ? "public, max-age=31536000, immutable" : "no-store",
+      path,
+    );
+  }
 });

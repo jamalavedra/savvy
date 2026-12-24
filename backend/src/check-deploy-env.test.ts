@@ -91,3 +91,18 @@ test("staging and production each carry their own mail binding and sender", () =
     "other@savvycopilot.com in EMAIL's allowed_sender_addresses",
   );
 });
+
+test("every Worker routes assets the way the workerd tests check", () => {
+  const assets = (config: string, env?: string) => {
+    const { directory, ...routing } = unstable_readConfig({
+      config: fileURLToPath(new URL(config, import.meta.url)),
+      env,
+    }).assets!;
+    assert.match(directory!, /dist$/);
+    return routing;
+  };
+  const tested = assets("../worker/test/entry.wrangler.jsonc");
+  assert.deepEqual(tested.run_worker_first, ["/index.html", "/v1/*", "/api/*"]);
+  for (const env of [undefined, "staging", "production"])
+    assert.deepEqual(assets("../wrangler.jsonc", env), tested, env);
+});

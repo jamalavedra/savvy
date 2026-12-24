@@ -188,6 +188,9 @@ async function route(
     "Content-Type",
     !asset ? "text/html" : asset[1] === "js" ? "text/javascript" : "text/css",
   );
+  // Asset names carry a content hash. On Cloudflare public/_headers says the same.
+  if (asset)
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
   res.end(body);
 }
 
