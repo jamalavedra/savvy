@@ -1643,6 +1643,24 @@ test("drain during an outage probe cannot admit a late advice request", async (t
   }
 });
 
+/** Holds timers of at least `ms`, in start order, for the test to fire. */
+function holdTimers(t: TestContext, ms: number) {
+  const start = globalThis.setTimeout;
+  const held: { delay: number; fire: () => void }[] = [];
+  t.mock.method(
+    globalThis,
+    "setTimeout",
+    (...args: Parameters<typeof setTimeout>) => {
+      const [callback, delay = 0] = args;
+      if (delay < ms) return start(...args);
+      held.push({ delay, fire: () => callback() });
+      // The code under test still gets a real timer to clear.
+      return start(() => {}, delay).unref();
+    },
+  );
+  return held;
+}
+
 function barrier() {
   let enter!: () => void, release!: () => void;
   const entered = new Promise<void>((resolve) => {
@@ -1924,55 +1942,54 @@ test("selected private context reaches the supplier but only usage metadata reac
   );
 });
 
-test(
-  "stalled brief and advice stop at their actual outer deadlines and release allowance",
-  { timeout: 140_000 },
-  async (t) => {
-    await Promise.all(
-      [true, false].map(async (isBrief) => {
-        const h = await fixture(t);
-        h.live();
-        const gate = barrier();
-        h.generationGate(gate.wait);
-        const began = performance.now();
-        const pending = isBrief
+for (const [kind, deadline] of [
+  ["brief", 120_000],
+  ["advice", 30_000],
+] as const)
+  test(
+    `stalled ${kind} stops at its actual ${deadline} ms outer deadline and releases allowance`,
+    { timeout: 10_000 },
+    async (t) => {
+      const h = await fixture(t);
+      h.live();
+      const gate = barrier();
+      h.generationGate(gate.wait);
+      const held = holdTimers(t, 20_000);
+      const pending =
+        kind === "brief"
           ? h.post("/v1/briefs", { idempotencyKey: "deadline", request })
           : h.post(`/v1/sessions/${SESSION}/recommendations`, {
               idempotencyKey: "deadline",
               leaseVersion: 1,
               request: adviceRequest,
             });
-        await gate.entered;
-        try {
-          const result = await pending;
-          const elapsed = performance.now() - began;
-          const deadline = isBrief ? 120_000 : 30_000;
-          assert.equal(result.status, 503, JSON.stringify(result.body));
-          assert.equal(result.body.code, "provider_unavailable");
-          assert.ok(
-            elapsed >= deadline - 500 && elapsed < deadline + 5000,
-            `deadline ${deadline}, elapsed ${elapsed}`,
-          );
-          assert.equal(balance(h.db, 1n, h.state.clock()).briefsAvailable, 20n);
-          assert.equal(balance(h.db, 1n, h.state.clock()).briefsReserved, 0n);
-          assert.equal(h.state.aiInFlight.size, 0);
-          assert.equal(h.state.cancellations.size, 0);
-          assert.equal(requireSession(h.db, 1n, SESSION).state, "paused");
-          assert.deepEqual(
-            h.db
-              .prepare(
-                "SELECT state FROM provider_requests WHERE request_key='deadline'",
-              )
-              .get(),
-            { state: "failed" },
-          );
-        } finally {
-          gate.release();
-        }
-      }),
-    );
-  },
-);
+      await gate.entered;
+      try {
+        // The supplier never answers, so only a deadline can end the request.
+        // The outer one starts first; the supplier call's own stays unfired.
+        assert.equal(held[0]?.delay, deadline);
+        held[0].fire();
+        const result = await pending;
+        assert.equal(result.status, 503, JSON.stringify(result.body));
+        assert.equal(result.body.code, "provider_unavailable");
+        assert.equal(balance(h.db, 1n, h.state.clock()).briefsAvailable, 20n);
+        assert.equal(balance(h.db, 1n, h.state.clock()).briefsReserved, 0n);
+        assert.equal(h.state.aiInFlight.size, 0);
+        assert.equal(h.state.cancellations.size, 0);
+        assert.equal(requireSession(h.db, 1n, SESSION).state, "paused");
+        assert.deepEqual(
+          h.db
+            .prepare(
+              "SELECT state FROM provider_requests WHERE request_key='deadline'",
+            )
+            .get(),
+          { state: "failed" },
+        );
+      } finally {
+        gate.release();
+      }
+    },
+  );
 
 test("thirty synthetic meetings preserve multilingual opportunity citations and response contracts", async (t) => {
   const h = await fixture(t);
