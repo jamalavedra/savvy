@@ -28,17 +28,17 @@
     "soak-probe": "node build/soak-probe.js"
   },
   "dependencies": {
-    "@better-auth/oauth-provider": "1.7.7",
+    "@better-auth/oauth-provider": "1.7.16",
     "@composio/core": "0.21.0",
-    "better-auth": "1.7.7",
-    "better-call": "1.4.0",
+    "better-auth": "1.7.16",
+    "better-call": "1.4.5",
     "better-sqlite3": "13.0.3",
     "jose": "6.2.12",
     "kysely": "0.29.5",
     "nodemailer": "10.1.4",
     "react": "19.1.0",
     "react-dom": "19.1.0",
-    "ws": "8.21.3",
+    "ws": "8.23.2",
     "zod": "4.6.7"
   },
   "devDependencies": {
@@ -55,7 +55,7 @@
     "smtp-server": "3.19.10",
     "tsx": "4.23.13",
     "typescript": "7.0.2",
-    "vite": "^7.3.7",
+    "vite": "^7.3.8",
     "wrangler": "4.163.0"
   },
   "engines": {

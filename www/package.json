@@ -33,7 +33,8 @@
   "pnpm": {
     "overrides": {
       "source-map-js": "1.2.2",
-      "miniflare>undici": "^7.30.1"
+      "miniflare>undici": "^7.30.1",
+      "miniflare>ws": "8.23.2"
     }
   },
   "engines": {
