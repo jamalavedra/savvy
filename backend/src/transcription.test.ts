@@ -431,6 +431,27 @@ test("idle and disabled accounts close supplier work without charging a silent t
   }
 });
 
+test("a live stream ends when the service drains, assistance pauses or its token expires", async (t) => {
+  const logs: string[] = [];
+  t.mock.method(console, "info", (line: string) => logs.push(line));
+  type Harness = Awaited<ReturnType<typeof fixture>>;
+  for (const [reason, end] of [
+    ["service_draining", (h: Harness) => (h.state.draining = true)],
+    ["assistance_paused", (h: Harness) => (h.state.aiPaused = true)],
+    ["token_expired", (h: Harness) => h.advance(60_000n)],
+  ] as const) {
+    const h = await fixture(t),
+      ws = h.connect();
+    await once(ws, "open");
+    const transcript = once(ws, "message");
+    ws.send(Buffer.alloc(640));
+    await transcript;
+    end(h);
+    await waitFor(() => ws.readyState === WebSocket.CLOSED);
+    assert.equal(JSON.parse(logs.at(-1)!).reason, reason);
+  }
+});
+
 test("a stalled supplier handshake cannot buffer more than one second of client audio", async (t) => {
   const h = await fixture(t, "stall"),
     ws = h.connect();
