@@ -134,6 +134,30 @@ test("malformed event envelopes cannot starve an older refund across pages", asy
 });
 
 /** Lists events as Stripe does: newest first, by `created` and cursor, in pages. */
+/** Ends each 5 s phase during its slow call number `limit`, not by the clock. */
+function phaseLimit(t: TestContext, limit: number) {
+  let left = 0,
+    end = () => {};
+  const timer = globalThis.setTimeout;
+  const phase = {
+    limit,
+    slowCall() {
+      if (--left === 0) end();
+    },
+  };
+  t.mock.method(
+    globalThis,
+    "setTimeout",
+    (...args: Parameters<typeof setTimeout>) => {
+      if (args[1] !== 5000) return timer(...args);
+      left = phase.limit;
+      end = args[0];
+      return timer(() => {}, 0);
+    },
+  );
+  return phase;
+}
+
 function eventList(h: Awaited<ReturnType<typeof fixture>>) {
   const listed: { id: string; created: number }[] = [];
   h.setFetch(async (path, query) => {
@@ -244,16 +268,7 @@ test("an interrupted sweep resumes at its page and still finds events created me
 test("events whose lookups keep failing cannot hold back the pages after them", async (t) => {
   const h = await fixture(t);
   h.advance(1_700_010_000_000n - h.state.clock());
-  // Each phase may run 5 s; run the deadlines 50 times faster.
-  const timer = globalThis.setTimeout;
-  t.mock.method(
-    globalThis,
-    "setTimeout",
-    (...args: Parameters<typeof setTimeout>) => {
-      if ((args[1] ?? 0) >= 5000) args[1]! /= 50;
-      return timer(...args);
-    },
-  );
+  const phase = phaseLimit(t, 50);
   const created = Number(h.state.clock() / 1000n);
   // Two pages of invoices Stripe no longer returns, then an older refund.
   const page = (from: number) =>
@@ -275,7 +290,6 @@ test("events whose lookups keep failing cannot hold back the pages after them", 
       ),
     )
     .immediate();
-  let slowMs = 8;
   h.setFetch(async (path, query) => {
     if (path === "/v1/events") {
       const after = new URLSearchParams(query).get("starting_after");
@@ -294,32 +308,26 @@ test("events whose lookups keep failing cannot hold back the pages after them", 
         payment_intent: "pi_refund",
         amount_refunded: 1,
       };
-    await new Promise((resolve) => setTimeout(resolve, slowMs));
+    phase.slowCall();
     return undefined;
   });
   t.mock.method(console, "warn", () => {});
-  const recorded = () =>
-    h.db
-      .prepare<[], { n: bigint }>("SELECT count(*) AS n FROM billing_events")
-      .get()!.n;
-  await reconcile(h.state);
-  const first = recorded();
-  assert.ok(first > 0n && first < 100n, `the deadline cut in at ${first}`);
-  slowMs = 0;
-  for (let minute = 0; minute < 15 && recorded() < 201n; minute++) {
+  const sweep = async () => {
     h.advance(60_000n);
     await reconcile(h.state);
-  }
-  assert.equal(recorded(), 201n);
+    return h.db
+      .prepare<[], { n: bigint }>("SELECT count(*) AS n FROM billing_events")
+      .get()!.n;
+  };
+  for (const recorded of [50n, 100n, 150n, 200n, 201n])
+    assert.equal(await sweep(), recorded);
   assert.equal(balance(h.db, 1n, h.state.clock()).meetingMsAvailable, 0n);
-  // Every dead lookup now takes longer than a whole phase may run.
+  // Even when one dead lookup outlasts the whole phase, a sweep gets past it.
   h.db.prepare("DELETE FROM billing_events").run();
   h.db.prepare("UPDATE billing_sync SET swept_ms=NULL").run();
-  slowMs = 1000;
-  await reconcile(h.state);
-  const stuck = recorded();
-  await reconcile(h.state);
-  assert.ok(recorded() > stuck, "each sweep gets past the event that hung");
+  phase.limit = 1;
+  assert.equal(await sweep(), 1n);
+  assert.equal(await sweep(), 2n);
 });
 
 test("a subscription is re-read hourly, or every five minutes once its paid time ran out", async (t) => {
