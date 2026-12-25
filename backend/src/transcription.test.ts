@@ -175,6 +175,17 @@ test("audio upgrade rejects unauthorized and stale leases before supplier connec
   assert.equal(h.calls(), 0);
 });
 
+test("an unexpected failure while audio connects is logged with its cause", async (t) => {
+  const errors = t.mock.method(console, "error", () => {});
+  const h = await fixture(t);
+  h.db.exec("DROP TABLE attempt_counters");
+  await assert.rejects(once(h.connect(), "open"), /500/);
+  assert.match(
+    errors.mock.calls.map((call) => call.arguments.join(" ")).join(),
+    /^audio upgrade failed .*no such table: attempt_counters$/,
+  );
+});
+
 test("supplier handshake failure delivers typed control and never charges", async (t) => {
   const warnings = t.mock.method(console, "warn", () => {});
   const logs = t.mock.method(console, "info", () => {});

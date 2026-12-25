@@ -221,6 +221,38 @@ test("rejections before upgrade answer with the JSON error body", async () => {
   );
 });
 
+test("an unexpected failure before the upgrade is logged with its cause", async () => {
+  const m = await meeting("broken-user");
+  await sql("ALTER TABLE attempt_counters RENAME TO misplaced");
+  try {
+    const failed = await server.fetch(
+      `/v1/sessions/${m.id}/audio/microphone?leaseVersion=${m.leaseVersion}`,
+      {
+        headers: {
+          upgrade: "websocket",
+          connection: "Upgrade",
+          authorization: `Bearer ${m.token}`,
+        },
+      },
+    );
+    assert.equal(failed.status, 500);
+    assert.deepEqual(await failed.json(), {
+      code: "internal",
+      message: "audio upgrade failed",
+    });
+  } finally {
+    await sql("ALTER TABLE misplaced RENAME TO attempt_counters");
+  }
+  await eventually(
+    async () =>
+      /audio upgrade failed.*no such table: attempt_counters/.test(
+        JSON.stringify(server.getLogs()),
+      ),
+    3000,
+  );
+  await stop(m);
+});
+
 test(
   "the 129th audio socket is refused at the capacity ceiling",
   {

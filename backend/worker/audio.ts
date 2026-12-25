@@ -7,11 +7,12 @@ import {
   MAX_TRANSCRIPT,
   OPEN,
   byteLength,
+  upgradeFailure,
   type Frame,
   type RelaySocket,
   type SocketEvents,
 } from "../src/audio-relay.ts";
-import { ApiError, json } from "../src/errors.ts";
+import { json } from "../src/errors.ts";
 import type { ServiceState } from "../src/state.ts";
 
 const HANDSHAKE_MS = 10_000;
@@ -159,10 +160,7 @@ function connectSupplier(
 }
 
 function rejection(error: unknown) {
-  const failure =
-    error instanceof ApiError
-      ? error
-      : new ApiError("internal", "audio upgrade failed");
+  const failure = upgradeFailure(error);
   return new Response(json(failure), {
     status: failure.status,
     headers: { "content-type": "application/json" },

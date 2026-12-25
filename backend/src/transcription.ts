@@ -8,6 +8,7 @@ import {
   MAX_AUDIO,
   MAX_TRANSCRIPT,
   byteLength,
+  upgradeFailure,
   type Frame,
   type RelaySocket,
 } from "./audio-relay.js";
@@ -148,12 +149,7 @@ export function attachAudio(server: Server, state: ServiceState) {
         relay.open(ticket, nodeSocket(client, MAX_TRANSCRIPT));
       });
     } catch (error) {
-      rejectUpgrade(
-        socket,
-        error instanceof ApiError
-          ? error
-          : new ApiError("internal", "audio upgrade failed"),
-      );
+      rejectUpgrade(socket, upgradeFailure(error));
     } finally {
       clearTimeout(timer);
       upgrades.delete(socket);

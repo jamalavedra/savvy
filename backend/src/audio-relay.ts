@@ -115,6 +115,13 @@ export function upstreamUrl(base: string, language: string) {
   return url.toString();
 }
 
+/** What the client is told about a failed upgrade. An unexpected cause is only logged. */
+export function upgradeFailure(error: unknown): ApiError {
+  if (error instanceof ApiError) return error;
+  console.error("audio upgrade failed", error);
+  return new ApiError("internal", "audio upgrade failed");
+}
+
 function reserveConnect(state: ServiceState, accountId: bigint) {
   state.db
     .transaction(() => {
