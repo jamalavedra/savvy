@@ -4279,11 +4279,19 @@ fn generation_seed(
     active_section_id: Option<Uuid>,
     now_ms: u64,
 ) -> GenerationSeed {
+    // A question keeps the red-line warning it interrupts, on screen and in its request.
+    let keeps_warning =
+        trigger == Trigger::Question && live.coordinator.active_trigger() == Some(Trigger::Risk);
     let cancelled = live.coordinator.active_generation().map(|active| {
         live.coordinator.finish_generation(active);
         (active, live.coordinator.next_sequence())
     });
-    let token = live.coordinator.start_generation(trigger);
+    // As a risk, so that another question before the answer keeps the warning too.
+    let token = live.coordinator.start_generation(if keeps_warning {
+        Trigger::Risk
+    } else {
+        trigger
+    });
     let recommendation_id = Uuid::new_v4();
     let mut constraint_brief = live.brief.clone();
     constraint_brief.red_lines = live.context_pack.hard_constraints.clone();
@@ -4293,12 +4301,24 @@ fn generation_seed(
         .iter()
         .filter(|turn| focal_turn_ids.contains(&turn.id))
         .max_by_key(|turn| (turn.end_ms, turn.start_ms));
+    let kept_warning = keeps_warning.then(|| {
+        let mut latest_first = live.context.turns().iter().rev();
+        latest_first.find_map(|turn| {
+            recommend_from_hard_constraint(
+                &constraint_brief,
+                turn,
+                Trigger::Risk,
+                active_section_id,
+            )
+        })
+    });
     let local = (trigger != Trigger::Opportunity)
         .then_some(focal_turn)
         .flatten()
         .and_then(|turn| {
             recommend_from_hard_constraint(&constraint_brief, turn, trigger, active_section_id)
         })
+        .or(kept_warning.flatten())
         .map(|mut recommendation| {
             recommendation.id = recommendation_id;
             recommendation.generation_id = token.generation_id;
@@ -8273,6 +8293,48 @@ mod tests {
         assert_eq!(phase.resume(refused).unwrap_err(), "meeting is stopping");
         assert!(*stopped.borrow());
         assert_eq!(phase.meeting_state(), MeetingState::Completed);
+    }
+
+    #[test]
+    fn a_question_that_interrupts_a_red_line_warning_keeps_it() {
+        let line = "Do not offer a standalone discount".to_owned();
+        let mut live = scan_meeting(&[]);
+        live.trigger_detector = TriggerDetector::new(vec![line.clone()]);
+        live.context_pack.hard_constraints = vec![line.clone()];
+        let session_id = live.session.id;
+        let say = |live: &mut LiveMeeting, channel, text: &str, end_ms: u64| {
+            let turn = TranscriptTurn {
+                id: Uuid::new_v4(),
+                session_id,
+                channel,
+                text: text.into(),
+                language: "en".into(),
+                start_ms: end_ms - 1_000,
+                end_ms,
+                is_final: true,
+                confidence: 0.95,
+            };
+            live.context.push(turn.clone());
+            let trigger = live.trigger_detector.detect(&turn).unwrap();
+            generation_seed(live, vec![turn.id], trigger, None, end_ms)
+        };
+        let mine = "We could offer a standalone discount";
+        let warning = say(&mut live, SpeakerChannel::SelfSpeaker, mine, 10_000);
+        assert_eq!(warning.trigger, Trigger::Risk);
+        // The second question comes before the first one is answered.
+        for (text, end_ms) in [("Really?", 11_000), ("When could we sign?", 13_000)] {
+            let question = say(&mut live, SpeakerChannel::Other, text, end_ms);
+            assert_eq!(question.trigger, Trigger::Question);
+            let card = question.local.expect("the warning stays on screen");
+            assert_eq!(card.trigger, Trigger::Risk);
+            assert_eq!(card.avoid.as_ref(), Some(&line));
+            assert_eq!(card.id, question.recommendation_id);
+        }
+        // Once a question is answered, the next one starts without the old warning.
+        let answered = live.coordinator.active_generation().unwrap();
+        live.coordinator.finish_generation(answered);
+        let later = say(&mut live, SpeakerChannel::Other, "Who signs?", 20_000);
+        assert!(later.local.is_none());
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
