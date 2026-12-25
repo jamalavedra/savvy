@@ -8,6 +8,7 @@ import {
   managedAccount,
   updateAppSettings,
 } from "./lib/api";
+import { isWindows } from "./lib/platform";
 import type { AudioDevice } from "./types";
 
 type CheckStatus =
@@ -265,11 +266,12 @@ export default function AudioCheck({
     inputs.find((device) =>
       input ? device.name === input : device.isDefault,
     ) ?? inputs.find((device) => device.isDefault);
+  const systemSettings = isWindows() ? "Windows Settings" : "System Settings";
   const signalStatus = (hasSignal: boolean) => {
     if (hasSignal) return "Input detected. This does not test transcription.";
     if (reading.status === "idle") return "Not checked.";
     if (running) return "No signal detected yet.";
-    return "No signal detected. Check your input and permissions in System Settings, then quit and reopen Savvy.";
+    return `No signal detected. Check your input and permissions in ${systemSettings}, then quit and reopen Savvy.`;
   };
   function signalRow(
     source: "microphone" | "system",
@@ -601,7 +603,7 @@ export default function AudioCheck({
           Boolean(window.__TAURI_INTERNALS__) && (
             <div className="audio-check-recovery">
               <p className="audio-check-description">
-                Check your input and permissions in System Settings, then quit
+                Check your input and permissions in {systemSettings}, then quit
                 and reopen Savvy.
               </p>
               <div className="audio-check-actions">

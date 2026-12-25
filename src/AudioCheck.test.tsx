@@ -473,14 +473,16 @@ it("opens either audio permission pane without claiming a successful check", asy
 });
 
 it.each([
-  ["Check signal", 0],
-  ["Check signal", 0.3],
+  ["Check signal", 0, "macos"],
+  ["Check signal", 0, "windows"],
+  ["Check signal", 0.3, "macos"],
   // This one only asks the customer to speak, so silent meeting audio is fine.
-  ["Start transcription test", 0.3],
+  ["Start transcription test", 0.3, "macos"],
 ])(
-  "offers permission recovery after an undetected signal, %s with level %s",
-  async (name, microphoneLevel) => {
+  "offers permission recovery after an undetected signal, %s with level %s on %s",
+  async (name, microphoneLevel, platform) => {
     window.__TAURI_INTERNALS__ = {};
+    document.documentElement.dataset.platform = platform;
     try {
       render(<AudioCheck managed microphoneOnly={name === "Check signal"} />);
       await act(async () => {});
@@ -504,9 +506,11 @@ it.each([
       });
       if (microphoneLevel === 0) {
         expect(recovery).toBeEnabled();
+        const settings =
+          platform === "windows" ? "Windows Settings" : "System Settings";
         expect(
-          screen.getByLabelText("Microphone signal status"),
-        ).toHaveTextContent("permissions in System Settings");
+          screen.getAllByText(new RegExp(`permissions in ${settings}, then`)),
+        ).toHaveLength(2);
         fireEvent.click(recovery!);
         expect(native.invoke).toHaveBeenLastCalledWith("open_audio_settings", {
           system: false,
@@ -517,6 +521,7 @@ it.each([
       expect(screen.queryByLabelText("Test transcript")).toBeNull();
       expect(screen.queryByRole("button", { name: "Stop check" })).toBeNull();
     } finally {
+      delete document.documentElement.dataset.platform;
       delete window.__TAURI_INTERNALS__;
     }
   },
