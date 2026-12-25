@@ -137,6 +137,18 @@ it.each([
   },
 );
 
+it("does not measure a seat by the time used on a personal plan", async () => {
+  const account = (await api.managedAccount())!;
+  vi.spyOn(api, "managedAccount").mockResolvedValue({
+    ...account,
+    monthlyMsTotal: 36_000_000,
+    monthlyMsUsed: 36_000_000,
+  });
+  render(<ManagedAccount />);
+  await screen.findByRole("button", { name: "Assistance funding" });
+  expect(screen.queryByText(/^80% of your included/)).not.toBeInTheDocument();
+});
+
 it("confirms a deliberate funding change through the shared keyboard selector", async () => {
   const user = userEvent.setup();
   render(<ManagedAccount />);

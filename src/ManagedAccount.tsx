@@ -248,7 +248,8 @@ export default function ManagedAccount({
           ? "Two minutes or less remain."
           : remaining <= 600000
             ? "Ten minutes or less remain."
-            : account.monthlyMsTotal > 0 &&
+            : !organizationFunding &&
+                account.monthlyMsTotal > 0 &&
                 account.monthlyMsUsed >= account.monthlyMsTotal * 0.8
               ? "80% of your included meeting time has been used."
               : "");
