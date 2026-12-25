@@ -312,11 +312,8 @@ impl Capture {
     }
 
     fn level(&self) -> Result<f32, String> {
-        #[cfg(target_os = "macos")]
-        if let Some(system_audio) = &self.system_audio {
-            system_audio.level().map_err(|error| error.to_string())?;
-        }
-        self.microphone.level().map_err(|error| error.to_string())
+        savvy_audio::meeting_level(&self.microphone, self.system_audio.as_ref())
+            .map_err(|error| error.to_string())
     }
 }
 

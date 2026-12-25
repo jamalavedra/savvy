@@ -136,16 +136,7 @@ impl SystemAudioCapture {
     }
 
     pub fn level(&self) -> Result<f32, AudioError> {
-        let error = self
-            .last_error
-            .lock()
-            .map_err(|_| AudioError::Capture("system audio error lock poisoned".into()))?;
-        if let Some(error) = error.as_ref() {
-            return Err(AudioError::Capture(format!(
-                "System audio capture stopped: {error}. Stop capture and start again to reconnect."
-            )));
-        }
-        Ok(f32::from_bits(self.level.load(Ordering::Relaxed)))
+        system_audio_level(&self.last_error, &self.level)
     }
 
     fn error_handler(&self) -> impl SCStreamDelegateTrait {
@@ -160,6 +151,34 @@ impl SystemAudioCapture {
     pub fn frames(&self) -> Receiver<AudioFrame> {
         self.receiver.clone()
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn system_audio_level(
+    last_error: &Mutex<Option<String>>,
+    level: &AtomicU32,
+) -> Result<f32, AudioError> {
+    let error = last_error
+        .lock()
+        .map_err(|_| AudioError::Capture("system audio error lock poisoned".into()))?;
+    if let Some(error) = error.as_ref() {
+        return Err(AudioError::Capture(format!(
+            "System audio capture stopped: {error}. Stop capture and start again to reconnect."
+        )));
+    }
+    Ok(f32::from_bits(level.load(Ordering::Relaxed)))
+}
+
+/// The microphone level for the meeting's meter, or the error of a device that was lost.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn meeting_level(
+    microphone: &MicrophoneCapture,
+    system_audio: Option<&SystemAudioCapture>,
+) -> Result<f32, AudioError> {
+    if let Some(system_audio) = system_audio {
+        system_audio.level()?;
+    }
+    microphone.level()
 }
 
 impl Default for MicrophoneCapture {
@@ -1004,6 +1023,21 @@ mod tests {
             "late error",
         ));
         assert_eq!(capture.level().unwrap(), 0.0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_lost_system_audio_device_reaches_the_meeting() {
+        let microphone = MicrophoneCapture::new();
+        let system_audio = SystemAudioCapture::new();
+        assert_eq!(
+            meeting_level(&microphone, Some(&system_audio)).unwrap(),
+            0.0
+        );
+        *system_audio.last_error.lock().unwrap() = Some("device unplugged".into());
+        let lost = meeting_level(&microphone, Some(&system_audio)).unwrap_err();
+        assert!(lost.to_string().contains("device unplugged"));
+        assert!(meeting_level(&microphone, None).is_ok());
     }
 
     #[test]
