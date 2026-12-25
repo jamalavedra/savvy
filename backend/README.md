@@ -142,8 +142,8 @@ compares a change quickly on an idle machine and leaves the record alone.
 `test:workerd` includes budgets for the rows a meeting, a request and an idle minute
 may read and write. Cloudflare bills rows written, and audio arrives 40 frames a second
 per meeting, so per-frame state belongs in memory and reaches SQLite at the five-second
-checkpoint. It runs three files at a time, each with its own Worker, and needs about
-3 GB of memory.
+checkpoint. It runs three files at a time, each with its own Worker, and needs up to
+4 GB of memory.
 
 Supplier fixtures are synthetic. The browser check uses real Better Auth and a local
 SMTP catcher. Set `SAVVY_CHROMIUM` to an installed Chromium executable or install
