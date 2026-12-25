@@ -7,14 +7,18 @@ fn markdown_whitespace(character: char) -> bool {
     (character.is_whitespace() && character != '\u{85}') || character == '\u{feff}'
 }
 
-/// Splits a Markdown list item into its marker, such as "-", "2." or "2)", and its text.
+/// Markdown's own bullets, and the one that comes along when a list is pasted from Word.
+fn is_bullet(marker: &str) -> bool {
+    matches!(marker, "-" | "*" | "+" | "•")
+}
+
+/// Splits a list item into its marker, such as "-", "2." or "2)", and its text.
 fn list_item(line: &str) -> Option<(&str, &str)> {
     let (marker, text) = line.split_once(markdown_whitespace)?;
     let is_number = |number: &str| {
         !number.is_empty() && number.chars().all(|character| character.is_ascii_digit())
     };
-    let is_marker =
-        matches!(marker, "-" | "*" | "+") || marker.strip_suffix(['.', ')']).is_some_and(is_number);
+    let is_marker = is_bullet(marker) || marker.strip_suffix(['.', ')']).is_some_and(is_number);
     is_marker.then(|| (marker, text.trim_start_matches(markdown_whitespace)))
 }
 
@@ -121,7 +125,8 @@ pub fn synchronize(brief: &mut NegotiationBrief) -> Result<(), String> {
             Some((marker, text))
                 if paragraph_break
                     || indent < text_column
-                    || matches!(marker, "-" | "*" | "+" | "1." | "1)") =>
+                    || is_bullet(marker)
+                    || matches!(marker, "1." | "1)") =>
             {
                 text
             }
@@ -376,6 +381,7 @@ mod tests {
             " 9. No discount above\n    ten percent\n10. No exclusivity clause",
             "- No discount above ten percent\n  1. No exclusivity clause",
             "-\tNo discount above ten percent\n-\tNo exclusivity clause",
+            "• No discount above ten percent\n• No exclusivity clause",
         ] {
             assert_eq!(
                 red_lines(list),
