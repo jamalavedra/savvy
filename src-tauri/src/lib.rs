@@ -4506,11 +4506,19 @@ fn generation_seed(
     active_section_id: Option<Uuid>,
     now_ms: u64,
 ) -> GenerationSeed {
+    // A question keeps the red-line warning it interrupts, on screen and in its request.
+    let keeps_warning =
+        trigger == Trigger::Question && live.coordinator.active_trigger() == Some(Trigger::Risk);
     let cancelled = live.coordinator.active_generation().map(|active| {
         live.coordinator.finish_generation(active);
         (active, live.coordinator.next_sequence())
     });
-    let token = live.coordinator.start_generation(trigger);
+    // As a risk, so that another question before the answer keeps the warning too.
+    let token = live.coordinator.start_generation(if keeps_warning {
+        Trigger::Risk
+    } else {
+        trigger
+    });
     let recommendation_id = Uuid::new_v4();
     let mut constraint_brief = live.brief.clone();
     constraint_brief.red_lines = live.context_pack.hard_constraints.clone();
@@ -4520,12 +4528,24 @@ fn generation_seed(
         .iter()
         .filter(|turn| focal_turn_ids.contains(&turn.id))
         .max_by_key(|turn| (turn.end_ms, turn.start_ms));
+    let kept_warning = keeps_warning.then(|| {
+        let mut latest_first = live.context.turns().iter().rev();
+        latest_first.find_map(|turn| {
+            recommend_from_hard_constraint(
+                &constraint_brief,
+                turn,
+                Trigger::Risk,
+                active_section_id,
+            )
+        })
+    });
     let local = (trigger != Trigger::Opportunity)
         .then_some(focal_turn)
         .flatten()
         .and_then(|turn| {
             recommend_from_hard_constraint(&constraint_brief, turn, trigger, active_section_id)
         })
+        .or(kept_warning.flatten())
         .map(|mut recommendation| {
             recommendation.id = recommendation_id;
             recommendation.generation_id = token.generation_id;
@@ -5573,7 +5593,7 @@ fn transcript_turn(
     is_final: bool,
 ) -> TranscriptTurn {
     let channel = speaker_channel(transcript.source);
-    let elapsed = app
+    let started = app
         .state::<AppState>()
         .live_meeting
         .lock()
@@ -5582,21 +5602,30 @@ fn transcript_turn(
             meeting
                 .as_ref()
                 .filter(|live| live.session.id == session_id)
-                .map(|live| live.started_monotonic.elapsed().as_millis() as u64)
+                .map(|live| live.started_monotonic)
         })
-        .unwrap_or(transcript.end_ms);
-    let duration = transcript.end_ms.saturating_sub(transcript.start_ms);
+        .unwrap_or(transcript.arrived_at);
+    let (start_ms, end_ms) = turn_times(&transcript, started);
     TranscriptTurn {
         id: Uuid::new_v4(),
         session_id,
         channel,
         text: transcript.text,
         language: transcript.language,
-        start_ms: elapsed.saturating_sub(duration),
-        end_ms: elapsed,
+        start_ms,
+        end_ms,
         is_final,
         confidence: transcript.confidence.clamp(0.0, 1.0),
     }
+}
+
+/// A turn lasts from its first words until it arrived, not until it was released. Both sides' first
+/// words are timed by their sound, so that turns are saved in the order they were spoken.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn turn_times(transcript: &LiveTranscript, started: std::time::Instant) -> (u64, u64) {
+    let since_start = |at: std::time::Instant| at.duration_since(started).as_millis() as u64;
+    let end_ms = since_start(transcript.arrived_at);
+    (since_start(transcript.heard_at()).min(end_ms), end_ms)
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -8726,6 +8755,77 @@ mod tests {
         assert_eq!(phase.resume(refused).unwrap_err(), "meeting is stopping");
         assert!(*stopped.borrow());
         assert_eq!(phase.meeting_state(), MeetingState::Completed);
+    }
+
+    #[test]
+    fn a_question_that_interrupts_a_red_line_warning_keeps_it() {
+        let line = "Do not offer a standalone discount".to_owned();
+        let mut live = scan_meeting(&[]);
+        live.trigger_detector = TriggerDetector::new(vec![line.clone()]);
+        live.context_pack.hard_constraints = vec![line.clone()];
+        let session_id = live.session.id;
+        let say = |live: &mut LiveMeeting, channel, text: &str, end_ms: u64| {
+            let turn = TranscriptTurn {
+                id: Uuid::new_v4(),
+                session_id,
+                channel,
+                text: text.into(),
+                language: "en".into(),
+                start_ms: end_ms - 1_000,
+                end_ms,
+                is_final: true,
+                confidence: 0.95,
+            };
+            live.context.push(turn.clone());
+            let trigger = live.trigger_detector.detect(&turn).unwrap();
+            generation_seed(live, vec![turn.id], trigger, None, end_ms)
+        };
+        let mine = "We could offer a standalone discount";
+        let warning = say(&mut live, SpeakerChannel::SelfSpeaker, mine, 10_000);
+        assert_eq!(warning.trigger, Trigger::Risk);
+        // The second question comes before the first one is answered.
+        for (text, end_ms) in [("Really?", 11_000), ("When could we sign?", 13_000)] {
+            let question = say(&mut live, SpeakerChannel::Other, text, end_ms);
+            assert_eq!(question.trigger, Trigger::Question);
+            let card = question.local.expect("the warning stays on screen");
+            assert_eq!(card.trigger, Trigger::Risk);
+            assert_eq!(card.avoid.as_ref(), Some(&line));
+            assert_eq!(card.id, question.recommendation_id);
+        }
+        // Once a question is answered, the next one starts without the old warning.
+        let answered = live.coordinator.active_generation().unwrap();
+        live.coordinator.finish_generation(answered);
+        let later = say(&mut live, SpeakerChannel::Other, "Who signs?", 20_000);
+        assert!(later.local.is_none());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn turns_are_saved_in_the_order_they_were_spoken() {
+        let mut turn = LiveTranscript {
+            kind: savvy_transcription::TranscriptEventKind::TurnFinal,
+            source: AudioSource::System,
+            text: "text".into(),
+            language: "en".into(),
+            start_ms: 0,
+            end_ms: 0,
+            confidence: 0.9,
+            heard_ms: 0,
+            arrived_at: std::time::Instant::now(),
+        };
+        let clock_start = turn.heard_at();
+        let meeting_start = clock_start + std::time::Duration::from_secs(5);
+        let mut saved = |heard_ms, arrived_ms| {
+            turn.heard_ms = heard_ms;
+            turn.arrived_at = clock_start + std::time::Duration::from_millis(arrived_ms);
+            turn_times(&turn, meeting_start)
+        };
+        assert_eq!(saved(8_400, 10_700), (3_400, 5_700));
+        // The text of a short question arrives after the first text of the answer to it.
+        assert_eq!(saved(11_300, 12_100), (6_300, 7_100));
+        assert_eq!(saved(11_700, 15_900), (6_700, 10_900));
+        // Said while the meeting was still starting.
+        assert_eq!(saved(4_900, 6_000), (0, 1_000));
     }
 
     #[test]

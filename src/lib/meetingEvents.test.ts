@@ -277,6 +277,40 @@ describe("reduceMeeting", () => {
       expect(done.recommendation?.id).toBe("rec-1");
     });
 
+    it("keeps the warning on screen only when a question repeats it", () => {
+      const warning = (id: string, turnId: string, trigger = "risk") =>
+        ({
+          id,
+          sessionId: "a",
+          trigger,
+          lifecycle: "local",
+          sourceTurnIds: [turnId],
+        }) as Recommendation;
+      const start = (generationId: number, local: Recommendation | null) => ({
+        type: "event" as const,
+        event: { ...started("a", generationId), local } as MeetingEvent,
+      });
+      const first = warning("first", "turn-1");
+      const shown = run([start(1, first)], live());
+      const repeated = run([start(2, warning("again", "turn-1"))], shown);
+      expect(repeated.recommendation).toBe(first);
+      for (const next of [
+        warning("another sentence", "turn-2"),
+        warning("asked for", "turn-1", "manual"),
+        null,
+      ]) {
+        const replaced = run([start(2, next)], shown);
+        expect(replaced.recommendation).toBe(next);
+      }
+      const answer = { ...first, lifecycle: "completed" as const };
+      const next = warning("after the answer", "turn-1");
+      const replaced = run([start(2, next)], {
+        ...shown,
+        recommendation: answer,
+      });
+      expect(replaced.recommendation).toBe(next);
+    });
+
     it("shows a manual request as thinking until the backend assigns a generation", () => {
       const requested = run([{ type: "recommendationRequested" }], live());
       expect(requested.thinking).toEqual({
