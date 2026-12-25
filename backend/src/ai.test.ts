@@ -244,6 +244,7 @@ async function fixture(
   let rawText: string | undefined;
   const provider = createServer(async (req, res) => {
     let raw = "";
+    req.setEncoding("utf8"); // A chunk can end in the middle of a character.
     for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw) as Record<string, unknown>;
     calls.push({
