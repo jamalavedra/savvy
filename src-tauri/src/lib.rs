@@ -341,7 +341,6 @@ impl Capture {
 
     fn level(&self) -> Result<f32, String> {
         savvy_audio::meeting_level(&self.microphone, self.system_audio.as_ref())
-            .map_err(|error| error.to_string())
     }
 }
 
@@ -367,15 +366,8 @@ impl CaptureControl for Capture {
         })
     }
 
-    /// A microphone that cannot pause is closed so it cannot keep recording behind a
-    /// Paused meeting.
     fn pause(&mut self) -> Result<(), String> {
         let microphone_error = self.microphone.pause().err();
-        if microphone_error.is_some() {
-            if let Err(error) = self.microphone.stop() {
-                log::warn!("microphone close after failed pause: {error}");
-            }
-        }
         let system_error = self
             .system_audio
             .as_mut()
@@ -5421,7 +5413,9 @@ fn is_terminal_managed_failure(message: &str) -> bool {
 
 fn managed_stream_message(message: &str, label: &str) -> String {
     if message.contains("capture_unavailable") {
-        let recovery = if cfg!(target_os = "windows") {
+        let recovery = if label == "microphone" {
+            "Unmute to listen through it again, or through your computer's default microphone if it is gone."
+        } else if cfg!(target_os = "windows") {
             "Check your Windows audio output, then resume the meeting to restart capture."
         } else {
             "Unlock your Mac, check audio permissions, then resume the meeting to restart capture."
@@ -8438,6 +8432,8 @@ mod tests {
         let message = super::managed_stream_message("capture_unavailable", "system audio");
         assert!(message.contains("system audio capture"));
         assert!(message.contains("resume the meeting"));
+        let message = super::managed_stream_message("capture_unavailable", "microphone");
+        assert!(message.contains("Unmute") && message.contains("default microphone"));
     }
 
     #[test]
