@@ -261,18 +261,36 @@ pub fn recommend_from_hard_constraint(
         .cloned()
         .collect::<Vec<_>>();
     let red_line = matching_constraint(&turn.text, &constraints)?.clone();
+    // A meeting in one language stamps it on every turn; Auto Detect stamps what the supplier heard.
+    let (language, say, rationale) = match turn.language.split('-').next() {
+        Some("es") => (
+            "Spanish",
+            "Haz una pausa y aclara el alcance exacto y quién puede decidirlo antes de aceptar.",
+            "Esta intervención coincide con una línea roja del material elegido para la reunión.",
+        ),
+        Some("ca") => (
+            "Catalan",
+            "Fes una pausa i aclareix l'abast exacte i qui ho pot decidir abans d'acceptar.",
+            "Aquesta intervenció coincideix amb una línia vermella del material triat per a la reunió.",
+        ),
+        _ => (
+            "English",
+            "Pause and clarify the exact scope and authority before agreeing.",
+            "This turn matches a hard constraint in the selected meeting material.",
+        ),
+    };
     let now = Utc::now();
     Some(Recommendation {
         id: uuid::Uuid::new_v4(),
         session_id: turn.session_id,
         outline_section_id,
         trigger,
-        say: "Pause and clarify the exact scope and authority before agreeing.".into(),
+        say: say.into(),
         avoid: Some(red_line),
-        rationale: "This turn matches a hard constraint in the selected meeting material.".into(),
+        rationale: rationale.into(),
         grounding: Grounding::Brief,
         grounding_score: 0.95,
-        language: brief.response_language.clone(),
+        language: language.into(),
         sources: vec![],
         source_turn_ids: vec![turn.id],
         created_at: now,
@@ -528,6 +546,26 @@ mod tests {
                 expected,
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn hard_constraint_card_is_in_the_language_it_says_it_is() {
+        let mut brief = test_brief();
+        brief.red_lines = vec!["Sin descuento".into()];
+        brief.response_language = "French".into();
+        for (spoken, language, say) in [
+            ("es-419", "Spanish", "Haz una pausa"),
+            ("ca", "Catalan", "Fes una pausa"),
+            ("en-GB", "English", "Pause and"),
+            ("fr", "English", "Pause and"),
+            ("multi", "English", "Pause and"),
+        ] {
+            let mut turn = transcript("Descuento, sin duda.");
+            turn.language = spoken.into();
+            let card = recommend_from_hard_constraint(&brief, &turn, Trigger::Risk, None).unwrap();
+            assert_eq!(card.language, language, "{spoken}");
+            assert!(card.say.starts_with(say), "{spoken}: {}", card.say);
         }
     }
 
