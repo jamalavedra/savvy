@@ -169,6 +169,11 @@ export function cancelRequest(
   state.cancellations.get(account)?.get(key)?.controller.abort();
   return { canceled: true };
 }
+// On Fireworks the input check counts bytes, never fewer than the tokens, so this
+// always fits GLM-5.3's 1,040,000-token window beside the 4,096 a brief may generate.
+// The desktop sends up to 1 MiB; slide decks and non-Latin text come close to that.
+const briefInputLimit = (state: ServiceState) =>
+  state.config.aiProvider === "fireworks" ? 1_040_000 - 4096 : 120_000;
 export async function postBrief(
   state: ServiceState,
   account: bigint,
@@ -260,7 +265,7 @@ export async function postBrief(
     signal = AbortSignal.any([signal, controller.signal]);
     let brief;
     try {
-      await checkInput(state, upstream, 120_000, signal);
+      await checkInput(state, upstream, briefInputLimit(state), signal);
       brief = validateBrief(
         await generate(state, upstream, {
           maxTokens: 4096,

@@ -2400,3 +2400,67 @@ test("Fireworks admits a full generated brief and still rejects oversized contex
   assert.deepEqual(balance(h.db, 1n, h.state.clock()), before);
   assert.equal(h.calls.length, 0);
 });
+
+test("Fireworks accepts the longest documents the desktop collects for a brief", async (t) => {
+  const h = await fixture(t, { env: { SAVVY_FIREWORKS_API_KEY: "synthetic" } });
+  const excerpts = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      ...request.clientEvidence[0],
+      sourceId: `00000000-0000-0000-0000-${String(i).padStart(12, "0")}`,
+      text: "д".repeat(2500),
+    }));
+  // 320,000 characters of client documents and 120,000 of guidance.
+  const response = await h.post("/v1/briefs", {
+    idempotencyKey: "longest",
+    request: {
+      ...request,
+      clientEvidence: excerpts(128),
+      guidance: excerpts(48),
+    },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(JSON.stringify(h.calls[0].body).match(/д/g)?.length, 440_000);
+  assert.equal(balance(h.db, 1n, h.state.clock()).briefsAvailable, 19n);
+});
+
+test("Fireworks refuses a brief that could overflow the model before paying for it", async (t) => {
+  const h = await fixture(t, { env: { SAVVY_FIREWORKS_API_KEY: "synthetic" } });
+  const empty = briefRequest.parse({ ...request, instructions: "" });
+  const body = requestBody(
+    h.state,
+    briefPrompt(empty),
+    briefOutputSchema(empty),
+  );
+  // Every byte could be a token, beside 4,096 for the template and as many for output.
+  const room =
+    1_040_000 - 2 * 4096 - Buffer.byteLength(JSON.stringify(body), "utf8");
+  const send = (key: string, length: number) =>
+    h.post("/v1/briefs", {
+      idempotencyKey: key,
+      request: { ...request, instructions: "x".repeat(length) },
+    });
+  const before = balance(h.db, 1n, h.state.clock());
+  const refused = await send("over", room + 1);
+  assert.equal(refused.status, 413);
+  assert.match(refused.body.message, /exceeds the managed limit/);
+  assert.equal(h.calls.length, 0);
+  assert.deepEqual(balance(h.db, 1n, h.state.clock()), before);
+  assert.equal((await send("fits", room)).status, 200);
+});
+
+test("Claude briefs keep their limit of 120,000 counted tokens", async (t) => {
+  const h = await fixture(t);
+  h.setCount(120_001);
+  const refused = await h.post("/v1/briefs", {
+    idempotencyKey: "over",
+    request,
+  });
+  assert.equal(refused.body.code, "context_too_large");
+  h.setCount(120_000);
+  const accepted = await h.post("/v1/briefs", {
+    idempotencyKey: "at",
+    request,
+  });
+  assert.equal(accepted.status, 200);
+  assert.equal(h.calls.filter((c) => c.path === "/v1/messages").length, 1);
+});
