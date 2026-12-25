@@ -115,6 +115,8 @@ export default function Onboarding({ onComplete }: { onComplete: () => void }) {
   );
   const [step, setStep] = useState<Step>("path");
   const [signInUrl, setSignInUrl] = useState("");
+  // Only for the waiting screen: the refusal can arrive after sign-in succeeded.
+  const [cancelError, setCancelError] = useState<string | null>(null);
   const [isMacos, setIsMacos] = useState(false);
   const [platform, setPlatform] = useState("");
   const [microphone, setMicrophone] = useState<PermissionStatus>("checking");
@@ -440,6 +442,7 @@ export default function Onboarding({ onComplete }: { onComplete: () => void }) {
   async function signIn(createAccount: boolean) {
     if (busy) return;
     const generation = ++signInGeneration.current;
+    setCancelError(null);
     setBusy(true);
     setError(null);
     setStep("waiting");
@@ -484,12 +487,15 @@ export default function Onboarding({ onComplete }: { onComplete: () => void }) {
                 setStep("path");
                 setBusy(false);
               })
-              .catch((reason) => setError(String(reason)))
+              .catch((reason) => setCancelError(String(reason)))
           }
         >
           Cancel sign-in
         </Button>
-        <ErrorNotice message={error} onDismiss={() => setError(null)} />
+        <ErrorNotice
+          message={cancelError}
+          onDismiss={() => setCancelError(null)}
+        />
       </OnboardingShell>
     );
   if (step === "check")

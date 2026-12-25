@@ -535,13 +535,15 @@ describe("Onboarding on macOS", () => {
           completeRead = resolve;
         }),
     );
+    const refusal = new Error(
+      "Sign-in already completed. Use Sign out to leave this account.",
+    );
+    let refuseLate!: (reason: Error) => void;
     const cancel = vi
       .spyOn(appApi, "managedSignInCancel")
-      .mockRejectedValue(
-        new Error(
-          "Sign-in already completed. Use Sign out to leave this account.",
-        ),
-      );
+      .mockRejectedValue(refusal)
+      .mockRejectedValueOnce(refusal)
+      .mockReturnValueOnce(new Promise((_, reject) => (refuseLate = reject)));
     const { unmount } = render(<Onboarding onComplete={vi.fn()} />);
     try {
       fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
@@ -553,10 +555,14 @@ describe("Onboarding on macOS", () => {
       expect(
         screen.getByRole("heading", { name: "Finish signing in" }),
       ).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Cancel sign-in" }));
       await act(async () => completeRead(settings));
       await screen.findByRole("heading", {
         name: "To get started, let Savvy hear the meeting.",
       });
+      expect(errorText()).toBeNull();
+      await act(async () => refuseLate(refusal));
+      expect(errorText()).toBeNull();
       expect((await getAppSettings()).serviceMode).toBe("managed");
     } finally {
       unmount();
