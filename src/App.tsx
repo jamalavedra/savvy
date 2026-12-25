@@ -3,6 +3,7 @@ import { moveListboxFocus } from "./lib/listbox";
 import { MeetingDetails } from "./MeetingDetails";
 import { transcriptionModels } from "./lib/transcriptionModels";
 import ConfirmDialog from "./ConfirmDialog";
+import FolderAlert from "./FolderAlert";
 import AudioCheck from "./AudioCheck";
 import MeetingReadiness from "./MeetingReadiness";
 import {
@@ -214,6 +215,8 @@ function App() {
   const [loadedPreparation, setPreparation] =
     useState<PreparationSnapshot | null>(null);
   const [preparationRevision, setPreparationRevision] = useState(0);
+  const [readingFolder, setReadingFolder] = useState(false);
+  const folderRead = useRef(0);
   const [meetingObjective, setMeetingObjective] = useState("");
   const [pendingRemoval, setPendingRemoval] = useState<
     { kind: "client"; client: ClientWorkspace } | { kind: "brief" } | null
@@ -773,6 +776,24 @@ function App() {
     }
   }
 
+  /** The folder may have changed since it was last read, perhaps days ago. */
+  async function readClientFolder() {
+    const read = ++folderRead.current;
+    setReadingFolder(true);
+    try {
+      const { client } = await getPreparationSnapshot(activeClientId);
+      setPreparation((current) =>
+        current && current.client?.id === client?.id
+          ? { ...current, client }
+          : current,
+      );
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      if (read === folderRead.current) setReadingFolder(false);
+    }
+  }
+
   function startActiveMeeting() {
     if (
       meeting.session ||
@@ -805,6 +826,7 @@ function App() {
     } else {
       setReadinessBrief(selected ? { ...selected } : null);
       setReadinessOpen(true);
+      if (preparation.client) void readClientFolder();
     }
     if (window.__TAURI_INTERNALS__) {
       const mainWindow = getCurrentWindow();
@@ -1177,6 +1199,15 @@ function App() {
             <MeetingReadiness
               settings={appSettings}
               clientName={activeClient?.name ?? "General meeting"}
+              folder={
+                preparation?.client
+                  ? {
+                      client: preparation.client,
+                      reading: readingFolder,
+                      onRead: () => void readClientFolder(),
+                    }
+                  : undefined
+              }
               busy={busy || meetingBusy}
               onBack={() => {
                 setReadinessOpen(false);
@@ -1515,16 +1546,12 @@ function PrepareView({
             )}
           </div>
           {/* The dashboard's copy of the client is older than the scan that just ran. */}
-          {preparation?.client?.indexStatus === "failed" && (
-            <Alert variant="warning" className="prepare-card-alert">
-              <p>
-                Savvy could not read this folder, so it has not picked up recent
-                changes. {preparation.client.indexProblem}
-              </p>
-              <Button disabled={busy || settingsBusy} onClick={onRetryFolder}>
-                Retry reading folder
-              </Button>
-            </Alert>
+          {preparation?.client && (
+            <FolderAlert
+              client={preparation.client}
+              disabled={busy || settingsBusy}
+              onRetry={onRetryFolder}
+            />
           )}
           {activeClient && documentsOpen && (
             <div id="client-documents-panel" className="prepare-card-body">
