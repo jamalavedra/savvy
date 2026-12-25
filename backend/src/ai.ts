@@ -1,6 +1,6 @@
 import type { ServiceState } from "./state.js";
 import { startDeadline, withDeadline } from "./deadline.js";
-import { ApiError, readLimited } from "./errors.js";
+import { ApiError, errorName, readLimited } from "./errors.js";
 import { pauseSession } from "./sessions.js";
 import { noteError } from "./recent-errors.js";
 
@@ -120,6 +120,11 @@ export async function post(
     return value as Record<string, unknown>;
   } catch (error) {
     if (error instanceof ApiError) throw error;
+    // A caller may cancel at any time; only a deadline is the supplier's fault.
+    if (!deadline.aborted || deadline.reason.name === "TimeoutError") {
+      console.error(`reasoning provider unreachable: ${errorName(error)}`);
+      noteError("reasoning_http_errors_5m");
+    }
     throw new ApiError(
       "provider_unavailable",
       "reasoning provider unreachable",

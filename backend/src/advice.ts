@@ -240,6 +240,8 @@ export async function postBrief(
     state.db
       .transaction(() => {
         state.requireAssistance();
+        // A renewal recorded during the waits above is only valid from then on.
+        const now = state.clock();
         reserveBrief(
           state.db,
           account,
@@ -498,7 +500,13 @@ export async function recommend(
               ? (attempts.first ?? now) + 3_600_000n - now
               : 1n,
           );
-        if (attempts.last !== null && now - attempts.last < 5000n)
+        // Only background scans wait. Someone is waiting on any other request, and
+        // the one-request lock and the hourly limit still bound those.
+        if (
+          body.request.trigger === "opportunity" &&
+          attempts.last !== null &&
+          now - attempts.last < 5000n
+        )
           throw new ApiError(
             "rate_limited",
             "advice delayed",

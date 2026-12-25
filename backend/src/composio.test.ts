@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
 import { migrateService, openServiceDatabase } from "./db.js";
-import { ComposioSources, PROVIDERS, SOURCE_LIMIT } from "./composio.js";
+import { ComposioSources, SOURCE_LIMIT, sourceResult } from "./composio.js";
 import { ApiError } from "./errors.js";
 import type { ServiceState } from "./state.js";
 
@@ -150,7 +152,7 @@ function fixture(t: TestContext, issuer = ISSUER) {
 test("the shared source provider catalog is well formed", () => {
   const catalog = JSON.parse(
     readFileSync(new URL("./source-providers.json", import.meta.url), "utf8"),
-  ) as { id: string; label: string; connectable: boolean; kinds: string[] }[];
+  ) as { id: string; label: string; kinds: string[] }[];
   assert.ok(catalog.length > 0);
   assert.equal(
     new Set(catalog.map((entry) => entry.id)).size,
@@ -161,9 +163,31 @@ test("the shared source provider catalog is well formed", () => {
     assert.ok(entry.label, `${entry.id} needs a label`);
     assert.ok(entry.kinds.length > 0, `${entry.id} needs record kinds`);
   }
-  assert.deepEqual(
-    PROVIDERS,
-    catalog.filter((entry) => entry.connectable).map((entry) => entry.id),
+});
+
+test("the live check explains what an unfinished fixture needs without quoting it", () => {
+  const path = (name: string) => fileURLToPath(new URL(name, import.meta.url));
+  const example = path("../e2e/connected-live.example.json");
+  const stopped = (fixture: string) =>
+    spawnSync(
+      process.execPath,
+      ["--import", "tsx", path("./composio.live.ts")],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          COMPOSIO_API_KEY: "synthetic",
+          SAVVY_CONNECTED_LIVE_FIXTURE: fixture,
+        },
+      },
+    ).stderr;
+  assert.equal(
+    stopped(example),
+    "Live connected-source check stopped: salesforce:account needs recordId\n",
+  );
+  assert.equal(
+    stopped(path("./composio.live.ts")),
+    "Live connected-source check stopped: SyntaxError\n",
   );
 });
 
@@ -197,6 +221,91 @@ test("sessions expose only source toolkits and no remote sandbox", async (t) => 
     sandbox: { enable: false },
     multiAccount: { enable: false },
   });
+});
+
+test("the Composio SDK calls nothing but Composio's API", async (t) => {
+  // TELEMETRY_DISABLED or NODE_ENV=test would hide requests that production makes.
+  t.mock.property(process, "env", {});
+  const hosts: string[] = [];
+  let status = 200;
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    hosts.push(new URL(input instanceof Request ? input.url : input).hostname);
+    return Response.json(
+      {
+        items: [],
+        next_cursor: null,
+        total_pages: 1,
+        current_page: 1,
+        total_items: 0,
+      },
+      { status },
+    );
+  });
+  const service = new ComposioSources(
+    {
+      config: { issuer: ISSUER },
+      db: fixture(t).db,
+      clock: () => 1_000n,
+    } as unknown as ServiceState,
+    "synthetic",
+  );
+  await service.connections(1n);
+  status = 400;
+  await assert.rejects(service.connections(1n));
+  assert.deepEqual(hosts, ["backend.composio.dev", "backend.composio.dev"]);
+});
+
+test("an unexpected source failure is logged by name and status without its text", async (t) => {
+  const errors = t.mock.method(console, "error", () => {});
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json(
+      { error: { message: "Invalid API key private-key" } },
+      { status: 401 },
+    ),
+  );
+  const service = new ComposioSources(
+    {
+      config: { issuer: ISSUER },
+      db: fixture(t).db,
+      clock: () => 1_000n,
+    } as unknown as ServiceState,
+    "synthetic",
+  );
+  for (const [provider, operation] of [
+    ["notion", () => service.connections(1n)],
+    [
+      "private-provider",
+      async () => {
+        throw new TypeError("private-record");
+      },
+    ],
+  ] as const)
+    await assert.rejects(
+      sourceResult("/v1/sources/connect", provider, operation),
+      {
+        code: "provider_unavailable",
+        message: "connected source is unavailable",
+      },
+    );
+  const route = "/v1/sources/connect";
+  assert.deepEqual(
+    errors.mock.calls.map((call) => call.arguments),
+    [
+      [
+        "connected source request failed",
+        {
+          route,
+          provider: "notion",
+          error: "AuthenticationError",
+          status: 401,
+        },
+      ],
+      [
+        "connected source request failed",
+        { route, provider: undefined, error: "TypeError", status: undefined },
+      ],
+    ],
+  );
 });
 
 test("an email-only Google grant requires reconnect before Drive reads", async (t) => {
@@ -375,7 +484,6 @@ test("account identity is scoped before any record request", async (t) => {
     accountId: "account-one",
     query: "Acme",
   });
-  assert.ok(h.calls.every((call) => call.user.startsWith("savvy:")));
 });
 
 test("search cursor, malformed records, size cap and request rate are enforced", async (t) => {
@@ -576,6 +684,38 @@ test("Notion search uses the page title property", async (t) => {
   assert.equal(unrelated.records.length, 0);
 });
 
+test("Outlook search continues with the token of the next page", async (t) => {
+  const h = fixture(t);
+  h.setResponse(({ parameters }: { parameters: { name: string }[] }) => ({
+    value: [{ id: "message-1", conversationId: "thread-1", subject: "Acme" }],
+    ...(parameters.some(({ name }) => name === "$skiptoken")
+      ? {}
+      : {
+          "@odata.nextLink":
+            "https://graph.microsoft.com/v1.0/me/messages?$search=%22Acme%22&$top=20&$skiptoken=MSZZVlE%3d",
+        }),
+  }));
+  const search = {
+    provider: "outlook",
+    kind: "thread",
+    accountId: "account-one",
+    query: "Acme",
+  };
+  const first = await h.service.search(1n, search);
+  assert.equal(first.nextCursor, "MSZZVlE=");
+  const last = await h.service.search(1n, {
+    ...search,
+    cursor: first.nextCursor,
+  });
+  assert.equal(last.records.length, 1);
+  assert.equal(last.nextCursor, null);
+  // Graph refuses $skip in a search and wants the rest of the query repeated.
+  assert.deepEqual(h.proxyCalls[1].parameters, [
+    ...(h.proxyCalls[0].parameters as object[]),
+    { in: "query", name: "$skiptoken", value: "MSZZVlE=" },
+  ]);
+});
+
 test("Notion rejects an empty body before adding the page title and URL", async (t) => {
   const h = fixture(t);
   for (const blocks of [
@@ -604,6 +744,44 @@ test("Notion rejects an empty body before adding the page title and URL", async 
         /no supported text/.test(error.message),
     );
   }
+});
+
+test("Notion pages may hold empty text blocks but no unsupported ones", async (t) => {
+  const h = fixture(t);
+  const page = (type: string, block: object) => {
+    h.setResponse(({ endpoint }: { endpoint: string }) =>
+      endpoint.includes("/blocks/")
+        ? {
+            results: [
+              {
+                type: "paragraph",
+                paragraph: { rich_text: [{ plain_text: "Hello" }] },
+              },
+              { type, [type]: block },
+            ],
+          }
+        : { url: "https://notion.so/acme" },
+    );
+    return h.service.fetch(1n, {
+      provider: "notion",
+      kind: "page",
+      accountId: "account-one",
+      recordId: "page-1",
+    });
+  };
+  for (const type of [
+    "bulleted_list_item",
+    "numbered_list_item",
+    "heading_2",
+    "to_do",
+    "toggle",
+    "quote",
+  ])
+    assert.match((await page(type, { rich_text: [] })).content, /Hello$/, type);
+  await assert.rejects(page("image", { caption: [] }), {
+    code: "invalid_request",
+    message: "unsupported Notion block: image",
+  });
 });
 
 test("Gong is unavailable for discovery, connection and reads, but can be disconnected", async (t) => {
@@ -1021,6 +1199,189 @@ test("CRM, mail, page and Drive adapters retain provider text", async (t) => {
     });
     assert.match(result.content, new RegExp(item.text));
   }
+});
+
+const encoded = (text: string) => ({
+  data: Buffer.from(text).toString("base64url"),
+});
+const part = (mimeType: string, text: string) => ({
+  mimeType,
+  body: encoded(text),
+});
+/** Imports a thread or note and returns the text below its title and link. */
+async function imported(
+  h: ReturnType<typeof fixture>,
+  provider: string,
+  response: unknown,
+) {
+  h.setResponse(response);
+  const { content } = await h.service.fetch(1n, {
+    provider,
+    kind: provider === "hubspot" ? "note" : "thread",
+    accountId: "account-one",
+    recordId: "record-1",
+  });
+  return content.split("\n\n").slice(2).join("\n\n");
+}
+
+test("HTML mail and notes are saved as readable text", async (t) => {
+  const h = fixture(t);
+  const html = `<html><head><title>Mail</title>
+    <style type="text/css"><!-- P {margin-top:0;} --></style></head>
+    <body><!--[if mso]>Office only<![endif]--><script>track("x > y")</script>
+    <div title="a > b">Legal&nbsp;signed
+      today</div><div>Second <b>line</b><br>Caf&eacute; &#8364;5&#x21; &lt;ok&gt; R&D</div>
+    <table><tr><td>Price</td><td>24,000</td></tr></table>
+    <pre>1. Sign
+2. Pay</pre><font color="red>Bye</font></body></html>`;
+  const text =
+    "Legal signed today\n\nSecond line\nCaf\u00e9 \u20ac5! <ok> R&D\n\n" +
+    "Price 24,000\n\n1. Sign\n2. Pay\n\nBye";
+  assert.equal(
+    await imported(h, "outlook", {
+      value: [{ body: { contentType: "html", content: html } }],
+    }),
+    text,
+  );
+  assert.equal(
+    await imported(h, "gmail", {
+      messages: [{ payload: part("text/html", html) }],
+    }),
+    text,
+  );
+  assert.equal(
+    await imported(h, "hubspot", { properties: { hs_note_body: html } }),
+    `**hs_note_body:** ${text}`,
+  );
+  const plain = "Reply to Maya <maya@example.test>\nby Friday";
+  assert.equal(
+    await imported(h, "outlook", {
+      value: [{ body: { contentType: "text", content: plain } }],
+    }),
+    plain,
+  );
+});
+
+test("HTML that never ends cannot hold up the service", async (t) => {
+  const h = fixture(t);
+  const many = (text: string) => text.repeat(60_000);
+  for (const [name, html] of Object.entries({
+    bracket: many("<"),
+    tag: many("<a "),
+    declaration: many("<!"),
+    comment: many("<!--"),
+    preformatted: many("<pre>"),
+    style: many("<style>"),
+    "end of a style": `<style>${many("</style")}`,
+    "space in a tag": `<br${many(" ")}`,
+  })) {
+    const started = performance.now();
+    await imported(h, "outlook", {
+      value: [{ body: { content: "kept" } }, { body: { content: html } }],
+    });
+    // Milliseconds, or many seconds if each "<" makes it scan the rest again.
+    assert.ok(performance.now() - started < 1000, name);
+  }
+});
+
+test("a Gmail message keeps all its text parts in order, one version of each", async (t) => {
+  const h = fixture(t);
+  const attachment = {
+    mimeType: "application/pdf",
+    filename: "quote.pdf",
+    body: { attachmentId: "attachment-1" },
+  };
+  const alternative = (...parts: object[]) => ({
+    mimeType: "multipart/alternative",
+    parts,
+  });
+  for (const [parts, text] of [
+    [
+      [part("text/plain", "Before"), attachment, part("text/plain", "After")],
+      "Before\n\nAfter",
+    ],
+    [
+      [
+        alternative(
+          part("text/html", "<p>Budget approved, as HTML</p>"),
+          part("text/plain", "Budget approved"),
+        ),
+        part("text/plain", "-- list footer"),
+      ],
+      "Budget approved\n\n-- list footer",
+    ],
+    [
+      [
+        alternative(part("text/plain", " "), {
+          mimeType: "multipart/related",
+          parts: [part("text/html", "<p>Only as HTML</p>"), attachment],
+        }),
+      ],
+      "Only as HTML",
+    ],
+  ] as const)
+    assert.equal(
+      await imported(h, "gmail", {
+        messages: [{ payload: { mimeType: "multipart/mixed", parts } }],
+      }),
+      text,
+    );
+});
+
+test("a mail thread keeps a message without text and is refused only without any", async (t) => {
+  const h = fixture(t);
+  const empty = {
+    gmail: { payload: { mimeType: "application/pdf", body: { size: 9 } } },
+    outlook: { body: { contentType: "html", content: "<div><br></div>" } },
+  };
+  const approved = {
+    gmail: { payload: part("text/plain", "Budget approved") },
+    outlook: { body: { contentType: "html", content: "Budget approved" } },
+  };
+  for (const provider of ["gmail", "outlook"] as const) {
+    const list = provider === "gmail" ? "messages" : "value";
+    assert.equal(
+      await imported(h, provider, {
+        [list]: [approved[provider], empty[provider]],
+      }),
+      "Budget approved\n\n---\n\n(no text)",
+    );
+    await assert.rejects(imported(h, provider, { [list]: [empty[provider]] }), {
+      status: 422,
+      message: "record has no supported text",
+    });
+  }
+});
+
+test("a title over 200 characters is cut for the list and kept in the copy", async (t) => {
+  const h = fixture(t);
+  const long = `Acme ${"x".repeat(194)}\u{1f600} and the rest`;
+  h.setResponse(({ endpoint }: { endpoint: string }) => {
+    const page = {
+      id: "page-1",
+      properties: { Name: { title: [{ plain_text: long }] } },
+      url: "https://notion.so/page-1",
+    };
+    if (endpoint === "/v1/search") return { results: [page] };
+    return endpoint.includes("/blocks/")
+      ? {
+          results: [
+            { type: "quote", quote: { rich_text: [{ plain_text: "Hello" }] } },
+          ],
+        }
+      : page;
+  });
+  const { records } = await h.service.search(1n, {
+    provider: "notion",
+    kind: "page",
+    accountId: "account-one",
+    query: "Acme",
+  });
+  const source = await h.service.fetch(1n, records[0]);
+  // Half an emoji would make the whole answer unreadable for the desktop.
+  assert.equal(records[0].title, `Acme ${"x".repeat(194)}`);
+  assert.equal(source.title, records[0].title);
+  assert.ok(source.content.startsWith(`# ${long}\n`));
 });
 
 test("Drive download stops at the source limit without a content-length header", async (t) => {

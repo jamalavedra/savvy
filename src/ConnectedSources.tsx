@@ -97,9 +97,14 @@ export default function ConnectedSources({
         query.trim(),
         next,
       );
-      setRecords(
-        next ? (current) => [...current, ...result.records] : result.records,
-      );
+      setRecords((current) => {
+        const shown = next ? current : [];
+        // Outlook pages by message, so a later page can repeat a thread.
+        const added = result.records.filter(
+          ({ recordId }) => !shown.some((item) => item.recordId === recordId),
+        );
+        return [...shown, ...added];
+      });
       setCursor(result.nextCursor);
       setSearched(true);
     });

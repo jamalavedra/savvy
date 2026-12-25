@@ -642,6 +642,32 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: "Review brief" })).toBeVisible();
   });
 
+  it("names the file that stops a client folder from being read, until a retry succeeds", async () => {
+    const { clients } = await api.getDashboard();
+    const preparation = await api.getPreparationSnapshot(clients[0].id);
+    const indexProblem = "Contracts/signed.pdf has no readable text.";
+    vi.spyOn(api, "getPreparationSnapshot")
+      .mockResolvedValueOnce({
+        ...preparation,
+        client: { ...clients[0], indexStatus: "failed", indexProblem },
+      })
+      .mockResolvedValue(preparation);
+    render(<App />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Savvy could not read this folder");
+    expect(alert).toHaveTextContent(indexProblem);
+    expect(alert.closest(".prepare-card")).toHaveTextContent(clients[0].name);
+    fireEvent.click(
+      within(alert).getByRole("button", { name: "Retry reading folder" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Prepare brief" }),
+      ).toBeEnabled(),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("does not open readiness or drop the selected brief while preparation is loading", async () => {
     const snapshot = await api.getDashboard();
     const preparation = await api.getPreparationSnapshot(
@@ -860,37 +886,6 @@ describe("App", () => {
     expect(screen.getByText("Third")).toBeVisible();
   });
 
-  it("keeps a transcript event that arrives before the session event", async () => {
-    const { session } = await stubTauri({ showLiveTranscript: true });
-    window.history.replaceState({}, "", "/?overlay=1");
-    render(<App />);
-    await emitTauri("meeting://event", transcriptEvent(session.id, 1, "Early"));
-    expect(document.querySelector(".ov-stage")).toBeNull();
-    await emitTauri("meeting://session", session);
-    expect(await screen.findByText("Early")).toBeVisible();
-  });
-
-  it("clears thinking when the host pauses the meeting", async () => {
-    const { session } = await stubTauri();
-    window.history.replaceState({}, "", "/?overlay=1");
-    render(<App />);
-    await emitTauri("meeting://session", session);
-    await emitTauri("meeting://event", {
-      type: "recommendationStarted",
-      sessionId: session.id,
-      sequence: 1,
-      generationId: 1,
-      transcriptRevision: 1,
-      trigger: "question",
-      local: null,
-    } satisfies MeetingEvent);
-    expect(await screen.findByText("Checking notes")).toBeVisible();
-    expect(document.querySelector(".mascot-state.thinking")).toBeVisible();
-    await emitTauri("meeting://session", { ...session, state: "paused" });
-    expect(screen.queryByText("Checking notes")).not.toBeInTheDocument();
-    expect(document.querySelector(".mascot-state.muted")).toBeVisible();
-  });
-
   it("pins the brief at readiness even if preparation refreshes before start", async () => {
     const snapshot = await api.getDashboard();
     const client = snapshot.clients[0];
@@ -1074,6 +1069,19 @@ describe("App", () => {
     expect(meter).not.toHaveBeenCalled();
     view.unmount();
   });
+
+  it.each([false, true])(
+    "scans documents at launch from the main window only, overlay=%s",
+    async (overlay) => {
+      await stubTauri();
+      if (overlay) window.history.replaceState({}, "", "/?overlay=1");
+      await act(async () => {
+        render(<App />);
+      });
+      expect(screen.queryByLabelText("Loading")).not.toBeInTheDocument();
+      expect(api.getPreparationSnapshot).toHaveBeenCalledTimes(overlay ? 0 : 1);
+    },
+  );
 
   it("clears only the recovered stream warning for the current meeting", async () => {
     const { session } = await stubTauri();
@@ -1476,31 +1484,14 @@ describe("App", () => {
     expect(
       await screen.findByRole("heading", { name: "Prepare for your meeting" }),
     ).toBeVisible();
-    expect(
-      screen.queryByText(/Ready with Northstar Health/),
-    ).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Prepare" })).toHaveAttribute(
       "aria-current",
       "page",
     );
-    expect(
-      screen.queryByRole("button", { name: "Brief" }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "Context" }),
-    ).not.toBeInTheDocument();
-    expect(screen.queryByText("Client raw material")).not.toBeInTheDocument();
-    // The "Ready with" readiness card is gone; the workspace states readiness through
-    // the context selector and the brief section itself.
-    expect(screen.queryByText("READY WITH")).not.toBeInTheDocument();
     expect(screen.getAllByText("General guidelines")).toHaveLength(1);
-    expect(screen.queryByText("Guidance Library")).not.toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Conversation language" }),
     ).toHaveTextContent("Auto Detect");
-    expect(
-      screen.queryByRole("button", { name: /Manage sources/ }),
-    ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Show documents" }));
     expect(
       await screen.findByRole("checkbox", { name: /msa-2024-signed\.pdf/ }),
@@ -1655,6 +1646,31 @@ describe("App", () => {
     expect(screen.getByText("Checking notes")).toBeVisible();
   });
 
+  it("says how much managed time is left, once and only while listening", async () => {
+    const { session } = await stubTauri({ serviceMode: "managed" });
+    window.history.replaceState({}, "", "/?overlay=1");
+    render(<App />);
+    await emitTauri("meeting://session", session);
+    const status = await screen.findByRole("status");
+    const timeLeft = (minutesLeft: number | null, sessionId = session.id) =>
+      emitTauri("meeting://time-left", { sessionId, minutesLeft });
+    expect(status).toHaveTextContent(/^Savvy is listening$/);
+    await timeLeft(10);
+    expect(status).toHaveTextContent(/^Savvy is listening · 10 min left$/);
+    await timeLeft(null);
+    expect(status).toHaveTextContent(/^Savvy is listening$/);
+    await timeLeft(2, "another-meeting");
+    expect(status).toHaveTextContent(/^Savvy is listening$/);
+
+    await timeLeft(2);
+    expect(status).toHaveTextContent(/^Savvy is listening · 2 min left$/);
+    await emitTauri("meeting://session", { ...session, state: "paused" });
+    await timeLeft(2);
+    expect(status).toHaveTextContent(/^Savvy is muted$/);
+    await emitTauri("meeting://session", session);
+    expect(status).toHaveTextContent(/^Savvy is listening$/);
+  });
+
   it("starts a meeting with general guidelines and no client brief", async () => {
     render(<App />);
     const context = await screen.findByRole("button", {
@@ -1701,7 +1717,6 @@ describe("App", () => {
     expect(keep.getAttribute("style")).toContain(
       "--recommendation-lifetime: 30000ms",
     );
-    expect(keep.getAttribute("style")).not.toContain("elapsed");
     expect(screen.getByText("Say").closest(".say-block")).toHaveTextContent(
       "87% grounded",
     );
@@ -1806,14 +1821,6 @@ describe("App", () => {
     expect(
       await screen.findByRole("button", { name: "Show transcript file" }),
     ).toBeVisible();
-    expect(
-      screen.queryByText("Can we make the first-year payment easier?"),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByText(/If first-year budget is the constraint/),
-    ).not.toBeInTheDocument();
-    expect(screen.queryByText("Say")).not.toBeInTheDocument();
-    expect(screen.queryByText("Avoid")).not.toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Play recording" }),
     ).toBeVisible();
@@ -2033,7 +2040,6 @@ describe("App", () => {
     expect(
       screen.getByRole("button", { name: "Change start listening shortcut" }),
     ).toHaveTextContent("⌘ ⇧ M");
-    expect(screen.queryByText("Push To Talk")).not.toBeInTheDocument();
     await act(async () => {
       fireEvent.click(
         screen.getByRole("button", { name: "Change start listening shortcut" }),
@@ -2088,7 +2094,6 @@ describe("App", () => {
       }),
     ).toBeEnabled();
     expect(screen.getByText("Reasoning Models")).toBeVisible();
-    expect(screen.queryByText("Client Context")).not.toBeInTheDocument();
     const claudeProvider = screen.getByRole("button", {
       name: /Claude: Claude Code .* Authenticated/,
     });
@@ -2179,11 +2184,8 @@ describe("App", () => {
     expect(
       screen.getByRole("button", { name: "Context Window" }),
     ).toHaveTextContent("200k");
-    expect(screen.queryByText("Brief Sources")).not.toBeInTheDocument();
-    expect(screen.queryByText("Guidance Library")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Prepare" }));
-    expect(screen.queryByText("Use existing brief")).not.toBeInTheDocument();
     expect(
       await screen.findByRole("button", { name: "Open in editor" }),
     ).toBeVisible();

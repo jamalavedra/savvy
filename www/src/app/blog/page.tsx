@@ -7,7 +7,7 @@ import { Rail } from "@/components/layout/Rail";
 import { TwoLineHeading } from "@/components/sections/primitives";
 import { getArt } from "@/content/blog-art";
 import { formatDate, getAllPosts } from "@/lib/blog";
-import { COMPANY_NAME, SITE_URL } from "@/lib/constants";
+import { COMPANY_NAME, HOME_PREVIEW, OPEN_GRAPH, SITE_URL } from "@/lib/constants";
 
 const TITLE = "Blog | Savvy";
 const DESCRIPTION =
@@ -18,10 +18,11 @@ export const metadata: Metadata = {
   description: DESCRIPTION,
   alternates: { canonical: "/blog/" },
   openGraph: {
+    ...OPEN_GRAPH,
     title: TITLE,
     description: DESCRIPTION,
     url: `${SITE_URL}/blog/`,
-    type: "website",
+    images: HOME_PREVIEW,
   },
 };
 

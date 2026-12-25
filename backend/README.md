@@ -42,9 +42,9 @@ The default listener is `127.0.0.1:8788`. Set desktop `SAVVY_SERVICE_URL` and
 `SAVVY_OIDC_ISSUER` to the configured `BETTER_AUTH_URL`. The resource audience is an
 identity value and need not equal that URL. Do not change it once accounts exist.
 
-For direct Cloudflare Tunnel ingress, select `SAVVY_AUTH_PROXY_IP_HEADER=cf-connecting-ip`
-and trust only its exact socket peer (`SAVVY_AUTH_TRUSTED_PROXIES=127.0.0.1` on
-Epistoma). The default header is `x-savvy-proxy-ip` for standalone nginx. Trusted
+Behind a Cloudflare Tunnel, select `SAVVY_AUTH_PROXY_IP_HEADER=cf-connecting-ip`
+and trust only its exact socket peer (`SAVVY_AUTH_TRUSTED_PROXIES=127.0.0.1`). The
+default header is `x-savvy-proxy-ip`, for a proxy that sets it. Trusted
 peers must send a single valid IP in the selected header; no alternative header
 is accepted. Untrusted peers are attributed to their socket address. See the
 [ingress setup](../deploy/README.md#ingress-and-configuration) before exposing it.
@@ -198,7 +198,8 @@ known, searchable record per kind. Set `COMPOSIO_API_KEY` and
 `SAVVY_CONNECTED_LIVE_FIXTURE` to the private fixture path, then run
 `test:connected-live`. It checks account status, search and fetch for all 10 released kinds,
 including source URL, modification time, expected text and size. It prints only case
-names and pass/fail status; keep the fixture and key outside version control.
+names, pass/fail status and what is missing, never a value from the fixture; keep the
+fixture and key outside version control.
 
 `test:native-auth` runs the real sign-in page with delivered local email, then hands
 the callback to the Rust transport test. Rust owns PKCE and token exchange.
@@ -236,8 +237,8 @@ The automated restore check rotates a real Better Auth refresh token from restor
 state and verifies its access token against the restored service account. It also
 compares balances, usage, pending purchases and durable attempt limits.
 
-See [`deploy/README.md`](../deploy/README.md) for the single-process deployment
-layout. These local checks do not touch any production configuration or data.
+These local checks do not touch any production configuration or data. Production's
+backups are the exports described in [`deploy/README.md`](../deploy/README.md#backup-and-restore).
 
 ## Organization seats
 
@@ -274,7 +275,9 @@ account totals exclude seat grants; `/v1/account` adds `organization` and
 `organizationAllowance`. Advice and audio inherit the session's payer. Seat loss,
 exhaustion, refund or dispute never causes fallback to another allowance. Any
 partial refund invalidates that invoice's whole seat budget. A won dispute cannot
-undo a refund or another open dispute. Reassignment transfers only the unspent
+undo a refund or another open dispute. A team whose subscription has ended can buy
+seats again when its paid month is over, or at once if that payment was refunded or
+its dispute lost. Reassignment transfers only the unspent
 remainder, without transferring personal data or creating fresh allowance.
 
 New desktop preferences are stored per verified issuer and subject. Paid pending

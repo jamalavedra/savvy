@@ -32,6 +32,7 @@ type Row = Record<string, unknown>;
 interface Diagnostic {
   reason: string;
   supplierFailure: boolean;
+  supplierStatus: number | null;
   clientCloseCode: number | null;
   upstreamBufferedBytes: number | null;
   upstreamWriteFailure: string | null;
@@ -183,7 +184,13 @@ test("a stream delivers transcripts and settles on client close", async () => {
     is_final: true,
     speech_final: true,
     channel: {
-      alternatives: [{ transcript: "Synthetic transcript", confidence: 0.9 }],
+      alternatives: [
+        {
+          transcript: "Synthetic transcript",
+          confidence: 0.9,
+          languages: [],
+        },
+      ],
     },
   });
   const supplier = await deepgram("stats");
@@ -218,6 +225,38 @@ test("rejections before upgrade answer with the JSON error body", async () => {
     ((await unsigned.json()) as { code: string }).code,
     "sign_in_required",
   );
+});
+
+test("an unexpected failure before the upgrade is logged with its cause", async () => {
+  const m = await meeting("broken-user");
+  await sql("ALTER TABLE attempt_counters RENAME TO misplaced");
+  try {
+    const failed = await server.fetch(
+      `/v1/sessions/${m.id}/audio/microphone?leaseVersion=${m.leaseVersion}`,
+      {
+        headers: {
+          upgrade: "websocket",
+          connection: "Upgrade",
+          authorization: `Bearer ${m.token}`,
+        },
+      },
+    );
+    assert.equal(failed.status, 500);
+    assert.deepEqual(await failed.json(), {
+      code: "internal",
+      message: "audio upgrade failed",
+    });
+  } finally {
+    await sql("ALTER TABLE misplaced RENAME TO attempt_counters");
+  }
+  await eventually(
+    async () =>
+      /audio upgrade failed.*no such table: attempt_counters/.test(
+        JSON.stringify(server.getLogs()),
+      ),
+    3000,
+  );
+  await stop(m);
 });
 
 test(
@@ -339,7 +378,8 @@ test(
     const started = performance.now();
     const { ws, messages } = connect(m);
     await once(ws, "open");
-    await once(ws, "close");
+    // The app sends audio as soon as its own socket opens.
+    await stream(ws, 15_000);
     const elapsed = performance.now() - started;
     assert.ok(elapsed >= 10_000 && elapsed < 12_000, String(elapsed));
     assert.deepEqual(
@@ -349,10 +389,25 @@ test(
     const failed = await diagnostic(m.id);
     assert.equal(failed.reason, "supplier_handshake_failed");
     assert.equal(failed.supplierFailure, true);
+    assert.equal(failed.supplierStatus, null);
+    assert.equal((await row(m.id)).state, "active");
     await deepgram("reset");
     await stop(m);
   },
 );
+
+test("a supplier that refuses the connection is logged with its status", async () => {
+  await deepgram("reset");
+  await deepgram("refuse");
+  const m = await meeting("refused-user");
+  const { ws } = connect(m);
+  await once(ws, "close");
+  const refused = await diagnostic(m.id);
+  assert.equal(refused.reason, "supplier_handshake_failed");
+  assert.equal(refused.supplierStatus, 402);
+  await deepgram("reset");
+  await stop(m);
+});
 
 test("an abrupt client drop keeps the meeting active for a reconnect", async () => {
   await deepgram("reset");
@@ -485,7 +540,12 @@ test(
       kept.settled_ms > 0 && kept.settled_ms <= 7000 + PACING_TOLERANCE_MS,
       String(kept.settled_ms),
     );
-    await eventually(async () => (await row(m.id)).state === "stopped", 40_000);
+    // Lapse the lease now instead of waiting out its 30 s.
+    await sql(
+      `UPDATE managed_sessions SET lease_expires_ms=${Date.now()} WHERE local_session_id='${m.id}'`,
+    );
+    await probe("fire");
+    await eventually(async () => (await row(m.id)).state === "stopped", 5000);
     const ended = await row(m.id);
     assert.equal(ended.reserved_ms, 0);
     assert.equal(ended.open, 0);
