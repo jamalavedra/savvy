@@ -1,5 +1,5 @@
 use calamine::{Data, Reader, Xlsx};
-use quick_xml::{escape::resolve_html5_entity, events::Event, Reader as XmlReader};
+use quick_xml::{escape::resolve_html5_entity, events::Event, name::QName, Reader as XmlReader};
 use savvy_domain::{DocumentKind, SourceLocator};
 use std::{
     fs::{self, File},
@@ -436,7 +436,7 @@ fn extract_docx(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionError> {
         .first()
         .ok_or_else(|| ExtractionError::Malformed(path.into()))?;
     Ok(vec![ExtractedSection {
-        text: extract_markup_text(xml, path)?,
+        text: extract_markup_text(xml, DocumentKind::Docx, path)?,
         locator: SourceLocator::document("Document body"),
     }])
 }
@@ -453,7 +453,7 @@ fn extract_pptx(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionError> {
         let mut locator = SourceLocator::document(format!("Slide {number}"));
         locator.slide = Some(number);
         sections.push(ExtractedSection {
-            text: extract_markup_text(&xml, path)?,
+            text: extract_markup_text(&xml, DocumentKind::Pptx, path)?,
             locator,
         });
     }
@@ -478,7 +478,7 @@ fn extract_epub(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionError> {
         let mut locator = SourceLocator::document(chapter.clone());
         locator.chapter = Some(chapter);
         sections.push(ExtractedSection {
-            text: extract_markup_text(&markup, path)?,
+            text: extract_markup_text(&markup, DocumentKind::Epub, path)?,
             locator,
         });
     }
@@ -519,21 +519,46 @@ fn read_zip_parts(
     Ok(parts)
 }
 
-fn extract_markup_text(markup: &[u8], path: &Path) -> Result<String, ExtractionError> {
+/// Whether an element of a Word or PowerPoint part stands between two words. A run of text does
+/// not, because part of a word gets a run of its own when it is formatted or edited later.
+fn separates_words(element: QName) -> bool {
+    // The parts of a formula, such as the two numbers of a fraction, stay apart.
+    element
+        .prefix()
+        .is_some_and(|prefix| prefix.as_ref() == b"m")
+        || matches!(
+            element.local_name().as_ref(),
+            b"p" | b"tab" | b"ptab" | b"br" | b"cr" | b"sym" | b"drawing" | b"object" | b"pict"
+        )
+}
+
+fn extract_markup_text(
+    markup: &[u8],
+    kind: DocumentKind,
+    path: &Path,
+) -> Result<String, ExtractionError> {
     let malformed = || ExtractionError::Malformed(path.into());
+    // In a book every element separates words. "1" and "Opening" can be one heading.
+    let is_book = matches!(kind, DocumentKind::Epub);
     let mut reader = XmlReader::from_reader(markup);
     reader.config_mut().expand_empty_elements = true;
     let mut text = String::new();
     let mut depth = 0usize;
     loop {
         match reader.read_event().map_err(|_| malformed())? {
-            Event::Start(_) => {
+            Event::Start(element) => {
                 depth += 1;
-                text.push(' ');
+                if is_book || separates_words(element.name()) {
+                    text.push(' ');
+                } else if element.local_name().as_ref() == b"noBreakHyphen" {
+                    text.push('-');
+                }
             }
-            Event::End(_) => {
+            Event::End(element) => {
                 depth = depth.checked_sub(1).ok_or_else(malformed)?;
-                text.push(' ');
+                if is_book || separates_words(element.name()) {
+                    text.push(' ');
+                }
             }
             Event::Text(part) => text.push_str(&part.decode().map_err(|_| malformed())?),
             Event::GeneralRef(entity) => {
@@ -694,12 +719,11 @@ mod tests {
     #[test]
     fn malformed_markup_never_returns_partial_text() {
         for xml in ["<body>valid prefix<broken>", "<body>valid prefix</wrong>"] {
-            assert!(extract_markup_text(xml.as_bytes(), Path::new("bad.docx")).is_err());
+            let result =
+                extract_markup_text(xml.as_bytes(), DocumentKind::Epub, Path::new("bad.epub"));
+            assert!(result.is_err());
         }
-        assert_eq!(
-            extract_markup_text(b"<body>complete</body>", Path::new("good.docx")).unwrap(),
-            "complete"
-        );
+        assert_eq!(text_of(CHAPTER, "<body>complete</body>"), "complete");
     }
 
     const WORD: &str = "word/document.xml";
@@ -732,6 +756,44 @@ mod tests {
                 CHAPTER,
                 "<p>Don&#8217;t&nbsp;discount R&amp;D for &customer;</p>",
                 "Don\u{2019}t discount R&D for &customer;",
+            ),
+        ] {
+            assert_eq!(text_of(part, markup), expected);
+        }
+    }
+
+    #[test]
+    fn runs_join_into_words_and_words_stay_apart() {
+        for (part, markup, expected) in [
+            (
+                WORD,
+                r#"<w:p><w:r><w:t>nego</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">tiation costs $1</w:t></w:r><w:r><w:t>,200</w:t></w:r></w:p>"#,
+                "negotiation costs $1,200",
+            ),
+            (
+                WORD,
+                "<w:p><w:r><w:t>One</w:t></w:r></w:p><w:tr><w:tc><w:p><w:r><w:t>Two</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Three</w:t></w:r></w:p></w:tc></w:tr>",
+                "One Two Three",
+            ),
+            (
+                WORD,
+                "<w:r><w:t>One</w:t><w:tab/><w:t>Two</w:t><w:br/><w:t>Three</w:t><w:sym/><w:t>Four</w:t><w:drawing/><w:t>10</w:t><w:noBreakHyphen/><w:t>15%</w:t></w:r>",
+                "One Two Three Four 10-15%",
+            ),
+            (
+                WORD,
+                "<m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f>",
+                "1 2",
+            ),
+            (
+                SLIDE,
+                "<a:p><a:r><a:t>nego</a:t></a:r><a:r><a:t>tiation</a:t></a:r></a:p><a:p><a:r><a:t>One</a:t></a:r><a:br/><a:r><a:t>Two</a:t></a:r></a:p>",
+                "negotiation One Two",
+            ),
+            (
+                CHAPTER,
+                "<h1><span>1</span><span>Opening</span></h1>",
+                "1 Opening",
             ),
         ] {
             assert_eq!(text_of(part, markup), expected);
