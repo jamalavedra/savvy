@@ -367,7 +367,8 @@ function App() {
       : null;
 
   useEffect(() => {
-    if (clientRevision === null) return;
+    // The overlay shows no preparation, so only the main window scans documents.
+    if (overlayWindow || clientRevision === null) return;
     let cancelled = false;
     const read = ++preparationRead.current;
     getPreparationSnapshot(activeClientId)
@@ -383,7 +384,7 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeClientId, clientRevision, preparationRevision]);
+  }, [overlayWindow, activeClientId, clientRevision, preparationRevision]);
 
   useEffect(() => {
     let cancelled = false;
