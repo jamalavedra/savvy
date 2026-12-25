@@ -2349,7 +2349,7 @@ function BriefEmptyState({
       </div>
       <div className="brief-empty-actions">
         <Button variant="primary" disabled={busy} onClick={onGenerate}>
-          <Sparkles /> {busy ? "Generating…" : `Generate with ${providerName}`}
+          <Sparkles /> Generate with {providerName}
         </Button>
         <Button variant="secondary" disabled={busy} onClick={onImport}>
           Choose Markdown file

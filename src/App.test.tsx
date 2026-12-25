@@ -505,6 +505,24 @@ describe("App", () => {
     expect(generate).not.toHaveBeenCalled();
   });
 
+  it("does not claim to generate a brief while a file is being chosen", async () => {
+    const preparation = await api.getPreparationSnapshot("demo-client");
+    vi.spyOn(api, "getPreparationSnapshot").mockResolvedValue({
+      ...preparation,
+      brief: null,
+    });
+    vi.spyOn(api, "importBriefDocument").mockReturnValue(
+      new Promise(() => undefined),
+    );
+    render(<App />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Choose Markdown file" }),
+    );
+    expect(
+      screen.getByRole("button", { name: "Generate with Codex" }),
+    ).toBeDisabled();
+  });
+
   it("announces document read failure and retries without losing keyboard focus", async () => {
     const dashboard = await api.getDashboard();
     const documents = await api.listClientDocuments(dashboard.clients[0].id);
