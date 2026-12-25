@@ -200,6 +200,7 @@ struct CodexAppServer {
     threads: Mutex<HashMap<Uuid, String>>,
     active_turn: Mutex<Option<(String, String)>>,
     run_lock: Mutex<()>,
+    answer_limit: std::time::Duration,
     temp_dir: PathBuf,
 }
 
@@ -5786,13 +5787,19 @@ fn get_audio_level(state: State<'_, AppState>) -> Result<f32, String> {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 impl CodexAppServer {
     fn start() -> Result<std::sync::Arc<Self>, String> {
+        let command = std::process::Command::new(provider_process::find("codex")?);
+        Self::start_with(command, std::time::Duration::from_secs(30))
+    }
+
+    fn start_with(
+        mut command: std::process::Command,
+        answer_limit: std::time::Duration,
+    ) -> Result<std::sync::Arc<Self>, String> {
         use std::process::Stdio;
 
-        let binary = provider_process::find("codex")?;
         let temp_dir =
             std::env::temp_dir().join(format!("savvy-codex-app-server-{}", Uuid::new_v4()));
         fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
-        let mut command = std::process::Command::new(binary);
         // Bound IPC below; a process-wide file limit also blocks Codex's existing runtime databases.
         let mut child = command
             .args([
@@ -5837,6 +5844,7 @@ impl CodexAppServer {
             threads: Mutex::new(HashMap::new()),
             active_turn: Mutex::new(None),
             run_lock: Mutex::new(()),
+            answer_limit,
             temp_dir,
         });
         let weak = std::sync::Arc::downgrade(&server);
@@ -5857,7 +5865,11 @@ impl CodexAppServer {
             "initialize",
             serde_json::json!({
                 "clientInfo": { "name": "savvy", "title": "Savvy", "version": env!("CARGO_PKG_VERSION") },
-                "capabilities": { "experimentalApi": true }
+                "capabilities": {
+                    "experimentalApi": true,
+                    // Nobody reads the queue between requests, and closing old threads can fill it.
+                    "optOutNotificationMethods": ["thread/closed", "thread/status/changed"]
+                }
             }),
             10,
         )?;
@@ -5870,7 +5882,7 @@ impl CodexAppServer {
 
     #[allow(clippy::too_many_arguments)]
     fn generate<T: DeserializeOwned>(
-        &self,
+        self: &std::sync::Arc<Self>,
         session_id: Uuid,
         prompt: &str,
         model: &str,
@@ -5899,8 +5911,9 @@ impl CodexAppServer {
                     .map_err(|error| error.to_string())?
             }
         }))?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + self.answer_limit;
         let mut turn_id = None;
+        let mut half_full = false;
         let mut output = String::new();
         let mut response_bytes = 0;
         loop {
@@ -5911,12 +5924,14 @@ impl CodexAppServer {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 let _ = self.interrupt_active();
+                self.replace_thread(session_id, model, service_tier);
                 return Err(CodexFailure::TimedOut);
             }
             let line = match self.lines.recv_timeout(remaining) {
                 Ok(line) => line,
                 Err(flume::RecvTimeoutError::Timeout) => {
                     let _ = self.interrupt_active();
+                    self.replace_thread(session_id, model, service_tier);
                     return Err(CodexFailure::TimedOut);
                 }
                 Err(flume::RecvTimeoutError::Disconnected) => {
@@ -5972,11 +5987,16 @@ impl CodexAppServer {
                     }
                     output.push_str(delta);
                 }
+            } else if method == "thread/tokenUsage/updated" {
+                half_full = is_half_full(&message);
             } else if method == "turn/completed" {
                 *self
                     .active_turn
                     .lock()
                     .map_err(|_| "Codex active-turn lock poisoned")? = None;
+                if half_full {
+                    self.replace_thread(session_id, model, service_tier);
+                }
                 return serde_json::from_str(&output).map_err(|error| {
                     CodexFailure::Fatal(format!(
                         "Codex returned invalid structured output: {error}"
@@ -6042,6 +6062,38 @@ impl CodexAppServer {
         Ok(thread_id)
     }
 
+    /// Moves the meeting to a new thread. Codex summarises a nearly full one before it answers,
+    /// which can outlast the time an answer may take, and then starts over at the next request.
+    fn replace_thread(
+        self: &std::sync::Arc<Self>,
+        session_id: Uuid,
+        model: &str,
+        service_tier: &str,
+    ) {
+        let old = self
+            .threads
+            .lock()
+            .ok()
+            .and_then(|mut threads| threads.remove(&session_id));
+        if let Some(thread_id) = old {
+            // Codex keeps a thread and its connection for as long as its client is subscribed.
+            let _ = self.send(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": self.next_id(),
+                "method": "thread/unsubscribe",
+                "params": { "threadId": thread_id }
+            }));
+        }
+        // Started now, because a request on a brand-new thread waits for its connection.
+        let server = self.clone();
+        let (model, service_tier) = (model.to_owned(), service_tier.to_owned());
+        std::thread::spawn(move || {
+            if let Err(error) = server.prepare_session(session_id, &model, &service_tier) {
+                log::warn!("Codex prewarm failed: {error}");
+            }
+        });
+    }
+
     fn interrupt_active(&self) -> Result<(), String> {
         let active = self
             .active_turn
@@ -6103,6 +6155,20 @@ impl CodexAppServer {
     fn next_id(&self) -> u64 {
         self.next_request_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// False for a Codex that doesn't report its token use: the meeting then keeps its thread.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn is_half_full(message: &serde_json::Value) -> bool {
+    let tokens = |field: &str| {
+        message
+            .pointer(&format!("/params/tokenUsage/{field}"))
+            .and_then(serde_json::Value::as_u64)
+    };
+    match (tokens("last/totalTokens"), tokens("modelContextWindow")) {
+        (Some(used), Some(window)) => used > window / 2,
+        _ => false,
     }
 }
 
@@ -10261,5 +10327,128 @@ mod one_shot_provider_tests {
         .unwrap();
         assert_eq!(fs::read_to_string(&marker).unwrap(), "next request");
         fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod codex_thread_tests {
+    use super::*;
+    use std::{
+        process::Command,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    // Answers with the thread it ran on. The prompt says how many of 100 tokens to report.
+    const FAKE_CODEX: &str = r#"
+import json, sys
+threads = turns = 0
+muted, released = [], []
+def send(**message): print(json.dumps(message), flush=True)
+for line in sys.stdin:
+    call = json.loads(line)
+    method, params = call["method"], call["params"]
+    if method == "thread/start":
+        threads += 1
+        send(id=call["id"], result={"thread": {"id": f"thread-{threads}"}})
+        # The real one closes old threads later, while Savvy reads nothing.
+        if released and "thread/closed" not in muted:
+            for _ in range(20): send(method="thread/closed", params={})
+    elif method == "turn/start":
+        turns += 1
+        turn, thread, prompt = f"turn-{turns}", params["threadId"], params["input"][0]["text"]
+        send(id=call["id"], result={"turn": {"id": turn}})
+        if prompt == "never answer": continue
+        answer = json.dumps({"thread": thread, "released": released})
+        send(method="item/agentMessage/delta", params={"turnId": turn, "delta": answer})
+        if prompt != "report nothing":
+            usage = {"last": {"totalTokens": int(prompt)}, "modelContextWindow": 100}
+            send(method="thread/tokenUsage/updated", params={"turnId": turn, "tokenUsage": usage})
+        send(method="turn/completed", params={"turn": {"id": turn}})
+    elif "id" in call:
+        if method == "initialize": muted = params["capabilities"].get("optOutNotificationMethods", [])
+        if method == "thread/unsubscribe": released.append(params["threadId"])
+        send(id=call["id"], result={})
+"#;
+
+    struct Meeting {
+        server: Arc<CodexAppServer>,
+        session_id: Uuid,
+    }
+
+    impl Meeting {
+        fn start(answer_limit: Duration) -> Self {
+            let mut command = Command::new("/usr/bin/python3");
+            command.args(["-c", FAKE_CODEX]);
+            Self {
+                server: CodexAppServer::start_with(command, answer_limit).unwrap(),
+                session_id: Uuid::new_v4(),
+            }
+        }
+
+        fn ask(
+            &self,
+            prompt: &str,
+            is_current: impl Fn() -> bool,
+        ) -> Result<serde_json::Value, CodexFailure> {
+            self.server.generate(
+                self.session_id,
+                prompt,
+                "default",
+                "default",
+                "{}",
+                is_current,
+                || {},
+            )
+        }
+
+        fn answering_thread(&self, prompt: &str) -> String {
+            let answer = self.ask(prompt, || true).unwrap();
+            answer["thread"].as_str().unwrap().to_owned()
+        }
+
+        fn wait_for_prepared_thread(&self, id: &str) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while self.server.threads.lock().unwrap().get(&self.session_id) != Some(&id.to_owned())
+            {
+                assert!(Instant::now() < deadline, "{id} was not prepared");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[test]
+    fn a_codex_thread_more_than_half_full_is_replaced_before_the_next_request() {
+        let meeting = Meeting::start(Duration::from_secs(30));
+        for prompt in ["10", "report nothing", "50", "60"] {
+            assert_eq!(meeting.answering_thread(prompt), "thread-1", "{prompt}");
+        }
+        // Prepared without a request, so the next one does not wait for it.
+        meeting.wait_for_prepared_thread("thread-2");
+        // Longer than the reader waits on a full queue before it gives up on Codex.
+        std::thread::sleep(Duration::from_millis(1500));
+        let next = meeting.ask("10", || true).unwrap();
+        assert_eq!(next["thread"], "thread-2");
+        assert_eq!(next["released"], serde_json::json!(["thread-1"]));
+        assert_eq!(meeting.answering_thread("10"), "thread-2");
+    }
+
+    #[test]
+    fn a_codex_thread_is_replaced_after_a_timeout() {
+        let meeting = Meeting::start(Duration::from_secs(2));
+        let late = meeting.ask("never answer", || true);
+        assert!(matches!(late, Err(CodexFailure::TimedOut)));
+        let next = meeting.ask("10", || true).unwrap();
+        assert_eq!(next["thread"], "thread-2");
+        assert_eq!(next["released"], serde_json::json!(["thread-1"]));
+    }
+
+    #[test]
+    fn a_superseded_request_keeps_its_codex_thread_for_the_waiting_one() {
+        let meeting = Meeting::start(Duration::from_secs(30));
+        let turn_started = || meeting.server.active_turn.lock().unwrap().is_some();
+        let superseded = meeting.ask("never answer", || !turn_started());
+        assert!(matches!(superseded, Err(CodexFailure::Superseded)));
+        assert_eq!(meeting.answering_thread("10"), "thread-1");
     }
 }
