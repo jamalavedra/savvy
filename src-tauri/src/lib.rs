@@ -4826,6 +4826,7 @@ fn skip_generation_without_provider(
     let message = if managed_mode {
         format!("Advice is unavailable: {error}")
     } else {
+        let error = error.trim_end_matches('.');
         format!("Advice is unavailable: {error}. Sign in to Codex or Claude Code in Settings.")
     };
     if trigger == Trigger::Manual {
@@ -6406,12 +6407,7 @@ fn turn_failure(message: &serde_json::Value) -> Option<String> {
     let reason = turn["error"]["message"]
         .as_str()
         .unwrap_or("the answer was interrupted");
-    // For a refused request the reason is the supplier's JSON around the sentence to show.
-    let body = serde_json::from_str::<serde_json::Value>(reason).unwrap_or_default();
-    let sentence = body["detail"]
-        .as_str()
-        .or_else(|| body["error"]["message"].as_str());
-    Some(sentence.unwrap_or(reason).to_owned())
+    Some(provider_output::supplier_sentence(reason).unwrap_or_else(|| reason.to_owned()))
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -7053,7 +7049,7 @@ fn run_codex_json<T: DeserializeOwned>(
             .current_dir(&temp_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         let output = run_provider_process(
             command,
             prompt,
@@ -7115,27 +7111,45 @@ fn run_claude_json<T: DeserializeOwned>(
             .current_dir(std::env::temp_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::from(output))
-            .stderr(Stdio::null());
-        run_provider_process(
+            .stderr(Stdio::piped());
+        let finished = run_provider_process(
             command,
             prompt,
             "Claude",
             std::time::Duration::from_secs(timeout_seconds),
             cancellation,
-        )?;
-        let envelope: serde_json::Value =
-            serde_json::from_slice(&provider_output::read_file(&output_path)?)
-                .map_err(|error| format!("Claude returned invalid output: {error}"))?;
-        serde_json::from_value(
-            envelope
-                .get("structured_output")
-                .cloned()
-                .ok_or_else(|| format!("Claude did not return structured {result_name}"))?,
-        )
-        .map_err(|error| format!("Claude returned invalid {result_name}: {error}"))
+        );
+        read_claude_answer(finished.map(drop), &output_path, result_name)
     })();
     let _ = fs::remove_file(output_path);
     run
+}
+
+/// Reads what Claude Code printed to `path`: its answer, or its own reason for failing.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn read_claude_answer<T: DeserializeOwned>(
+    finished: Result<(), String>,
+    path: &Path,
+    result_name: &str,
+) -> Result<T, String> {
+    let envelope = provider_output::read_file(path).and_then(|output| {
+        serde_json::from_slice::<serde_json::Value>(&output)
+            .map_err(|error| format!("Claude returned invalid output: {error}"))
+    });
+    if let Err(error) = finished {
+        // It prints this last, so a request that was stopped has none and keeps its own error.
+        let reason = envelope.ok().and_then(|envelope| {
+            let reason = envelope["result"].as_str()?;
+            Some(format!("Claude: {reason}"))
+        });
+        return Err(reason.unwrap_or(error));
+    }
+    let answer = envelope?
+        .get("structured_output")
+        .cloned()
+        .ok_or_else(|| format!("Claude did not return structured {result_name}"))?;
+    serde_json::from_value(answer)
+        .map_err(|error| format!("Claude returned invalid {result_name}: {error}"))
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -7302,23 +7316,14 @@ fn run_claude_live_json<T: DeserializeOwned>(
             .stdin(Stdio::piped())
             .stdout(Stdio::from(output))
             .stderr(Stdio::null());
-        run_claude_child(
+        let finished = run_claude_child(
             command,
             prompt,
             &state.claude_child,
             is_current,
             std::time::Duration::from_secs(timeout_seconds),
-        )?;
-        let envelope: serde_json::Value =
-            serde_json::from_slice(&provider_output::read_file(&output_path)?)
-                .map_err(|error| format!("Claude returned invalid output: {error}"))?;
-        serde_json::from_value(
-            envelope
-                .get("structured_output")
-                .cloned()
-                .ok_or("Claude did not return structured advice")?,
-        )
-        .map_err(|error| format!("Claude returned invalid advice: {error}"))
+        );
+        read_claude_answer(finished, &output_path, "advice")
     })();
     let _ = fs::remove_dir_all(directory);
     run
@@ -7349,10 +7354,12 @@ fn run_provider_process(
         let operation = async {
             let mut stdin = child.stdin.take().ok_or("provider stdin is unavailable")?;
             let stdout = child.stdout.take();
-            stdin
-                .write_all(prompt.as_bytes())
-                .await
-                .map_err(|error| error.to_string())?;
+            let last_error = child
+                .stderr
+                .take()
+                .map(|stderr| tokio::spawn(provider_output::last_error(stderr)));
+            // A tool that stops before it has read the prompt still says why, so look at that first.
+            let written = stdin.write_all(prompt.as_bytes()).await;
             drop(stdin);
             let read_output = async {
                 let mut output = Vec::new();
@@ -7370,10 +7377,15 @@ fn run_provider_process(
             };
             let wait = async { child.wait().await.map_err(|error| error.to_string()) };
             let (status, output) = tokio::try_join!(wait, read_output)?;
-            status
-                .success()
-                .then_some(output)
-                .ok_or_else(|| format!("{provider} exited with {status}"))
+            if status.success() {
+                return written.map(|()| output).map_err(|error| error.to_string());
+            }
+            // A helper that the tool left running can keep its error output open.
+            let reason = async { last_error?.await.ok()? };
+            match tokio::time::timeout(std::time::Duration::from_secs(1), reason).await {
+                Ok(Some(reason)) => Err(format!("{provider}: {reason}")),
+                _ => Err(format!("{provider} exited with {status}")),
+            }
         };
         let cancelled = async {
             match cancellation.as_mut() {
@@ -11276,6 +11288,85 @@ mod one_shot_provider_tests {
             .unwrap()
             .success());
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_failed_request_says_why_the_tool_stopped() {
+        let run = |script: &str, errors: &str, prompt: &str| {
+            let mut command = fake(script, Path::new(errors));
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            run_provider_process(command, prompt, "Codex", Duration::from_secs(10), None)
+        };
+        let fail = "import sys; sys.stdin.read(); sys.stderr.write(sys.argv[1]); sys.exit(1)";
+        for (errors, shown) in [
+            (
+                "Reading additional input from stdin...\nError: Not logged in. Run `codex login`.\n",
+                "Codex: Not logged in. Run `codex login`.",
+            ),
+            (
+                "ERROR: Reconnecting... 5/5\nERROR: {\n  \"error\": {\n    \"message\": \"Unknown model.\"\n  }\n}\n",
+                "Codex: Unknown model.",
+            ),
+            (
+                "error: unexpected argument '--new' found\n\nUsage: codex [OPTIONS]\n",
+                "Codex: unexpected argument '--new' found",
+            ),
+            ("user\nthe private prompt\n", "Codex exited with exit status: 1"),
+        ] {
+            assert_eq!(run(fail, errors, "fixture").unwrap_err(), shown);
+        }
+        // It can stop before it has read a long prompt, or after more output than a pipe holds.
+        let long = "x".repeat(2 * 1024 * 1024);
+        let unread = "import sys; sys.stderr.write(sys.argv[1]); sys.exit(1)";
+        assert_eq!(
+            run(unread, "Error: Not logged in.", &long).unwrap_err(),
+            "Codex: Not logged in."
+        );
+        let echo = "import sys; sys.stderr.write(sys.stdin.read() + sys.argv[1]); sys.exit(1)";
+        assert_eq!(
+            run(echo, "\nError: Not logged in.", &long).unwrap_err(),
+            "Codex: Not logged in."
+        );
+        // A helper that outlives the tool keeps its error output open.
+        let helper = "import subprocess,sys; sys.stdin.read(); subprocess.Popen(['/bin/sleep','8'], stdout=subprocess.DEVNULL); print('{}'); sys.exit(int(sys.argv[1]))";
+        let began = Instant::now();
+        assert_eq!(run(helper, "0", "fixture").unwrap(), b"{}\n");
+        assert_eq!(
+            run(helper, "1", "fixture").unwrap_err(),
+            "Codex exited with exit status: 1"
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(6),
+            "waited for the helper"
+        );
+    }
+
+    #[test]
+    fn claude_answers_and_its_reasons_for_failing_come_from_its_envelope() {
+        let path = std::env::temp_dir().join(format!("savvy-claude-envelope-{}", Uuid::new_v4()));
+        let read = |finished: Result<(), &str>, envelope: &str| {
+            fs::write(&path, envelope).unwrap();
+            read_claude_answer::<bool>(finished.map_err(str::to_owned), &path, "brief")
+        };
+        let exited = "Claude exited with exit status: 1";
+        assert_eq!(read(Ok(()), r#"{"structured_output":true}"#), Ok(true));
+        assert_eq!(
+            read(
+                Err(exited),
+                r#"{"is_error":true,"result":"Not logged in · Please run /login"}"#
+            ),
+            Err("Claude: Not logged in · Please run /login".into())
+        );
+        // Claude prints its envelope last, so it leaves none when it was stopped.
+        for unfinished in ["", r#"{"is_error":true,"resu"#] {
+            let stopped = "brief_cancelled: Brief generation was cancelled.";
+            assert_eq!(read(Err(stopped), unfinished), Err(stopped.into()));
+        }
+        assert_eq!(
+            read(Ok(()), r#"{"result":"I cannot answer that."}"#),
+            Err("Claude did not return structured brief".into())
+        );
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

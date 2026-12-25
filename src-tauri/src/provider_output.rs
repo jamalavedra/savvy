@@ -10,6 +10,7 @@ use std::{
 
 pub const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 1024 * 1024;
+const MAX_REASON_BYTES: usize = 16 * 1024;
 pub const QUEUE_CAPACITY: usize = 8;
 
 #[cfg(target_os = "macos")]
@@ -77,6 +78,38 @@ pub fn forward_lines(
             return Err("Codex output queue exceeded its limit or closed".into());
         }
     }
+}
+
+/// The last error in what a tool writes to its error output. Reads to the end, because a tool
+/// waits when nobody empties a full pipe.
+pub async fn last_error(mut output: impl tokio::io::AsyncRead + Unpin) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    const LABEL: &str = "error: ";
+    let mut tail = Vec::new();
+    let mut chunk = [0; 4096];
+    while let Ok(count @ 1..) = output.read(&mut chunk).await {
+        tail.extend_from_slice(&chunk[..count]);
+        tail.drain(..tail.len().saturating_sub(MAX_REASON_BYTES));
+    }
+    let text = String::from_utf8_lossy(&tail);
+    let lines: Vec<&str> = text.lines().collect();
+    let last = lines
+        .iter()
+        .rposition(|line| line.to_ascii_lowercase().starts_with(LABEL))?;
+    let reason = lines[last..].join("\n").split_off(LABEL.len());
+    supplier_sentence(&reason).or_else(|| reason.lines().next().map(str::to_owned))
+}
+
+/// For a refused request the reason is the supplier's JSON around the sentence to show.
+pub fn supplier_sentence(reason: &str) -> Option<String> {
+    let body = serde_json::Deserializer::from_str(reason)
+        .into_iter::<serde_json::Value>()
+        .next()?
+        .ok()?;
+    let sentence = body["detail"]
+        .as_str()
+        .or_else(|| body["error"]["message"].as_str())?;
+    Some(sentence.to_owned())
 }
 
 pub fn account_bytes(total: &mut usize, next: usize) -> Result<(), String> {
