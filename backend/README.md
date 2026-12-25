@@ -281,10 +281,12 @@ its dispute lost. Reassignment transfers only the unspent
 remainder, without transferring personal data or creating fresh allowance.
 
 New desktop preferences are stored per verified issuer and subject. Paid pending
-brief files include their original identity and funding choice. A different payer
-cannot silently recover them as a new request. Legacy managed pending files
-without this metadata remain preserved and require explicit local recovery;
-they are not regenerated or charged automatically.
+brief files include their original identity and funding choice. When a crash or a
+full disk interrupts saving a brief, the desktop finishes that save by itself the
+next time Prepare opens or another brief is requested, without a new charge. It
+answers a request with such a brief only if the prompt, identity and payer are the
+same. Any other request, also after a legacy pending file without this metadata,
+is generated and charged on its own.
 
 Acquisition defaults off. The packaged `capability` command supports `show`,
 `configure-team-portal`, `disable-team-purchases`, and `activate-team-purchases`; each requires

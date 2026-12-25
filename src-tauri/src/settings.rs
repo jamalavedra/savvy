@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::{fs, io, io::Write, path::Path};
 
 pub const DEFAULT_BRIEF_GENERATION_PROMPT: &str = "Create a concise, source-grounded meeting brief. Apply the reusable guidance to the client evidence. Identify objectives, positions, priorities, a practical discussion outline, desired outcomes, questions, factual talking points with citations, concessions, red lines, prohibited claims, unauthorized commitments, and risks. Never invent client facts. Prefer concrete language that can guide a live conversation.";
 
@@ -96,21 +96,26 @@ impl Default for AppSettings {
     }
 }
 
+/// Loads the saved settings. Without any, or if they cannot be used, setup starts over.
 pub fn load(path: &Path) -> AppSettings {
-    let Ok(bytes) = fs::read(path) else {
-        // Missing or unreadable settings use first-run defaults.
-        return AppSettings::default();
+    let fields = match fs::read(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return AppSettings::default(),
+        Err(error) => Err(error.to_string()),
+        Ok(bytes) => serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes)
+            .map_err(|error| error.to_string()),
     };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return AppSettings::default();
-    };
-    let Some(fields) = value.as_object() else {
-        return AppSettings::default();
+    let fields = match fields {
+        Ok(fields) => fields,
+        Err(problem) => {
+            set_aside(path, &problem);
+            return AppSettings::default();
+        }
     };
     let has_onboarding_flag = fields.contains_key("onboardingCompleted");
-    let mut settings = serde_json::from_value::<AppSettings>(value.clone()).unwrap_or_else(|_| {
+    let whole = serde_json::from_value::<AppSettings>(fields.clone().into());
+    let mut settings = whole.unwrap_or_else(|_| {
         let mut recovered = serde_json::Map::new();
-        for (key, value) in fields {
+        for (key, value) in &fields {
             recovered.insert(key.clone(), value.clone());
             if serde_json::from_value::<AppSettings>(recovered.clone().into()).is_err() {
                 recovered.remove(key);
@@ -127,7 +132,26 @@ pub fn load(path: &Path) -> AppSettings {
     normalize(settings)
 }
 
+/// Keeps a settings file that cannot be used, because the next save would replace it.
+fn set_aside(path: &Path, problem: &str) {
+    let time = chrono::Utc::now().format("%Y%m%d-%H%M%S%3f");
+    let name = format!("settings-damaged-{time}.json");
+    match fs::rename(path, path.with_file_name(&name)) {
+        Ok(()) => log::error!("settings could not be read, so {name} keeps them: {problem}"),
+        Err(error) => log::error!("settings could not be read ({problem}) or kept ({error})"),
+    }
+}
+
 fn normalize(mut settings: AppSettings) -> AppSettings {
+    // Setup used to save the name of the entry that stands for no choice.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    for device in [
+        &mut settings.selected_microphone,
+        &mut settings.selected_output_device,
+        &mut settings.selected_system_output_device,
+    ] {
+        device.take_if(|name| name == savvy_audio::SYSTEM_DEFAULT);
+    }
     if settings.transcription_provider == "assemblyAi"
         && settings.transcription_model == "universal-3-5-pro"
     {
@@ -146,7 +170,13 @@ fn normalize(mut settings: AppSettings) -> AppSettings {
 pub fn save(path: &Path, settings: &AppSettings) -> Result<(), String> {
     let temporary = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(settings).map_err(|error| error.to_string())?;
-    fs::write(&temporary, bytes).map_err(|error| error.to_string())?;
+    let write = || {
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(&bytes)?;
+        // Otherwise the rename can reach the disk first, and a power loss leaves an empty file.
+        file.sync_all()
+    };
+    write().map_err(|error| error.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -211,11 +241,39 @@ mod tests {
         assert_eq!(settings.brief_generation_prompt, "Keep this prompt");
         assert_eq!(settings.transcription_model, "u3-rt-pro");
         assert_eq!(fs::read(&path).unwrap(), stored);
-        for invalid in ["null", "[]", "{broken"] {
-            fs::write(&path, invalid).unwrap();
-            assert!(!load(&path).onboarding_completed);
-        }
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept_when_new_settings_are_saved() {
+        let directory =
+            std::env::temp_dir().join(format!("savvy-settings-{}", uuid::Uuid::new_v4()));
+        for damaged in ["null", "[]", r#"{"briefGenerationPrompt":"Keep this pro"#] {
+            fs::create_dir_all(&directory).unwrap();
+            let path = directory.join("settings.json");
+            fs::write(&path, damaged).unwrap();
+            assert_eq!(load(&path), AppSettings::default());
+            save(&path, &AppSettings::default()).unwrap();
+            let files = fs::read_dir(&directory).unwrap();
+            let contents = files.map(|file| fs::read_to_string(file.unwrap().path()).unwrap());
+            assert_eq!(contents.filter(|content| content == damaged).count(), 1);
+            fs::remove_dir_all(&directory).unwrap();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn the_system_default_is_no_device_choice() {
+        let device = |name: &str| Some(name.to_owned());
+        let settings = normalize(AppSettings {
+            selected_microphone: device("System default"),
+            selected_output_device: device("USB headset"),
+            selected_system_output_device: device("System default"),
+            ..AppSettings::default()
+        });
+        assert_eq!(settings.selected_microphone, None);
+        assert_eq!(settings.selected_output_device, device("USB headset"));
+        assert_eq!(settings.selected_system_output_device, None);
     }
 
     #[test]

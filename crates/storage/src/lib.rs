@@ -1,7 +1,7 @@
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
 use savvy_domain::{
     ClientWorkspace, ContextSourceKind, EntityId, IndexedSourceChunk, MeetingSession,
-    NegotiationBrief, Recommendation, SourceReference, TranscriptTurn,
+    NegotiationBrief, Recommendation, SourceDocument, SourceReference, TranscriptTurn,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ pub struct Storage {
     connection: Connection,
     // In memory only: an update may extract text differently, so rows written before this
     // launch never count as current.
-    indexed_documents: HashMap<EntityId, Vec<EntityId>>,
+    indexed_documents: HashMap<EntityId, Vec<SourceDocument>>,
 }
 
 impl Storage {
@@ -387,12 +387,16 @@ impl Storage {
     ///
     /// Only [`Self::set_indexed_documents`] records them, and every change to the rows
     /// forgets them, so a match means that extracting them again would write the same rows.
-    pub fn indexed_documents(&self, client_id: EntityId) -> Option<&[EntityId]> {
+    pub fn indexed_documents(&self, client_id: EntityId) -> Option<&[SourceDocument]> {
         self.indexed_documents.get(&client_id).map(Vec::as_slice)
     }
 
     /// Records the documents behind the rows just saved, or forgets them after a failed scan.
-    pub fn set_indexed_documents(&mut self, client_id: EntityId, documents: Option<Vec<EntityId>>) {
+    pub fn set_indexed_documents(
+        &mut self,
+        client_id: EntityId,
+        documents: Option<Vec<SourceDocument>>,
+    ) {
         self.indexed_documents.remove(&client_id);
         if let Some(documents) = documents {
             self.indexed_documents.insert(client_id, documents);
@@ -590,7 +594,14 @@ mod tests {
         let mut storage = Storage::in_memory().expect("storage");
         let client = ClientWorkspace::new("Acme", PathBuf::from("/tmp/acme"));
         let other = Uuid::new_v4();
-        let documents = [Uuid::new_v4(), Uuid::new_v4()];
+        let documents = ["notes.md", "prices.csv"].map(|name| SourceDocument {
+            id: Uuid::new_v4(),
+            client_id: client.id,
+            relative_path: name.into(),
+            kind: savvy_domain::DocumentKind::Text,
+            content_hash: String::new(),
+            byte_size: 0,
+        });
         storage.set_indexed_documents(other, Some(documents.to_vec()));
         let changes: [fn(&mut Storage, &ClientWorkspace); 4] = [
             |storage, client| {
