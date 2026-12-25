@@ -5820,11 +5820,10 @@ impl CodexAppServer {
     fn start() -> Result<std::sync::Arc<Self>, String> {
         use std::process::Stdio;
 
-        let binary = provider_process::find("codex")?;
+        let mut command = provider_process::command(provider_process::find("codex")?)?;
         let temp_dir =
             std::env::temp_dir().join(format!("savvy-codex-app-server-{}", Uuid::new_v4()));
         fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
-        let mut command = std::process::Command::new(binary);
         // Bound IPC below; a process-wide file limit also blocks Codex's existing runtime databases.
         let mut child = command
             .args([
@@ -5879,8 +5878,7 @@ impl CodexAppServer {
                 log::warn!("{error}");
                 if let Some(server) = weak.upgrade() {
                     if let Ok(mut child) = server.child.lock() {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        provider_process::terminate(&mut child);
                     }
                 }
             }
@@ -6142,8 +6140,7 @@ impl CodexAppServer {
 impl Drop for CodexAppServer {
     fn drop(&mut self) {
         if let Ok(child) = self.child.get_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
+            provider_process::terminate(child);
         }
         let _ = fs::remove_dir_all(&self.temp_dir);
     }
@@ -6804,7 +6801,7 @@ fn run_claude_json<T: DeserializeOwned>(
             model.to_owned()
         };
         let output = fs::File::create(&output_path).map_err(|error| error.to_string())?;
-        let mut command = std::process::Command::new(binary);
+        let mut command = provider_process::command(binary)?;
         command
             .args([
                 "-p",
@@ -6990,7 +6987,7 @@ fn run_claude_live_json<T: DeserializeOwned>(
             model.to_owned()
         };
         let output = fs::File::create(&output_path).map_err(|error| error.to_string())?;
-        let mut command = tokio::process::Command::new(binary);
+        let mut command = tokio::process::Command::from(provider_process::command(binary)?);
         command
             .args([
                 "-p",
