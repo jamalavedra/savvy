@@ -8,8 +8,9 @@ pub fn find(name: &str) -> Result<PathBuf, String> {
     if !["codex", "claude"].contains(&name) {
         return Err("unsupported recommendation provider".into());
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let official = PathBuf::from(home).join(".local/bin").join(name);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(home) = &home {
+        let official = home.join(".local/bin").join(name);
         if official.is_file() {
             return Ok(official);
         }
@@ -24,7 +25,28 @@ pub fn find(name: &str) -> Result<PathBuf, String> {
         .map(str::trim)
         .map(PathBuf::from)
         .find(|path| path.is_file())
+        .or_else(|| newest_in_nvm(&home?, name))
         .ok_or_else(|| format!("{name} is not installed or not on PATH"))
+}
+
+/// nvm puts its folder on PATH in .zshrc, which the shell above doesn't read. Reading that file too
+/// would run whatever else is in it, before every meeting for a tool that isn't installed.
+#[cfg(target_os = "macos")]
+fn newest_in_nvm(home: &Path, name: &str) -> Option<PathBuf> {
+    let mut newest: Option<(Vec<u32>, PathBuf)> = None;
+    for version in std::fs::read_dir(home.join(".nvm/versions/node"))
+        .ok()?
+        .flatten()
+    {
+        let tool = version.path().join("bin").join(name);
+        let folder = version.file_name().to_string_lossy().into_owned();
+        let numbers = folder.trim_start_matches('v').split('.');
+        let version = numbers.map_while(|number| number.parse().ok()).collect();
+        if tool.is_file() && newest.as_ref().is_none_or(|(other, _)| *other < version) {
+            newest = Some((version, tool));
+        }
+    }
+    newest.map(|(_, tool)| tool)
 }
 
 #[cfg(target_os = "windows")]
@@ -43,18 +65,22 @@ pub fn find(name: &str) -> Result<PathBuf, String> {
 
 #[cfg(any(target_os = "windows", test))]
 fn find_windows(name: &str, directories: &[PathBuf]) -> Option<PathBuf> {
-    let entrypoint = match name {
-        "codex" => "node_modules/@openai/codex/bin/codex.js",
-        "claude" => "node_modules/@anthropic-ai/claude-code/cli.js",
+    let npm_installs: &[&str] = match name {
+        "codex" => &["node_modules/@openai/codex/bin/codex.js"],
+        // The package holds the program itself since 2.1.113, and a script before that.
+        "claude" => &[
+            "node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+            "node_modules/@anthropic-ai/claude-code/cli.js",
+        ],
         _ => return None,
     };
+    let native = format!("{name}.exe");
     directories
         .iter()
         .flat_map(|directory| {
-            [
-                directory.join(format!("{name}.exe")),
-                directory.join(entrypoint),
-            ]
+            std::iter::once(native.as_str())
+                .chain(npm_installs.iter().copied())
+                .map(|file| directory.join(file))
         })
         .find(|path| path.is_file())
 }
@@ -69,7 +95,21 @@ fn path_directories() -> Vec<PathBuf> {
 pub fn command(binary: impl AsRef<Path>) -> Result<Command, String> {
     let binary = binary.as_ref();
     #[cfg(target_os = "macos")]
-    let command = Command::new(binary);
+    let command = {
+        // npm installs Codex as a script for Node, which an app opened from the Finder doesn't have
+        // on its PATH. npm links both programs into one folder.
+        let is_script = binary
+            .canonicalize()
+            .is_ok_and(|file| file.extension().is_some_and(|extension| extension == "js"));
+        let node = binary.with_file_name("node");
+        if is_script && node.is_file() {
+            let mut command = Command::new(node);
+            command.arg(binary);
+            command
+        } else {
+            Command::new(binary)
+        }
+    };
     #[cfg(target_os = "windows")]
     let command = {
         use std::os::windows::process::CommandExt;
@@ -171,7 +211,45 @@ mod tests {
         assert_eq!(find_windows("codex", &directories), Some(native));
         std::fs::write(directory.join("claude.cmd"), "must not execute").unwrap();
         assert_eq!(find_windows("claude", &directories), None);
+        // Where npm puts Claude Code before and since version 2.1.113.
+        for file in ["cli.js", "bin/claude.exe"] {
+            let package = "node_modules/@anthropic-ai/claude-code";
+            let program = directory.join(package).join(file);
+            std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+            std::fs::write(&program, "").unwrap();
+            assert_eq!(find_windows("claude", &directories), Some(program));
+        }
         assert_eq!(find_windows("../codex", &directories), None);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tools_from_npm_are_found_in_nvm_and_started_with_its_node() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let home = std::env::temp_dir().join(format!("savvy-nvm-{}", uuid::Uuid::new_v4()));
+        let versions = home.join(".nvm/versions/node");
+        assert_eq!(newest_in_nvm(&home, "codex"), None);
+        for version in ["v9.11.2", "v22.13.1", "v24.0.0"] {
+            std::fs::create_dir_all(versions.join(version).join("bin")).unwrap();
+        }
+        let script = versions.join("v22.13.1/lib/node_modules/@openai/codex/bin/codex.js");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "").unwrap();
+        for version in ["v9.11.2", "v22.13.1"] {
+            symlink(&script, versions.join(version).join("bin/codex")).unwrap();
+        }
+        let codex = versions.join("v22.13.1/bin/codex");
+        assert_eq!(newest_in_nvm(&home, "codex"), Some(codex.clone()));
+        assert_eq!(newest_in_nvm(&home, "claude"), None);
+
+        let node = codex.with_file_name("node");
+        std::fs::write(&node, "#!/bin/sh\necho \"$@\"\n").unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output = command(&codex).unwrap().arg("--version").output().unwrap();
+        let started = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(started, format!("{} --version\n", codex.display()));
+        assert_eq!(command(&node).unwrap().get_program(), node.as_os_str());
+        std::fs::remove_dir_all(home).unwrap();
     }
 }
