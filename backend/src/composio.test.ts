@@ -1055,6 +1055,54 @@ test("CRM, mail, page and Drive adapters retain provider text", async (t) => {
   }
 });
 
+const encoded = (text: string) => ({
+  data: Buffer.from(text).toString("base64url"),
+});
+const part = (mimeType: string, text: string) => ({
+  mimeType,
+  body: encoded(text),
+});
+/** Imports a thread or note and returns the text below its title and link. */
+async function imported(
+  h: ReturnType<typeof fixture>,
+  provider: string,
+  response: unknown,
+) {
+  h.setResponse(response);
+  const { content } = await h.service.fetch(1n, {
+    provider,
+    kind: provider === "hubspot" ? "note" : "thread",
+    accountId: "account-one",
+    recordId: "record-1",
+  });
+  return content.split("\n\n").slice(2).join("\n\n");
+}
+
+test("a mail thread keeps a message without text and is refused only without any", async (t) => {
+  const h = fixture(t);
+  const empty = {
+    gmail: { payload: { mimeType: "application/pdf", body: { size: 9 } } },
+    outlook: { body: { contentType: "html", content: "<div><br></div>" } },
+  };
+  const approved = {
+    gmail: { payload: part("text/plain", "Budget approved") },
+    outlook: { body: { contentType: "html", content: "Budget approved" } },
+  };
+  for (const provider of ["gmail", "outlook"] as const) {
+    const list = provider === "gmail" ? "messages" : "value";
+    assert.equal(
+      await imported(h, provider, {
+        [list]: [approved[provider], empty[provider]],
+      }),
+      "Budget approved\n\n---\n\n(no text)",
+    );
+    await assert.rejects(imported(h, provider, { [list]: [empty[provider]] }), {
+      status: 422,
+      message: "record has no supported text",
+    });
+  }
+});
+
 test("a title over 200 characters is cut for the list and kept in the copy", async (t) => {
   const h = fixture(t);
   const long = `Acme ${"x".repeat(194)}\u{1f600} and the rest`;

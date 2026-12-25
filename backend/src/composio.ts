@@ -185,6 +185,13 @@ function base64Text(value: string): string {
     "base64",
   ).toString("utf8");
 }
+/** A thread's messages. One without text, such as a lone attachment, is marked. */
+function threadText(messages: string[]): string {
+  if (!messages.some((text) => text.trim())) return "";
+  return messages
+    .map((text) => (text.trim() ? text : "(no text)"))
+    .join("\n\n---\n\n");
+}
 function gmailText(payload: Record<string, unknown>): string {
   const parts = Array.isArray(payload.parts) ? list(payload.parts) : [];
   const plain = [payload, ...parts].find(
@@ -848,9 +855,11 @@ export class ComposioSources {
       modifiedAt = messages.at(-1)?.internalDate
         ? new Date(Number(messages.at(-1)!.internalDate)).toISOString()
         : null;
-      content = messages
-        .map((message) => sourceText(gmailText(record(message.payload))))
-        .join("\n\n---\n\n");
+      content = sourceText(
+        threadText(
+          messages.map((message) => gmailText(record(message.payload))),
+        ),
+      );
       url = `https://mail.google.com/mail/u/0/#all/${encodeURIComponent(recordId)}`;
     } else if (name === "outlook") {
       const safeId = recordId.replaceAll("'", "''");
@@ -865,11 +874,13 @@ export class ComposioSources {
       const messages = list(data.value);
       title = str(messages[0]?.subject, "Outlook thread");
       modifiedAt = str(messages.at(-1)?.lastModifiedDateTime) || null;
-      content = messages
-        .map((message) =>
-          sourceText(cleanHtml(str(record(message.body ?? {}).content))),
-        )
-        .join("\n\n---\n\n");
+      content = sourceText(
+        threadText(
+          messages.map((message) =>
+            cleanHtml(str(record(message.body ?? {}).content)),
+          ),
+        ),
+      );
       url = str(messages[0]?.webLink);
       if (data["@odata.nextLink"])
         throw new ApiError(
