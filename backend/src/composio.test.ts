@@ -458,6 +458,71 @@ test("Gmail search accepts empty results and cleans highlighted snippets", async
   assert.equal(result.records[0].title, "Fictional Acme & renewal");
 });
 
+const outlookSearch = {
+  provider: "outlook",
+  kind: "thread",
+  accountId: "account-one",
+  query: "Acme",
+};
+type GraphParameter = { name: string; value: string | number };
+
+test("Outlook search asks for only the fields its results use", async (t) => {
+  const h = fixture(t);
+  h.setResponse({ value: [] });
+  await h.service.search(1n, outlookSearch);
+  assert.equal(h.proxyCalls[0].endpoint, "/v1.0/me/messages");
+  assert.deepEqual(
+    Object.fromEntries(
+      (h.proxyCalls[0].parameters as GraphParameter[]).map((parameter) => [
+        parameter.name,
+        parameter.value,
+      ]),
+    ),
+    {
+      $search: '"Acme"',
+      $top: 20,
+      $select: "id,conversationId,subject,webLink,lastModifiedDateTime",
+    },
+  );
+});
+
+test("Outlook search lists emails too long to download together", async (t) => {
+  const h = fixture(t);
+  const messages = Array.from({ length: 20 }, (_, index) => ({
+    id: `message-${index}`,
+    conversationId: `thread-${index}`,
+    subject: `Acme renewal ${index}`,
+    webLink: `https://outlook.office365.com/owa/?ItemID=message-${index}`,
+    lastModifiedDateTime: "2026-10-16T11:00:00Z",
+    body: { contentType: "html", content: "x".repeat(64 * 1024) },
+  }));
+  // Like Graph, return whole messages unless $select names the fields.
+  h.setResponse(({ parameters }: { parameters: GraphParameter[] }) => {
+    const select = parameters.find(({ name }) => name === "$select");
+    const fields = select && String(select.value).split(",");
+    return {
+      value: messages.map((message) =>
+        Object.fromEntries(
+          Object.entries(message).filter(
+            ([name]) => !fields || fields.includes(name),
+          ),
+        ),
+      ),
+    };
+  });
+  const { records } = await h.service.search(1n, outlookSearch);
+  assert.equal(records.length, 20);
+  assert.deepEqual(records[0], {
+    provider: "outlook",
+    kind: "thread",
+    accountId: "account-one",
+    recordId: "thread-0",
+    title: "Acme renewal 0",
+    url: "https://outlook.office365.com/owa/?ItemID=message-0",
+    modifiedAt: "2026-10-16T11:00:00Z",
+  });
+});
+
 test("HubSpot note previews request and display readable note text", async (t) => {
   const h = fixture(t);
   h.setResponse(({ body }: { body: { properties?: string[] } }) => ({
