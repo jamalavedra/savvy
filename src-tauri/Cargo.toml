@@ -65,3 +65,4 @@ tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
+tokio = { workspace = true, features = ["test-util"] }

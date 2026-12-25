@@ -2733,6 +2733,17 @@ button.shortcut-chip {
   text-overflow: ellipsis;
 }
 
+/* Beside Advice the narrow card has no room for one line, so the dot becomes a line break. */
+.scard:not(.open) .overlay-status-label:has(.time-left-dot) {
+  line-height: 1.2;
+}
+
+.scard:not(.open) .time-left-dot {
+  display: block;
+  height: 0;
+  overflow: hidden;
+}
+
 .mascot-state {
   width: 26px;
   height: 26px;
