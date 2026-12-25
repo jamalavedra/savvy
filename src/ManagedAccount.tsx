@@ -157,18 +157,20 @@ export default function ManagedAccount({
       ? (confirmedPurchase.product as "monthly" | "pack")
       : null;
   const recoveryVisible = !!failedProduct && dismissedPurchase !== purchaseKey;
-  const noPlan =
+  const noPersonalPlan =
     !!account &&
     !account.subscription &&
-    remaining === 0 &&
+    account.meetingMsAvailable + account.meetingMsReserved === 0 &&
     account.briefsAvailable === 0 &&
     !paymentPending &&
     !account.pendingPurchases?.length &&
     !account.latestConfirmedPurchase;
+  // A member whose seat pays needs no personal plan, also when the seat is used up.
+  const noPlan = noPersonalPlan && !organizationFunding;
   const warning =
     account &&
     !noPlan &&
-    (paymentPending && remaining <= 0
+    (paymentPending && !organizationFunding && remaining <= 0
       ? "Assistance paused while payment is processing. Refresh after confirmation, then explicitly resume."
       : remaining <= 0
         ? organizationFunding
@@ -515,7 +517,7 @@ export default function ManagedAccount({
               </Button>
             </section>
           )}
-          {!noPlan &&
+          {!noPersonalPlan &&
             !recoveryVisible &&
             !paymentPending &&
             (account.allowances ? (

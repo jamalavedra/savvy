@@ -101,6 +101,42 @@ it("shows the seat's balance while a personal purchase is pending", async () => 
   ).toHaveTextContent("600 meeting minutes and 20 briefs remain.");
 });
 
+it.each([
+  { purchase: "no", paymentPending: false },
+  { purchase: "a pending", paymentPending: true },
+])(
+  "tells a member with $purchase personal purchase that the seat is used up",
+  async ({ paymentPending }) => {
+    const account = (await api.managedAccount())!;
+    const seat = account.organizationAllowance!;
+    const none = {
+      meetingMsAvailable: 0,
+      meetingMsReserved: 0,
+      briefsAvailable: 0,
+    };
+    vi.spyOn(api, "managedAccount").mockResolvedValue({
+      ...account,
+      ...none,
+      allowances: { monthly: none, pack: none },
+      subscription: null,
+      paymentPending,
+      organizationAllowance: { ...seat, usedMs: seat.totalMs, usedBriefs: 5 },
+    });
+    render(<ManagedAccount />);
+    expect(
+      await screen.findByText(
+        /^Organization assistance paused\. Ask your owner about your seat/,
+      ),
+    ).toBeVisible();
+    const page = screen.getByRole("region", { name: "Savvy managed account" });
+    expect(page).toHaveTextContent("0 meeting minutes and 15 briefs remain");
+    expect(page).not.toHaveTextContent(/\b0 briefs|No plan yet/);
+    expect(
+      screen.queryByRole("button", { name: "View plans and pricing" }),
+    ).not.toBeInTheDocument();
+  },
+);
+
 it("confirms a deliberate funding change through the shared keyboard selector", async () => {
   const user = userEvent.setup();
   render(<ManagedAccount />);
