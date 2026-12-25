@@ -616,6 +616,7 @@ async fn stream_provider_socket(
             TranscriptionError::Failed(format!("provider connection failed: {error}"))
         })?;
     let (mut writer, mut reader) = socket.split();
+    let mut device_starting = frames.is_empty();
     let mut incoming = (Instant::now(), 0);
     let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(5));
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -648,6 +649,7 @@ async fn stream_provider_socket(
             }
             frame = frames.recv_async() => {
                 let frame = frame.map_err(|_| TranscriptionError::Failed("microphone stream ended".into()))?;
+                if std::mem::take(&mut device_starting) { clock = CaptureClock::new(); }
                 let pcm = frame_to_pcm16(&frame);
                 if pcm.len() > 32_000 { continue; }
                 if audio_buffer.len() + pcm.len() > 32_000 { audio_buffer.clear(); }
@@ -749,6 +751,7 @@ pub async fn stream_managed_transcription(
         })?;
     let mut connected = connected;
     let (mut writer, mut reader) = socket.split();
+    let mut device_starting = frames.is_empty();
     let mut incoming = (Instant::now(), 0);
     let mut audio_buffer = Vec::with_capacity(STREAMING_CHUNK_BYTES * 2);
     // Capture callbacks can bunch up after scheduling or socket delays. Send
@@ -788,6 +791,7 @@ pub async fn stream_managed_transcription(
             }
             frame = frames.recv_async() => {
                 let frame = frame.map_err(|_| TranscriptionError::Failed("capture stream ended".into()))?;
+                if std::mem::take(&mut device_starting) { clock = CaptureClock::new(); }
                 captured_frames += 1;
                 last_frame = Some(Instant::now());
                 let pcm=frame_to_pcm16(&frame);
@@ -916,7 +920,8 @@ struct CaptureClock {
 }
 
 impl CaptureClock {
-    /// To be called just before the socket opens, once the capture queue was emptied.
+    /// To be called just before the socket opens, once the capture queue was emptied. If nothing was
+    /// captured until it is open, the device is still starting: call it again with the first buffer.
     fn new() -> Self {
         Self {
             opened_ms: STREAM_EPOCH.elapsed().as_millis() as u64,
@@ -1466,6 +1471,18 @@ mod tests {
                 assert_eq!(latest - first, 700);
                 assert_eq!(call.word_at(2 * 1_600).await - first, 50);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn words_keep_their_capture_time_when_the_device_starts_after_the_socket_opened() {
+        for managed in [false, true] {
+            let mut call = Call::connect(managed, 1_000).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let handed_over = STREAM_EPOCH.elapsed().as_millis() as u64;
+            call.capture.send(silence(800, 16_000, 50)).unwrap();
+            let first = call.word_at(1_600).await;
+            assert!(first >= handed_over, "{} ms early", handed_over - first);
         }
     }
 
