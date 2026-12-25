@@ -793,6 +793,18 @@ fn choose_healthy_provider(
         .ok_or_else(|| "no installed recommendation provider is authenticated".into())
 }
 
+/// The provider to save at startup in place of the chosen one: another that is signed in, if the
+/// chosen one is not installed. A provider that is only signed out stays the user's choice.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn replacement_provider(
+    chosen: &str,
+    providers: &[ProviderHealth],
+    is_installed: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let provider = choose_healthy_provider(chosen, providers).ok()?;
+    (provider != chosen && !is_installed(chosen)).then_some(provider)
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn auth_output_authenticated(provider: &str, success: bool, stdout: &[u8], stderr: &[u8]) -> bool {
     if provider == "claude" {
@@ -7394,17 +7406,15 @@ pub fn run() {
                 ServiceMode::Byok => recommendation_provider_status(),
             };
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            if let Ok(provider) =
-                choose_healthy_provider(&settings.recommendation_provider, &provider_health)
-            {
-                if provider != settings.recommendation_provider {
-                    log::info!(
-                        "selected authenticated recommendation provider provider={provider}"
-                    );
-                    settings.recommendation_provider = provider;
-                    if let Err(error) = settings::save(&settings_path, &settings) {
-                        log::warn!("could not persist recommendation provider selection: {error}");
-                    }
+            if let Some(provider) = replacement_provider(
+                &settings.recommendation_provider,
+                &provider_health,
+                |provider| provider_process::find(provider).is_ok(),
+            ) {
+                log::info!("selected authenticated recommendation provider provider={provider}");
+                settings.recommendation_provider = provider;
+                if let Err(error) = settings::save(&settings_path, &settings) {
+                    log::warn!("could not persist recommendation provider selection: {error}");
                 }
             }
             let storage = Storage::open(&app_data.join("savvy-v2.sqlite"))?;
@@ -10302,6 +10312,23 @@ mod tests {
             choose_healthy_provider("claude", &providers).unwrap(),
             "claude"
         );
+    }
+
+    #[test]
+    fn a_signed_out_provider_stays_the_users_choice() {
+        let health = |provider: &str, signed_in| ProviderHealth {
+            provider: provider.into(),
+            available: true,
+            credential_present: signed_in,
+            message: String::new(),
+        };
+        let providers = [health("codex", false), health("claude", true)];
+        let replacement =
+            |chosen, installed| replacement_provider(chosen, &providers, |_| installed);
+        assert_eq!(replacement("codex", true), None);
+        // Someone who only has Claude does not have to change the default first.
+        assert_eq!(replacement("codex", false).as_deref(), Some("claude"));
+        assert_eq!(replacement("claude", true), None);
     }
 
     #[test]
