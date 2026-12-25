@@ -490,7 +490,12 @@ export async function recommend(
             "SELECT count(*) AS count,max(created_at_ms) AS last,min(created_at_ms) AS first FROM provider_requests WHERE account_id=? AND operation='advice' AND created_at_ms>?",
           )
           .get(account, now - 3_600_000n)!;
-        if (attempts.count >= 120n)
+        // Scans stop 30 requests short, so they alone cannot use up the limit for
+        // someone who is waiting on an answer.
+        if (
+          attempts.count >=
+          (body.request.trigger === "opportunity" ? 120n : 150n)
+        )
           throw new ApiError(
             "rate_limited",
             "hourly advice limit reached",

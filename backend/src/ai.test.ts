@@ -1828,7 +1828,7 @@ test("pre-cancellation and cancellation at completion preserve durable failure a
   assert.equal(h.state.aiInFlight.size, 0);
 });
 
-test("120 automatic skips count toward the hourly limit and a modified-client flood cannot dispatch more", async (t) => {
+test("scans stop at 120 requests an hour, and everything else, a modified-client flood included, at 150", async (t) => {
   const h = await fixture(t);
   const started = h.state.clock();
   h.live();
@@ -1854,6 +1854,19 @@ test("120 automatic skips count toward the hourly limit and a modified-client fl
   }
   h.advance(5500n);
   h.audio();
+  const send = (idempotencyKey: string, trigger: string) =>
+    h.post(path, {
+      idempotencyKey,
+      leaseVersion: 1,
+      request: { ...adviceRequest, trigger },
+    });
+  const scan = await send("scan_too_many", "opportunity");
+  assert.equal(scan.status, 429);
+  assert.equal(scan.body.message, "hourly advice limit reached");
+  h.setOutput(advice);
+  for (let i = 0; i < 10; i++)
+    for (const trigger of ["question", "risk", "manual"])
+      assert.equal((await send(`${trigger}_${i}`, trigger)).status, 200);
   for (let i = 0; i < 100; i++) {
     const result = await h.post(path, {
       idempotencyKey: `flood_${i}`,
@@ -1865,14 +1878,14 @@ test("120 automatic skips count toward the hourly limit and a modified-client fl
       result.body.retryAfterMs > 0 && result.body.retryAfterMs < 3_600_000,
     );
   }
-  assert.equal(h.calls.filter((c) => c.path === "/v1/messages").length, 120);
+  assert.equal(h.calls.filter((c) => c.path === "/v1/messages").length, 150);
   assert.deepEqual(
     h.db
       .prepare(
         "SELECT count(*) AS n,sum(input_tokens) AS input FROM provider_requests WHERE operation='advice'",
       )
       .get(),
-    { n: 120n, input: 1200n },
+    { n: 150n, input: 1500n },
   );
   assert.ok(
     requireSession(h.db, 1n, SESSION).settled_ms <= h.state.clock() - started,
