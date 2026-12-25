@@ -401,7 +401,10 @@ export async function getPreparationSnapshot(
     return {
       client:
         clientId === demoClient.id && !removedDemoClientIds.has(demoClient.id)
-          ? demoClient
+          ? {
+              ...demoClient,
+              excludedPaths: demoExcludedPaths.get(demoClient.id) ?? [],
+            }
           : null,
       brief:
         clientId === demoClient.id &&
@@ -760,6 +763,7 @@ export async function startMeeting(
   excludeSourcePaths: string[] = [],
   staleSourcePaths: string[] = [],
   funding?: FundingChoice,
+  objective = "",
 ): Promise<MeetingSession> {
   if (!window.__TAURI_INTERNALS__) {
     if (browserSettings.serviceMode === "managed") {
@@ -803,6 +807,7 @@ export async function startMeeting(
     clientId,
     briefId,
     expectedBriefHash,
+    objective,
     excludeSourcePaths,
     staleSourcePaths,
     ...(funding ? { funding } : {}),

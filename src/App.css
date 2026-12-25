@@ -464,6 +464,7 @@ button.setting-row:hover {
 }
 
 .ui-input:disabled,
+.ui-input[aria-disabled="true"],
 .ui-textarea:disabled {
   cursor: not-allowed;
   opacity: 0.6;
@@ -1147,6 +1148,7 @@ button.folder-row-path:hover:not(:disabled) strong {
 }
 
 .prepare-card-actions {
+  display: flex;
   flex-direction: row;
   flex-wrap: wrap;
   gap: 7px;
@@ -2377,11 +2379,13 @@ button.shortcut-chip {
   background: color-mix(in srgb, var(--background) 92%, var(--alert-color));
 }
 
-.error-banner > span {
+.error-banner > span,
+.overlay-error > span {
   flex: 1;
 }
 
-.error-banner > button {
+.error-banner > button:not(.button),
+.overlay-error > button {
   display: grid;
   width: 20px;
   height: 20px;
@@ -2394,11 +2398,13 @@ button.shortcut-chip {
   background: transparent;
 }
 
-.error-banner > button:hover {
+.error-banner > button:not(.button):hover,
+.overlay-error > button:hover {
   background: color-mix(in srgb, var(--danger) 12%, transparent);
 }
 
-.error-banner > button svg {
+.error-banner > button:not(.button) svg,
+.overlay-error > button svg {
   width: 13px;
   height: 13px;
 }
@@ -2673,7 +2679,7 @@ button.shortcut-chip {
   transform: scale(1.05);
 }
 
-.sx:active {
+.sx:active:not(:disabled) {
   transform: scale(0.95);
 }
 
@@ -2810,6 +2816,9 @@ button.shortcut-chip {
 }
 
 .overlay-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
   margin: -3px 12px 9px;
   color: var(--danger);
   font-size: 10px;
@@ -3465,8 +3474,7 @@ button.shortcut-chip {
   background: var(--background);
 }
 
-.startup-error p {
-  margin: 0;
+.startup-error .ui-alert {
   min-height: 0;
   overflow: auto;
 }

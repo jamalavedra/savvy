@@ -1613,10 +1613,19 @@ async fn get_preparation_snapshot(
             .map_err(|error| error.to_string())?;
         (client, brief)
     };
-    let client = match client {
+    let mut client = match client {
         Some(client) => Some(rescan_client(&state, client).await?),
         None => None,
     };
+    if let Some(client) = &mut client {
+        // A deleted file stays switched off in case it returns, but the window must not count it.
+        if client.index_status == IndexStatus::Ready {
+            let folder = client.folder_path.clone();
+            client
+                .excluded_paths
+                .retain(|path| folder.join(path).is_file());
+        }
+    }
     Ok(PreparationSnapshot { client, brief })
 }
 
@@ -3762,10 +3771,12 @@ fn refresh_brief_from_document(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn start_meeting(
     client_id: Option<String>,
     brief_id: Option<String>,
     expected_brief_hash: Option<String>,
+    objective: String,
     exclude_source_paths: Vec<String>,
     stale_source_paths: Vec<String>,
     funding: Option<managed::FundingChoice>,
@@ -3793,6 +3804,7 @@ async fn start_meeting(
             client_id,
             brief_id,
             expected_brief_hash,
+            &objective,
             (exclude_source_paths, stale_source_paths),
             session_id,
             app,
@@ -3850,10 +3862,12 @@ async fn run_meeting_command<T: Send + 'static>(
         .map_err(|error| error.to_string())?
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_meeting_inner(
     client_id: Option<String>,
     brief_id: Option<String>,
     expected_brief_hash: Option<String>,
+    objective: &str,
     source_choices: (Vec<String>, Vec<String>),
     session_id: Uuid,
     app: &AppHandle,
@@ -3898,6 +3912,7 @@ fn start_meeting_inner(
         general_guidelines_brief(&settings)
     };
     brief.response_language = recommendation_language(&meeting_language);
+    add_objective(&mut brief, objective);
     let (exclude_source_paths, stale_source_paths) = source_choices;
     let call_excluded = exclude_source_paths
         .into_iter()
@@ -4290,6 +4305,16 @@ fn general_guidelines_brief(settings: &AppSettings) -> NegotiationBrief {
         document_path: None,
         document_content,
         created_at: Utc::now(),
+    }
+}
+
+/// Puts the objective typed on Prepare in front of the brief's text, because the model never sees
+/// `NegotiationBrief::objective` itself. Without a brief, that text is the general guidelines.
+fn add_objective(brief: &mut NegotiationBrief, objective: &str) {
+    let objective = objective.trim();
+    if !objective.is_empty() {
+        let text = &brief.document_content;
+        brief.document_content = format!("## Objective for this meeting\n\n{objective}\n\n{text}");
     }
 }
 
@@ -8603,6 +8628,20 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
+    fn the_typed_objective_reaches_the_model_in_front_of_the_brief() {
+        let mut request = synthetic_opportunity_request(&["When can we start?"]);
+        add_objective(&mut request.brief, "  ");
+        assert_eq!(request.to_wire().brief_markdown, "");
+        request.brief.document_content = "# Renewal brief".into();
+        add_objective(&mut request.brief, " Agree on a start date ");
+        assert_eq!(
+            request.to_wire().brief_markdown,
+            "## Objective for this meeting\n\nAgree on a start date\n\n# Renewal brief"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
     #[ignore = "requires authenticated Codex and Claude CLIs"]
     fn opportunity_providers_pass_show_skip_smoke() {
         let settings = AppSettings::default();
@@ -10019,6 +10058,24 @@ mod tests {
         let reopened = Storage::open(&scanned.root.join("desktop.sqlite")).unwrap();
         *scanned.storage() = reopened;
         assert!(scanned.scan_reads_documents(), "first scan after a restart");
+        scanned.remove();
+    }
+
+    #[test]
+    fn a_deleted_file_is_not_reported_as_switched_off_but_stays_so_if_it_returns() {
+        let scanned = ScannedClient::new();
+        let file = scanned.client.folder_path.join("notes.md");
+        let selection = vec!["notes.md".to_owned()];
+        set_client_document_selection(
+            scanned.client.id.to_string(),
+            selection,
+            scanned.app.state(),
+        )
+        .unwrap();
+        fs::remove_file(&file).unwrap();
+        assert!(scanned.scan().excluded_paths.is_empty());
+        fs::write(&file, "Renewal terms.").unwrap();
+        assert_eq!(scanned.scan().excluded_paths, [PathBuf::from("notes.md")]);
         scanned.remove();
     }
 
