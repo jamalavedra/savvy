@@ -400,6 +400,11 @@ function App() {
     };
   }, [overlayWindow, activeClientId, clientRevision, preparationRevision]);
 
+  const refreshOnFocus = useEffectEvent(() => {
+    // Only the first read selects a client, so a focus repeats it until it works.
+    if (dashboard) void refreshDashboard();
+    else setDashboardAttempt((attempt) => attempt + 1);
+  });
   useEffect(() => {
     let cancelled = false;
     const read = ++dashboardRead.current;
@@ -416,7 +421,7 @@ function App() {
             reason instanceof Error ? reason.message : String(reason),
           );
       });
-    const refresh = () => void refreshDashboard();
+    const refresh = () => refreshOnFocus();
     if (!overlayWindow) window.addEventListener("focus", refresh);
     return () => {
       cancelled = true;

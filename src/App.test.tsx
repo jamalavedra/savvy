@@ -912,6 +912,23 @@ describe("App", () => {
     ).toHaveTextContent("Northstar Health");
   });
 
+  it.each(["pending", "failed"])(
+    "still selects the client when the window gets focus while the first read is %s",
+    async (first) => {
+      const snapshot = await api.getDashboard();
+      const read = vi.spyOn(api, "getDashboard").mockResolvedValue(snapshot);
+      if (first === "pending")
+        read.mockReturnValueOnce(new Promise(() => undefined));
+      else read.mockRejectedValueOnce(new Error("Storage is busy"));
+      render(<App />);
+      if (first === "failed") await screen.findByRole("alert");
+      fireEvent(window, new Event("focus"));
+      expect(
+        await screen.findByRole("button", { name: "Meeting context" }),
+      ).toHaveTextContent("Northstar Health");
+    },
+  );
+
   it("keeps a stopped meeting stopped when an older dashboard read resolves later", async () => {
     vi.mocked(listen).mockResolvedValue(vi.fn());
     const idle = await api.getDashboard();
