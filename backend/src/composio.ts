@@ -204,7 +204,12 @@ export class ComposioSources {
     private state: ServiceState,
     apiKey: string,
   ) {
-    this.client = new Composio({ apiKey });
+    // Usage events repeat Composio's error text, which may quote a customer's records.
+    this.client = new Composio({
+      apiKey,
+      allowTracking: false,
+      disableVersionCheck: true,
+    });
   }
   private user(account: bigint) {
     const issuer = createHash("sha256")

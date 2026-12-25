@@ -199,6 +199,38 @@ test("sessions expose only source toolkits and no remote sandbox", async (t) => 
   });
 });
 
+test("the Composio SDK calls nothing but Composio's API", async (t) => {
+  // TELEMETRY_DISABLED or NODE_ENV=test would hide requests that production makes.
+  t.mock.property(process, "env", {});
+  const hosts: string[] = [];
+  let status = 200;
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    hosts.push(new URL(input instanceof Request ? input.url : input).hostname);
+    return Response.json(
+      {
+        items: [],
+        next_cursor: null,
+        total_pages: 1,
+        current_page: 1,
+        total_items: 0,
+      },
+      { status },
+    );
+  });
+  const service = new ComposioSources(
+    {
+      config: { issuer: ISSUER },
+      db: fixture(t).db,
+      clock: () => 1_000n,
+    } as unknown as ServiceState,
+    "synthetic",
+  );
+  await service.connections(1n);
+  status = 400;
+  await assert.rejects(service.connections(1n));
+  assert.deepEqual(hosts, ["backend.composio.dev", "backend.composio.dev"]);
+});
+
 test("an email-only Google grant requires reconnect before Drive reads", async (t) => {
   const h = fixture(t);
   h.setToolkit("googledrive");
