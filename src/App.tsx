@@ -281,6 +281,8 @@ function App() {
   const [meeting, setMeeting] = useState(idleMeeting);
   const [meetingBusy, setMeetingBusy] = useState(false);
   const meetingRef = useRef(idleMeeting);
+  // Rust reports a failed request as an error and, in the same words, as an event.
+  const adviceErrors = useRef(new Set<string>());
   const dispatchMeeting = useCallback(
     (action: MeetingAction) => {
       const previous = meetingRef.current;
@@ -290,6 +292,18 @@ function App() {
       setMeeting(next);
       if (next.session && next.session.id !== previous.session?.id) {
         setError(null);
+      }
+      const event = action.type === "event" ? action.event : null;
+      if (event?.type === "recommendationFailed" && event.message) {
+        adviceErrors.current.add(event.message);
+      } else if (event?.type === "recommendationCompleted") {
+        const failures = adviceErrors.current;
+        setError((current) =>
+          current &&
+          (failures.has(current) || current.startsWith("Advice is unavailable"))
+            ? null
+            : current,
+        );
       }
       if (!overlayWindow && previous.session && !next.session) {
         setView("meetings");
@@ -971,7 +985,9 @@ function App() {
       await requestRecommendation(session.id);
     } catch (reason) {
       dispatchMeeting({ type: "recommendationRequestFailed" });
-      setError(reason instanceof Error ? reason.message : String(reason));
+      const message = reason instanceof Error ? reason.message : String(reason);
+      adviceErrors.current.add(message);
+      setError(message);
     }
   }
 
@@ -1014,6 +1030,7 @@ function App() {
           stopped={meeting.stopped}
           busy={meetingBusy}
           error={error}
+          onDismissError={() => setError(null)}
           style={appSettings?.overlayStyle ?? "live"}
           position={appSettings?.overlayPosition ?? "bottom"}
           showTranscript={appSettings?.showLiveTranscript ?? false}
@@ -2737,6 +2754,7 @@ export function MeetingOverlay({
   onStop,
   busy,
   error,
+  onDismissError,
   style,
   position,
   showTranscript,
@@ -2753,6 +2771,7 @@ export function MeetingOverlay({
   onStop: () => void;
   busy: boolean;
   error: string | null;
+  onDismissError?: () => void;
   style: AppSettings["overlayStyle"];
   position: AppSettings["overlayPosition"];
   showTranscript: boolean;
@@ -2959,7 +2978,19 @@ export function MeetingOverlay({
               </div>
             )}
             {displayedError && (
-              <Alert className="overlay-error">{displayedError}</Alert>
+              <Alert className="overlay-error">
+                <span>{displayedError}</span>
+                {error && (
+                  <Button
+                    variant="plain"
+                    aria-label="Dismiss alert"
+                    title="Dismiss"
+                    onClick={onDismissError}
+                  >
+                    <X />
+                  </Button>
+                )}
+              </Alert>
             )}
           </div>
         </div>

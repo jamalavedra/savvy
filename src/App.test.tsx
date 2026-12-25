@@ -1115,6 +1115,51 @@ describe("App", () => {
     expect(screen.getByText("Microphone disconnected")).toBeVisible();
   });
 
+  it("clears an advice error once advice arrives and lets the rep dismiss other errors", async () => {
+    const { snapshot, session } = await stubTauri();
+    window.history.replaceState({}, "", "/?overlay=1");
+    render(<App />);
+    await emitTauri("meeting://session", session);
+    const finish = (
+      generationId: number,
+      outcome:
+        | { type: "recommendationFailed"; message: string }
+        | { type: "recommendationCompleted" },
+    ) =>
+      emitTauri("meeting://event", {
+        sessionId: session.id,
+        sequence: generationId,
+        generationId,
+        transcriptRevision: generationId,
+        recommendation: snapshot.latestRecommendation,
+        ...outcome,
+      });
+    const unavailable = "Codex unavailable: usage limit reached";
+    await emitTauri("meeting://provider-error", unavailable);
+    await finish(1, { type: "recommendationFailed", message: unavailable });
+    await finish(2, {
+      type: "recommendationFailed",
+      message: "opportunity scan failed",
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(unavailable);
+    await finish(3, { type: "recommendationCompleted" });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await emitTauri(
+      "meeting://provider-error",
+      "Advice is unavailable: no assistant is signed in.",
+    );
+    await finish(4, { type: "recommendationCompleted" });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    const audio = "System audio unavailable; your microphone still works.";
+    await emitTauri("meeting://provider-error", audio);
+    await finish(5, { type: "recommendationCompleted" });
+    expect(screen.getByRole("alert")).toHaveTextContent(audio);
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss alert" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("lets the rep inspect every cited local source during a meeting", async () => {
     const snapshot = await api.getDashboard();
     const recommendation = snapshot.latestRecommendation!;
