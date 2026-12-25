@@ -236,7 +236,7 @@ export type AppSettings = {
   selectedSystemOutputDevice: string | null;
   audioFeedbackVolume: number;
   recommendationProvider: "codex" | "claude";
-  codexModel: "default" | "gpt-5.6-sol" | "gpt-5.6-terra";
+  codexModel: "default" | "gpt-6.2-sol" | "gpt-6.1-terra";
   codexServiceTier: "default" | "priority";
   claudeModel: "claude-sonnet-5" | "claude-opus-5" | "claude-fable-5";
   claudeContextWindow: "200k" | "1m";
