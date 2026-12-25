@@ -36,4 +36,4 @@ export const NAV = [
   { label: "FAQ", href: "/#faq" },
 ] as const;
 
-export const REQUIREMENTS = "macOS 13+ (Apple Silicon) · Windows 10+ · Free, MIT-licensed";
+export const REQUIREMENTS = "macOS 13+ (Apple Silicon) · Windows 11 (x64) · Free, MIT-licensed";

@@ -32,6 +32,6 @@ export const faqItems = [
   {
     question: "What do I need?",
     answer:
-      "An Apple Silicon Mac on macOS 13 or newer, plus either a Savvy managed account or a Deepgram or AssemblyAI key with Claude Code or Codex CLI.",
+      "An Apple Silicon Mac on macOS 13 or newer, or a Windows 11 PC, plus either a Savvy managed account or a Deepgram or AssemblyAI key with Claude Code or Codex CLI.",
   },
 ] as const;
