@@ -61,6 +61,7 @@ async function fixture(
                 {
                   transcript: "Synthetic transcript",
                   confidence: 0.9,
+                  languages: ["es", { secret: "must disappear" }],
                   words: [{ word: "hidden" }],
                 },
               ],
@@ -253,7 +254,13 @@ test("accepted PCM produces filtered transcripts and EOF settles full observed c
     is_final: true,
     speech_final: true,
     channel: {
-      alternatives: [{ transcript: "Synthetic transcript", confidence: 0.9 }],
+      alternatives: [
+        {
+          transcript: "Synthetic transcript",
+          confidence: 0.9,
+          languages: ["es"],
+        },
+      ],
     },
   });
   assert.equal(h.forwarded(), 640);

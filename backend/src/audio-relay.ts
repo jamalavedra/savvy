@@ -682,6 +682,10 @@ class Relay {
     const duration = num(value.duration);
     if (start !== null && duration !== null)
       this.upstream?.processed(Math.round((start + duration) * 32_000));
+    // With Auto Detect, the app learns from these what was spoken.
+    const languages = Array.isArray(alternative?.languages)
+      ? alternative.languages.filter((v: unknown) => typeof v === "string")
+      : [];
     const filtered = JSON.stringify({
       type: "Results",
       start,
@@ -696,6 +700,7 @@ class Relay {
                 ? alternative.transcript
                 : null,
             confidence: num(alternative?.confidence),
+            languages,
           },
         ],
       },

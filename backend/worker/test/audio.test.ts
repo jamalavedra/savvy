@@ -184,7 +184,13 @@ test("a stream delivers transcripts and settles on client close", async () => {
     is_final: true,
     speech_final: true,
     channel: {
-      alternatives: [{ transcript: "Synthetic transcript", confidence: 0.9 }],
+      alternatives: [
+        {
+          transcript: "Synthetic transcript",
+          confidence: 0.9,
+          languages: [],
+        },
+      ],
     },
   });
   const supplier = await deepgram("stats");
