@@ -94,7 +94,12 @@ function connectSupplier(url: string, authorization: string) {
     maxPayload: MAX_TRANSCRIPT,
     followRedirects: false,
   });
-  return nodeSocket(socket, MAX_AUDIO);
+  const supplier = nodeSocket(socket, MAX_AUDIO);
+  socket.on("unexpected-response", (_request, response) => {
+    supplier.refusedStatus = response.statusCode;
+    socket.terminate();
+  });
+  return supplier;
 }
 
 function rejectUpgrade(socket: Duplex, error: ApiError) {

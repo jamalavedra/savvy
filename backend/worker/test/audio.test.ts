@@ -32,6 +32,7 @@ type Row = Record<string, unknown>;
 interface Diagnostic {
   reason: string;
   supplierFailure: boolean;
+  supplierStatus: number | null;
   clientCloseCode: number | null;
   upstreamBufferedBytes: number | null;
   upstreamWriteFailure: string | null;
@@ -353,6 +354,19 @@ test(
     await stop(m);
   },
 );
+
+test("a supplier that refuses the connection is logged with its status", async () => {
+  await deepgram("reset");
+  await deepgram("refuse");
+  const m = await meeting("refused-user");
+  const { ws } = connect(m);
+  await once(ws, "close");
+  const refused = await diagnostic(m.id);
+  assert.equal(refused.reason, "supplier_handshake_failed");
+  assert.equal(refused.supplierStatus, 402);
+  await deepgram("reset");
+  await stop(m);
+});
 
 test("an abrupt client drop keeps the meeting active for a reconnect", async () => {
   await deepgram("reset");

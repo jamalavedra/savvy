@@ -177,6 +177,7 @@ test("audio upgrade rejects unauthorized and stale leases before supplier connec
 
 test("supplier handshake failure delivers typed control and never charges", async (t) => {
   const warnings = t.mock.method(console, "warn", () => {});
+  const logs = t.mock.method(console, "info", () => {});
   const h = await fixture(t, true),
     ws = h.connect();
   const message = once(ws, "message");
@@ -193,6 +194,13 @@ test("supplier handshake failure delivers typed control and never charges", asyn
   assert.deepEqual(
     warnings.mock.calls.map((call) => call.arguments),
     [["transcription provider unavailable"]],
+  );
+  const { reason, supplierStatus } = JSON.parse(
+    String(logs.mock.calls[0]!.arguments),
+  );
+  assert.deepEqual(
+    [reason, supplierStatus],
+    ["supplier_handshake_failed", 503],
   );
 });
 
@@ -421,6 +429,7 @@ test("idle and disabled accounts close supplier work without charging a silent t
         "upstreamState",
         "clientCloseCode",
         "supplierCloseCode",
+        "supplierStatus",
         "upstreamBufferedBytes",
         "upstreamWriteFailure",
       ].sort(),

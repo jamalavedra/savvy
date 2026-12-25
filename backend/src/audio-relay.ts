@@ -61,6 +61,8 @@ export interface SocketEvents {
 export interface RelaySocket {
   readonly readyState: number;
   readonly bufferedAmount: number | null;
+  /** The HTTP status of a supplier that refused the connection. */
+  refusedStatus?: number;
   listen(events: Partial<SocketEvents>): void;
   send(frame: Frame): Promise<void>;
   close(): Promise<void>;
@@ -345,6 +347,7 @@ class Relay {
         outputBytes: this.outputBytes,
         clientCloseCode: this.clientCloseCode,
         supplierCloseCode: this.supplierCloseCode,
+        supplierStatus: upstream?.refusedStatus ?? null,
         clientState: this.client.readyState,
         upstreamState: upstream?.readyState ?? null,
         upstreamBufferedBytes: upstream?.bufferedAmount ?? null,

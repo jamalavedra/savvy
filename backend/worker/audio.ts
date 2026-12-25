@@ -31,6 +31,7 @@ class WorkersSocket implements RelaySocket {
   #sent = 0;
   #processed = 0;
   abort: AbortController | undefined;
+  refusedStatus: number | undefined;
 
   constructor(
     readonly limit: number,
@@ -143,8 +144,11 @@ function connectSupplier(
     signal: socket.abort.signal,
   })
     .then((response) => {
-      if (!response.webSocket)
-        throw new Error(`supplier answered ${response.status}`);
+      if (!response.webSocket) {
+        socket.refusedStatus = response.status;
+        socket.terminate();
+        return;
+      }
       socket.attach(response.webSocket);
       if (socket.readyState === CLOSED) response.webSocket.close(1011);
       else socket.opened();
