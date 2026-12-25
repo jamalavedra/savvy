@@ -2,6 +2,9 @@
 # scripts/check-crate-age.mjs. Security updates ignore the cooldown; when one is
 # younger than 7 days, add it to minimumReleaseAgeExclude (pnpm) or EXCEPTIONS
 # (Cargo) with the advisory it fixes, and remove the entry once it ages out.
+#
+# `ignore` holds back version updates that need manual work, so that the rest of the
+# group can pass CI. Security updates still arrive. Remove a rule with the upgrade.
 version: 2
 updates:
   - package-ecosystem: npm
@@ -13,6 +16,33 @@ updates:
     groups:
       npm:
         patterns: ["*"]
+    ignore:
+      # typescript-eslint does not support TypeScript 7.
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
+      # ESLint 10's new recommended rules reject code in src/.
+      - dependency-name: "eslint"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@eslint/js"
+        update-types: ["version-update:semver-major"]
+      # better-call must be the exact version better-auth depends on.
+      - dependency-name: "better-auth"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: "@better-auth/*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: "better-call"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      # The proxy response type changed; backend/src/composio.ts reads the old one.
+      - dependency-name: "@composio/core"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # Biome 2.6 also formats Markdown and would rewrite the blog posts.
+      - dependency-name: "@biomejs/biome"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # Must match the minor version of the Rust crate; see the cargo entry.
+      - dependency-name: "@tauri-apps/api"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "@tauri-apps/plugin-opener"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
   - package-ecosystem: cargo
     directory: "/"
     schedule:
@@ -22,6 +52,25 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
+    ignore:
+      # These need changes in crates/audio.
+      - dependency-name: "cpal"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "screencapturekit"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # These need changes in crates/dossier.
+      - dependency-name: "quick-xml"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "sha2"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # Must match the version Tauri uses for its window handles.
+      - dependency-name: "windows"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # Must match the minor version of the npm package; see the npm entry.
+      - dependency-name: "tauri"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "tauri-plugin-opener"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
