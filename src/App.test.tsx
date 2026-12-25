@@ -1436,6 +1436,16 @@ describe("App", () => {
 
     const local = turn("local", "selfSpeaker", "My separate update", 2_000);
     expect(mergeTranscriptTurn([local], system)).toHaveLength(2);
+
+    const sentence = turn(
+      "sentence",
+      "selfSpeaker",
+      "I think that the plan you described makes a lot of sense but we should not sign before March",
+      1_000,
+    );
+    const reply = turn("reply", "other", "That makes sense.", 3_500);
+    expect(mergeTranscriptTurn([sentence], reply)).toEqual([sentence, reply]);
+    expect(mergeTranscriptTurn([reply], sentence)).toEqual([sentence, reply]);
   });
 
   it("does not repeat a finalized prefix in cumulative interim speech", () => {

@@ -445,7 +445,9 @@ function transcriptTurnsMatch(
   // budget; use a bounded matching algorithm if long-form echo accuracy matters.
   if (work > budget.remaining) return false;
   budget.remaining -= work;
-  return orderedCoverage(leftWords, rightWords) >= 0.7;
+  // Rust's rule for the history: an echo is mostly words that the other side said.
+  const microphone = left.channel === "selfSpeaker" ? leftWords : rightWords;
+  return commonWords(leftWords, rightWords) / microphone.length >= 0.7;
 }
 
 function words(text: string) {
@@ -455,7 +457,8 @@ function words(text: string) {
     .filter(Boolean);
 }
 
-function orderedCoverage(left: string[], right: string[]) {
+/** How many words the two have in common, in the same order. */
+function commonWords(left: string[], right: string[]) {
   let previous = Array(right.length + 1).fill(0) as number[];
   for (const leftWord of left) {
     const current = Array(right.length + 1).fill(0) as number[];
@@ -467,7 +470,7 @@ function orderedCoverage(left: string[], right: string[]) {
     });
     previous = current;
   }
-  return previous[right.length] / Math.min(left.length, right.length);
+  return previous[right.length];
 }
 
 function intervalGap(left: TranscriptTurn, right: TranscriptTurn) {
