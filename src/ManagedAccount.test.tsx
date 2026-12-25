@@ -1,7 +1,15 @@
 import * as api from "./lib/api";
 import userEvent from "@testing-library/user-event";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import ManagedAccount from "./ManagedAccount";
 import Onboarding from "./Onboarding";
 import {
@@ -135,6 +143,20 @@ describe("managed account fixtures", () => {
       }
     },
   );
+
+  it("does not call a Windows computer a Mac", async () => {
+    document.documentElement.dataset.platform = "windows";
+    onTestFinished(() => {
+      delete document.documentElement.dataset.platform;
+    });
+    setManagedDemoScenario("active");
+    render(<ManagedAccount />);
+    await screen.findByText(/Documents and history stay on this PC\./);
+    await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(screen.getByRole("dialog")).toHaveTextContent(
+      "Local history stays on this PC.",
+    );
+  });
 
   it("lets an account without allowance view prices before starting checkout", async () => {
     const read = vi.spyOn(api, "managedAccount").mockResolvedValue({

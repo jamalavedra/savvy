@@ -17,6 +17,7 @@ import {
   managedOpenTeam,
   managedBalance,
 } from "./lib/api";
+import { isWindows } from "./lib/platform";
 import type { ManagedAccount as Account, FundingChoice } from "./types";
 
 function needsSeatUpdate(minimum: string) {
@@ -251,6 +252,7 @@ export default function ManagedAccount({
                 account.monthlyMsUsed >= account.monthlyMsTotal * 0.8
               ? "80% of your included meeting time has been used."
               : "");
+  const computer = isWindows() ? "PC" : "Mac";
   // An error shows once: in the open dialog, else in the pricing block, else below.
   const dialogOpen = confirmSignOut || !!confirmFunding;
   const pricing = (
@@ -864,8 +866,8 @@ export default function ManagedAccount({
           }
         >
           <p>
-            End your meeting first. Local history stays on this Mac. Signing out
-            does not cancel your subscription.
+            End your meeting first. Local history stays on this {computer}.
+            Signing out does not cancel your subscription.
           </p>
           {!unbilled && (
             <Button disabled={busy} onClick={openBilling}>
@@ -915,7 +917,7 @@ export default function ManagedAccount({
           <p>
             Audio passes through Savvy to Deepgram Nova-3 with training opt-out.
             Selected brief evidence and meeting context pass through Savvy to
-            Fireworks GLM-5.3. Documents and history stay on this Mac.
+            Fireworks GLM-5.3. Documents and history stay on this {computer}.
           </p>
           <p>
             {`$${offers.monthly.amountCents / 100} monthly includes ${offers.monthly.hours} meeting hours and ${offers.monthly.briefs} briefs. `}
