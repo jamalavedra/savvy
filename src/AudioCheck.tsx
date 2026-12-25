@@ -254,6 +254,8 @@ export default function AudioCheck({
   const message = outOfTime
     ? "The transcription test needs meeting time, and none is left. Check your balance in Account."
     : reading.message;
+  // The native list starts with an entry for the system default, not a device.
+  const microphones = inputs.filter((device) => !device.isDefault);
   const selectedDevice =
     inputs.find((device) =>
       input ? device.name === input : device.isDefault,
@@ -339,14 +341,11 @@ export default function AudioCheck({
                 selectedValue={input ?? ""}
                 disabled={!inputReady || inputBusy || running}
                 options={[
-                  {
-                    value: "",
-                    label: `System default${inputs.find((device) => device.isDefault)?.name ? ` (${inputs.find((device) => device.isDefault)?.name})` : ""}`,
-                  },
+                  { value: "", label: "System default" },
                   ...(input && !inputs.some((device) => device.name === input)
                     ? [{ value: input, label: `${input} (disconnected)` }]
                     : []),
-                  ...inputs.map((device) => ({
+                  ...microphones.map((device) => ({
                     value: device.name,
                     label: device.name,
                   })),
@@ -393,8 +392,11 @@ export default function AudioCheck({
                 Refresh microphones
               </Button>
             </details>
-            {inputReady && inputs.length === 0 && (
-              <p>No microphones found. Connect an input and refresh.</p>
+            {inputReady && microphones.length === 0 && (
+              <p>
+                No microphones found. Connect one, then choose Refresh
+                microphones in Input options.
+              </p>
             )}
             {inputBusy && <p>Saving input…</p>}
             {inputError && <Alert role="alert">{inputError}</Alert>}

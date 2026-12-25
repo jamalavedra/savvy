@@ -344,7 +344,10 @@ export async function deleteTranscriptionApiKey(
 
 export async function getInputDevices(): Promise<AudioDevice[]> {
   if (!window.__TAURI_INTERNALS__) {
-    return [{ name: "System default", isDefault: true, channels: 1 }];
+    return [
+      { name: "System default", isDefault: true, channels: 1 },
+      { name: "Built-in microphone", isDefault: false, channels: 1 },
+    ];
   }
   return invoke<AudioDevice[]>("get_input_devices");
 }

@@ -222,7 +222,8 @@ it("distinguishes each detected source from silence and resets evidence on retry
 it("saves microphone selection before capture and keeps the previous choice on failure", async () => {
   const settings = await api.getAppSettings();
   const devices = vi.spyOn(api, "getInputDevices").mockResolvedValue([
-    { name: "Built-in", isDefault: true, channels: 1 },
+    { name: "System default", isDefault: true, channels: 1 },
+    { name: "Built-in", isDefault: false, channels: 1 },
     { name: "USB", isDefault: false, channels: 2 },
   ]);
   const read = vi.spyOn(api, "getAppSettings").mockResolvedValue({
@@ -271,6 +272,9 @@ it("saves microphone selection before capture and keeps the previous choice on f
   native.invoke.mockClear();
 
   fireEvent.click(mic);
+  expect(
+    screen.getAllByRole("option").map((option) => option.textContent),
+  ).toEqual(["System default", "Built-in", "USB"]);
   fireEvent.click(screen.getByRole("option", { name: "USB" }));
   await act(async () => {});
   expect(save).toHaveBeenCalledWith({
@@ -307,6 +311,32 @@ it("saves microphone selection before capture and keeps the previous choice on f
   devices.mockRestore();
   read.mockRestore();
   save.mockRestore();
+});
+
+it("asks for a microphone when the computer has none", async () => {
+  // The native list starts with the system default even without any device.
+  const systemDefault = {
+    name: "System default",
+    isDefault: true,
+    channels: 1,
+  };
+  const devices = vi
+    .spyOn(api, "getInputDevices")
+    .mockResolvedValue([systemDefault]);
+  onTestFinished(() => devices.mockRestore());
+  render(<AudioCheck managed microphoneOnly configureInput />);
+  expect(await screen.findByText(/^No microphones found/)).toBeVisible();
+  devices.mockResolvedValue([
+    systemDefault,
+    { name: "USB", isDefault: false, channels: 1 },
+  ]);
+  fireEvent.click(screen.getByText("Input options"));
+  await act(async () =>
+    fireEvent.click(
+      screen.getByRole("button", { name: "Refresh microphones" }),
+    ),
+  );
+  expect(screen.queryByText(/^No microphones found/)).not.toBeInTheDocument();
 });
 
 it.each([false, true])(
