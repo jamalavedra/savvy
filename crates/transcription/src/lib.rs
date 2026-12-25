@@ -129,6 +129,14 @@ struct TimedTranscript {
     received_at: Instant,
 }
 
+impl TimedTranscript {
+    /// Whether it was already here when the sound of another stream got to `end_ms`, which counts
+    /// from `STREAM_EPOCH` like all supplier times.
+    fn arrived_before(&self, end_ms: u64) -> bool {
+        self.received_at.duration_since(*STREAM_EPOCH).as_millis() <= u128::from(end_ms)
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum ReconciledTranscript {
     Emit(LiveTranscript),
@@ -183,6 +191,9 @@ impl CrossStreamReconciler {
                 if self.recent_system.len() > MAX_RECONCILE_HISTORY {
                     self.recent_system.pop_front();
                 }
+                // A question is answered at once, so what it is about can't wait any longer.
+                let question_end_ms = transcript.text.ends_with('?').then_some(transcript.end_ms);
+                let mut released = Vec::new();
                 let mut output = vec![ReconciledTranscript::Emit(transcript)];
                 let mut index = 0;
                 while index < self.pending_microphone.len() {
@@ -193,11 +204,19 @@ impl CrossStreamReconciler {
                     if let Some((score, delta_ms)) = matched {
                         self.pending_microphone.remove(index);
                         output.push(ReconciledTranscript::Suppressed { score, delta_ms });
+                    } else if question_end_ms
+                        .is_some_and(|end_ms| self.pending_microphone[index].arrived_before(end_ms))
+                    {
+                        // Said before the question was over, so it can't echo what they say next.
+                        if let Some(pending) = self.pending_microphone.remove(index) {
+                            released.push(ReconciledTranscript::Emit(pending.transcript));
+                        }
                     } else {
                         index += 1;
                     }
                 }
-                output
+                released.append(&mut output);
+                released
             }
         }
     }
@@ -1948,6 +1967,44 @@ mod tests {
             reconciler.push(microphone, now + Duration::from_millis(500))[0],
             ReconciledTranscript::Suppressed { .. }
         ));
+    }
+
+    #[test]
+    fn a_question_releases_the_sentence_it_is_about_and_a_statement_does_not() {
+        // Supplier times and arrival times share one clock, as in a meeting.
+        let at = |ms| *STREAM_EPOCH + Duration::from_millis(ms);
+        let sentence = transcript(AudioSource::Microphone, "We could start in March", 0, 2_300);
+        for (reply, asks) in [
+            ("And what would it cost?", true),
+            ("We have no budget.", false),
+        ] {
+            let mut reconciler = CrossStreamReconciler::new(true);
+            assert!(reconciler.push(sentence.clone(), at(2_700)).is_empty());
+            // The supplier's result for the reply begins in the silence before it.
+            let reply = transcript(AudioSource::System, reply, 500, 4_000);
+            let mut expected = vec![ReconciledTranscript::Emit(reply.clone())];
+            if asks {
+                expected.insert(0, ReconciledTranscript::Emit(sentence.clone()));
+            }
+            assert_eq!(reconciler.push(reply, at(4_500)), expected);
+            let due = reconciler.flush_due(at(2_700) + MICROPHONE_FINAL_HOLD);
+            assert_eq!(due.len(), usize::from(!asks));
+        }
+    }
+
+    #[test]
+    fn an_echo_ahead_of_a_late_computer_sound_stream_is_still_removed() {
+        let at = |ms| *STREAM_EPOCH + Duration::from_millis(ms);
+        let mut reconciler = CrossStreamReconciler::new(true);
+        // Computer sound arrives two seconds behind the microphone, so the echo of what they say
+        // after their question is complete before the question itself is heard.
+        let echo = transcript(AudioSource::Microphone, "send the contract", 1_000, 2_300);
+        assert!(reconciler.push(echo, at(2_700)).is_empty());
+        let question = transcript(AudioSource::System, "Right?", 0, 700);
+        assert_eq!(reconciler.push(question, at(3_100)).len(), 1);
+        let source = transcript(AudioSource::System, "send the contract", 1_000, 2_300);
+        let output = reconciler.push(source, at(4_700));
+        assert!(matches!(output[1], ReconciledTranscript::Suppressed { .. }));
     }
 
     #[test]
