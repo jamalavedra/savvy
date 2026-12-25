@@ -964,6 +964,191 @@ describe("Onboarding off macOS", () => {
   });
 });
 
+describe("Onboarding with an account stored on this computer", () => {
+  const PERMISSIONS = "To get started, let Savvy hear the meeting.";
+  type Identity = { email: string | null; name?: string };
+  // The settings and the stored account outlive a restart of Savvy.
+  let settings: AppSettings;
+  let stored: Identity | null;
+  /** Who finishes the next browser sign-in. */
+  let visitor: Identity;
+  /** The `createAccount` flag of every browser sign-in. */
+  let browserTrips: boolean[];
+  let checkAccount: () => Promise<{ identity: Identity } | null>;
+  let beginSignIn: () => Promise<void>;
+  let cancelSignIn: () => Promise<void>;
+
+  beforeEach(async () => {
+    getAppStatus.mockResolvedValue({ version: "0.1.0", platform: "macos" });
+    getTranscriptionKeyStatus.mockResolvedValue({
+      deepgram: false,
+      assemblyAi: false,
+    });
+    checkMicrophonePermission.mockResolvedValue(true);
+    checkScreenRecordingPermission.mockResolvedValue(false);
+    settings = {
+      ...(await getAppSettings()),
+      serviceMode: "byok",
+      onboardingCompleted: false,
+    };
+    stored = null;
+    visitor = { email: "ana@example.test" };
+    browserTrips = [];
+    checkAccount = async () => stored && { identity: stored };
+    beginSignIn = async () => {};
+    cancelSignIn = async () => {};
+    window.__TAURI_INTERNALS__ = {
+      invoke: async (
+        command: string,
+        args: { settings: AppSettings; createAccount: boolean },
+      ) => {
+        switch (command) {
+          case "get_app_settings":
+            return settings;
+          case "update_app_settings":
+            settings = args.settings;
+            return settings;
+          case "managed_account":
+            return checkAccount();
+          case "managed_sign_in_begin":
+            await beginSignIn();
+            browserTrips.push(args.createAccount);
+            return { flowId: "flow", authorizationUrl: "" };
+          case "managed_sign_in_finish":
+            stored = visitor;
+            return { identity: stored };
+          case "managed_sign_in_cancel":
+            return cancelSignIn();
+          case "managed_sign_out":
+            stored = null;
+            return;
+          default:
+            throw new Error(`Unexpected command: ${command}`);
+        }
+      },
+    };
+  });
+
+  afterEach(() => {
+    delete window.__TAURI_INTERNALS__;
+    vi.clearAllMocks();
+  });
+
+  function press(name: string) {
+    fireEvent.click(screen.getByRole("button", { name }));
+  }
+
+  it.each(["Create account", "Sign in"])(
+    "continues without the browser after macOS reopens Savvy (%s)",
+    async (button) => {
+      const firstLaunch = render(<Onboarding onComplete={vi.fn()} />);
+      press("Create account");
+      await screen.findByText(PERMISSIONS);
+      expect(browserTrips).toEqual([true]);
+      firstLaunch.unmount();
+
+      render(<Onboarding onComplete={vi.fn()} />);
+      expect(
+        screen.getByRole("button", { name: "Use your own providers" }),
+      ).toBeEnabled();
+      press(button);
+      await screen.findByText(PERMISSIONS);
+      expect(browserTrips).toEqual([true]);
+      expect(screen.getByText("ana@example.test")).toBeVisible();
+      expect(settings.serviceMode).toBe("managed");
+    },
+  );
+
+  it("names the stored account and lets somebody else use their own", async () => {
+    stored = { email: "ana@example.test" };
+    visitor = { email: null, name: "Ben" };
+    render(<Onboarding onComplete={vi.fn()} />);
+    press("Create account");
+    await screen.findByText(PERMISSIONS);
+    expect(browserTrips).toEqual([]);
+    expect(screen.getByText("ana@example.test")).toBeVisible();
+
+    press("Use a different account");
+    await screen.findByText("Welcome to Savvy");
+    expect(stored).toBeNull();
+    press("Create account");
+    expect(await screen.findByText("Ben")).toBeVisible();
+    expect(screen.queryByText("ana@example.test")).not.toBeInTheDocument();
+    expect(browserTrips).toEqual([true]);
+  });
+
+  it.each([
+    ["signed out", null],
+    ["expired or revoked", "sign_in_required: Sign in to your Savvy account."],
+    ["refused for now", "provider_unavailable: temporarily unavailable"],
+  ])("opens the browser when the sign-in is %s", async (_, refusal) => {
+    if (refusal) checkAccount = () => Promise.reject(refusal);
+    render(<Onboarding onComplete={vi.fn()} />);
+    press("Sign in");
+    await screen.findByText(PERMISSIONS);
+    expect(browserTrips).toEqual([false]);
+    expect(stored).toEqual(visitor);
+  });
+
+  it("stays on Welcome with the reason when the service cannot be reached", async () => {
+    const unreachable = vi.fn(() =>
+      Promise.reject("sign-in service unavailable"),
+    );
+    checkAccount = unreachable;
+    beginSignIn = unreachable;
+    render(<Onboarding onComplete={vi.fn()} />);
+    press("Sign in");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "sign-in service unavailable",
+    );
+    expect(screen.getByText("Welcome to Savvy")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled();
+    // Offline, every attempt can take 30 seconds.
+    expect(unreachable).toHaveBeenCalledTimes(1);
+    expect(settings.serviceMode).toBe("byok");
+  });
+
+  it.each([
+    ["an account", { identity: { email: "ana@example.test" } }],
+    ["no account", null],
+  ])(
+    "cancels the account check at once and ignores its late answer (%s)",
+    async (_, late) => {
+      let answer!: (account: typeof late) => void;
+      checkAccount = () => new Promise((resolve) => (answer = resolve));
+      // The native cancel waits for the account check to finish.
+      cancelSignIn = () => new Promise(() => {});
+      render(<Onboarding onComplete={vi.fn()} />);
+      press("Sign in");
+      press("Cancel sign-in");
+      await screen.findByText("Welcome to Savvy");
+      await act(async () => answer(late));
+      expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled();
+      expect(browserTrips).toEqual([]);
+      expect(settings.serviceMode).toBe("byok");
+    },
+  );
+
+  it("names nobody after signing out and skipping own providers", async () => {
+    stored = { email: "ana@example.test" };
+    getRecommendationProviderStatus.mockResolvedValue([]);
+    render(<Onboarding onComplete={vi.fn()} />);
+    press("Sign in");
+    await screen.findByText("ana@example.test");
+    press("Use a different account");
+    await screen.findByText("Welcome to Savvy");
+    press("Use your own providers");
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Skip for now" }),
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Set up later" }),
+    );
+    await screen.findByText(PERMISSIONS);
+    expect(screen.queryByText("ana@example.test")).not.toBeInTheDocument();
+  });
+});
+
 it("exposes the native sign-in link while waiting and removes it on cancellation", async () => {
   resetBrowserDemoState({ onboardingCompleted: false });
   const url = "https://auth.example.test/authorize?state=onboarding";

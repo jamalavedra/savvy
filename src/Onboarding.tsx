@@ -6,9 +6,11 @@ import { invoke } from "@tauri-apps/api/core";
 import ManagedAccount from "./ManagedAccount";
 import AudioCheck from "./AudioCheck";
 import {
+  managedAccount,
   managedSignInBegin,
   managedSignInFinish,
   managedSignInCancel,
+  managedSignOut,
 } from "./lib/api";
 import { getAppSettings, updateAppSettings } from "./lib/api";
 import {
@@ -28,7 +30,11 @@ import {
   setTranscriptionApiKey,
   getRecommendationProviderStatus,
 } from "./lib/api";
-import type { ProviderHealth, TranscriptionKeyStatus } from "./types";
+import type {
+  ManagedAccount as Account,
+  ProviderHealth,
+  TranscriptionKeyStatus,
+} from "./types";
 
 type Step =
   | "permissions"
@@ -36,6 +42,7 @@ type Step =
   | "managed"
   | "transcription"
   | "ai"
+  | "checkingAccount"
   | "waiting"
   | "check";
 
@@ -103,6 +110,18 @@ async function readPermissions(
   }
 }
 
+/** The account already signed in on this computer, or null when the browser is needed. */
+async function storedAccount(): Promise<Account | null> {
+  try {
+    return await managedAccount();
+  } catch (reason) {
+    // `code: message` is an answer from the service, just not an account. Without an
+    // answer, a browser sign-in could not start either.
+    if (/^\w+: /.test(String(reason))) return null;
+    throw reason;
+  }
+}
+
 /** First-run setup. Permission repair for existing installs happens at meeting start. */
 export default function Onboarding({ onComplete }: { onComplete: () => void }) {
   const signInGeneration = useRef(0);
@@ -130,6 +149,7 @@ export default function Onboarding({ onComplete }: { onComplete: () => void }) {
   });
   const [microphoneOnly, setMicrophoneOnly] = useState(false);
   const [managed, setManaged] = useState(false);
+  const [account, setAccount] = useState<Account | null>(null);
   const [busy, setBusy] = useState(false);
   const [keyCheckPending, setKeyCheckPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -311,11 +331,38 @@ export default function Onboarding({ onComplete }: { onComplete: () => void }) {
     }
   }
 
+  /** Signing out also ends the browser's session, so the next sign-in asks who it is. */
+  async function changeAccount() {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await managedSignOut();
+      setAccount(null);
+      setStep("path");
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const hasSelectedKey = keyStatus[provider];
 
   if (step === "permissions") {
     return (
-      <OnboardingShell subtitle="To get started, let Savvy hear the meeting.">
+      <OnboardingShell
+        subtitle="To get started, let Savvy hear the meeting."
+        account={
+          account && (
+            <SignedInAs
+              account={account}
+              disabled={busy}
+              onChange={() => void changeAccount()}
+            />
+          )
+        }
+      >
         {managed && (
           <p>
             When transcription starts, audio passes through Savvy to Deepgram
@@ -439,22 +486,33 @@ export default function Onboarding({ onComplete }: { onComplete: () => void }) {
     );
   }
 
+  async function browserSignIn(createAccount: boolean, generation: number) {
+    if (generation !== signInGeneration.current) return null;
+    setStep("waiting");
+    const authorization = await managedSignInBegin(createAccount);
+    if (generation !== signInGeneration.current) return null;
+    setSignInUrl(authorization.authorizationUrl);
+    return managedSignInFinish(authorization);
+  }
+
   async function signIn(createAccount: boolean) {
     if (busy) return;
     const generation = ++signInGeneration.current;
     setBusy(true);
     setError(null);
-    setStep("waiting");
+    setStep("checkingAccount");
     try {
-      const authorization = await managedSignInBegin(createAccount);
-      if (generation !== signInGeneration.current) return;
-      setSignInUrl(authorization.authorizationUrl);
-      await managedSignInFinish(authorization);
+      // When macOS reopens Savvy to apply a permission, setup starts over with the
+      // account still signed in.
+      const signedIn =
+        (await storedAccount()) ??
+        (await browserSignIn(createAccount, generation));
       if (generation !== signInGeneration.current) return;
       const settings = await getAppSettings();
       if (generation !== signInGeneration.current) return;
       await updateAppSettings({ ...settings, serviceMode: "managed" });
       if (generation !== signInGeneration.current) return;
+      setAccount(signedIn);
       setManaged(true);
       setStep("permissions");
     } catch (reason) {
@@ -469,17 +527,22 @@ export default function Onboarding({ onComplete }: { onComplete: () => void }) {
       }
     }
   }
-  if (step === "waiting")
+  if (step === "checkingAccount" || step === "waiting")
     return (
       <OnboardingShell subtitle="Finish signing in">
         <Alert variant="info" role="status">
-          Continue in your browser. Savvy will verify your account before
-          continuing.
+          {step === "waiting"
+            ? "Continue in your browser. Savvy will verify your account before continuing."
+            : "Checking whether Savvy is already signed in…"}
         </Alert>
         <BrowserSignInLink url={signInUrl} />
         <Button
           onClick={() =>
-            void managedSignInCancel()
+            // Before the browser opens there is nothing native to cancel, and the
+            // native cancel would wait for the account check, 30 seconds offline.
+            void (
+              step === "waiting" ? managedSignInCancel() : Promise.resolve()
+            )
               .then(() => {
                 signInGeneration.current += 1;
                 setSignInUrl("");
@@ -793,6 +856,33 @@ function PersonalAISetup({
   );
 }
 
+/** Names the account setup continues with, so nobody carries on with someone else's. */
+function SignedInAs({
+  account,
+  disabled,
+  onChange,
+}: {
+  account: Account;
+  disabled: boolean;
+  onChange: () => void;
+}) {
+  const name = account.identity?.email || account.identity?.name;
+  return (
+    <p className="onboarding-account">
+      Signed in{name && " as "}
+      <strong>{name}</strong>.{" "}
+      <Button
+        variant="plain"
+        className="onboarding-pricing-link"
+        disabled={disabled}
+        onClick={onChange}
+      >
+        Use a different account
+      </Button>
+    </p>
+  );
+}
+
 /** Shows a setup error the user can dismiss, matching the workspace error banner. */
 function ErrorNotice({
   message,
@@ -820,11 +910,13 @@ function ErrorNotice({
 
 function OnboardingShell({
   subtitle,
+  account,
   children,
   className = "",
   footer,
 }: {
   subtitle: string;
+  account?: React.ReactNode;
   children: React.ReactNode;
   className?: string;
   footer?: React.ReactNode;
@@ -846,6 +938,7 @@ function OnboardingShell({
         <h1 id={titleId} ref={title} tabIndex={-1}>
           {subtitle}
         </h1>
+        {account}
       </div>
       <div className="onboarding-card">{children}</div>
       {footer && <p className="onboarding-footer">{footer}</p>}

@@ -3016,10 +3016,23 @@ button.shortcut-chip {
 }
 
 .onboarding-browser-note p,
+.onboarding-account,
 .onboarding-footer {
   margin: 0;
   color: var(--muted);
   font-size: 13px;
+}
+
+.onboarding-account {
+  overflow-wrap: anywhere;
+}
+
+.onboarding-account strong {
+  color: var(--text);
+}
+
+.onboarding-account .onboarding-pricing-link {
+  padding: 0;
 }
 
 .onboarding-pricing-link {
