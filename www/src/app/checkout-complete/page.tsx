@@ -34,7 +34,8 @@ export default function CheckoutReturn() {
             Open Savvy
           </a>
           <p className="mt-8 leading-relaxed text-[#69655f] dark:text-[#c6c2bc]">
-            If nothing opens, select Savvy in your Dock or Applications folder.
+            If nothing opens, open Savvy from the Applications folder on a Mac or from the Start
+            menu on Windows.
           </p>
         </section>
         <div className="mt-6 space-y-4 leading-relaxed text-[#69655f] dark:text-[#c6c2bc]">

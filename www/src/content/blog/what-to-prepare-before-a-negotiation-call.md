@@ -75,7 +75,7 @@ Red lines, prohibited claims and unauthorised commitments become hard constraint
 
 Questions to ask and priorities feed the background scan that runs between triggers. When the other side says something that touches one, and the advice would be concrete, you get a "Savvy noticed" card. When it would be generic, you get nothing, on purpose.
 
-The response language is a setting on the brief, separate from the transcription language. You can hold the call in Spanish or Catalan and read the guidance in English, or the other way round.
+Guidance comes in the conversation language you pick before the call. Set it to Spanish or Catalan and Savvy transcribes in that language and writes its cards in it.
 
 ## A short checklist
 
