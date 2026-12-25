@@ -348,7 +348,7 @@ describe("managed account fixtures", () => {
         await screen.findByText(/Payment overdue/);
       else {
         await screen.findByText(/Renewal canceled/);
-        expect(screen.queryByText(/Renews/)).not.toBeInTheDocument();
+        expect(screen.queryByText(/plan renews/)).not.toBeInTheDocument();
       }
       expect(
         screen.getByRole("button", { name: "Refresh account" }),

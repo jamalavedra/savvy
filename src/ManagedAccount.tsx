@@ -33,6 +33,57 @@ function needsSeatUpdate(minimum: string) {
   return false;
 }
 
+/** An overdue or canceled plan can outlast its paid period, so the date may be past. */
+function paidAccess(end: number | null, nowMs: number) {
+  if (!end) return "";
+  return `Paid access ${end > nowMs ? "ends" : "ended"} ${new Date(end).toLocaleDateString()}.`;
+}
+
+/** Says what each of Stripe's subscription statuses means for the customer. */
+function describeSubscription(
+  subscription: NonNullable<Account["subscription"]>,
+  periodEndMs: number | null,
+  nowMs: number,
+) {
+  const end = subscription.paidThroughMs ?? periodEndMs;
+  const access = paidAccess(end, nowMs);
+  const canceled = subscription.cancelAtPeriodEnd ? "Renewal canceled." : "";
+  const renewal =
+    end && end > nowMs
+      ? new Date(end).toLocaleDateString()
+      : "on a date not yet confirmed";
+  const settle = "Open Manage billing to settle the payment.";
+  const sentences: Record<string, string[]> = {
+    active: canceled
+      ? [canceled, access]
+      : [`Your monthly plan renews ${renewal}.`],
+    trialing: ["Your monthly plan is on trial.", canceled],
+    past_due: ["Payment overdue.", canceled, access, settle],
+    unpaid: [
+      "Payment failed, so your monthly plan is on hold.",
+      canceled,
+      access,
+      settle,
+    ],
+    paused: ["Your monthly plan is paused and does not renew.", access],
+    canceled: ["Renewal canceled.", access],
+    incomplete: [
+      "Your monthly plan has not started, because its first payment is not complete.",
+      settle,
+    ],
+    incomplete_expired: [
+      "Your monthly plan never started, because its first payment was not completed. You are not being charged.",
+    ],
+  };
+  return (
+    sentences[subscription.status] ?? [
+      "Open Manage billing to check your monthly plan.",
+    ]
+  )
+    .filter(Boolean)
+    .join(" ");
+}
+
 export default function ManagedAccount({
   compact = false,
   pricingOnly = false,
@@ -562,19 +613,12 @@ export default function ManagedAccount({
             ))}
           {account.subscription && !recoveryVisible && !paymentPending && (
             <p>
-              Subscription: {account.subscription.status}.{" "}
-              {account.subscription.cancelAtPeriodEnd ||
-              account.subscription.status === "canceled"
-                ? "Renewal canceled. Paid access ends"
-                : account.subscription.status === "past_due"
-                  ? "Payment overdue. Paid access ends"
-                  : "Renews"}{" "}
-              {account.subscription.paidThroughMs || account.periodEndMs
-                ? new Date(
-                    account.subscription.paidThroughMs ?? account.periodEndMs!,
-                  ).toLocaleDateString()
-                : "on a date not yet confirmed"}
-              . Purchased packs remain available.
+              {describeSubscription(
+                account.subscription,
+                account.periodEndMs,
+                account.nowMs,
+              )}{" "}
+              Purchased packs remain available.
             </p>
           )}
           {paymentPending && (
