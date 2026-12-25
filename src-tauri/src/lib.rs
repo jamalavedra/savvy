@@ -205,6 +205,7 @@ struct CodexAppServer {
     /// One for each meeting and model, because a thread keeps the model it started with.
     threads: Mutex<HashMap<(Uuid, String), String>>,
     active_turn: Mutex<Option<(String, String)>>,
+    /// Held by whoever reads `lines`. What Codex writes in between is dropped.
     run_lock: Mutex<()>,
     temp_dir: PathBuf,
 }
@@ -5880,9 +5881,15 @@ impl CodexAppServer {
         });
         let weak = std::sync::Arc::downgrade(&server);
         std::thread::spawn(move || {
-            if let Err(error) =
-                provider_output::forward_lines(std::io::BufReader::new(stdout), line_sender)
-            {
+            let nobody_reads = || {
+                weak.upgrade()
+                    .is_none_or(|server| server.run_lock.try_lock().is_ok())
+            };
+            if let Err(error) = provider_output::forward_lines(
+                std::io::BufReader::new(stdout),
+                line_sender,
+                nobody_reads,
+            ) {
                 log::warn!("{error}");
                 if let Some(server) = weak.upgrade() {
                     if let Ok(mut child) = server.child.lock() {
@@ -5891,6 +5898,10 @@ impl CodexAppServer {
                 }
             }
         });
+        let starting = server
+            .run_lock
+            .lock()
+            .map_err(|_| "Codex app-server run lock poisoned")?;
         let response = server.request(
             "initialize",
             serde_json::json!({
@@ -5903,6 +5914,7 @@ impl CodexAppServer {
             return Err(format!("Codex initialization failed: {response}"));
         }
         server.notify("initialized", serde_json::json!({}))?;
+        drop(starting);
         Ok(server)
     }
 
@@ -6085,11 +6097,12 @@ impl CodexAppServer {
     }
 
     fn interrupt_active(&self) -> Result<(), String> {
+        // Taken, because Codex answers every further interrupt of a turn with an error.
         let active = self
             .active_turn
             .lock()
             .map_err(|_| "Codex active-turn lock poisoned")?
-            .clone();
+            .take();
         if let Some((thread_id, turn_id)) = active {
             self.send(serde_json::json!({
                 "jsonrpc": "2.0",
@@ -6178,15 +6191,21 @@ fn turn_failure(message: &serde_json::Value) -> Option<String> {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn codex_server(app: &AppHandle) -> Result<std::sync::Arc<CodexAppServer>, String> {
-    let state = app.state::<AppState>();
-    let mut server = state
-        .codex_server
-        .lock()
-        .map_err(|_| "Codex server lock poisoned")?;
-    if let Some(server) = server.as_ref() {
-        return Ok(server.clone());
+    running_codex(&app.state::<AppState>().codex_server, CodexAppServer::start)
+}
+
+/// The Codex of the last request, or a new one if that has exited.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn running_codex(
+    slot: &Mutex<Option<std::sync::Arc<CodexAppServer>>>,
+    start: impl FnOnce() -> Result<std::sync::Arc<CodexAppServer>, String>,
+) -> Result<std::sync::Arc<CodexAppServer>, String> {
+    let mut server = slot.lock().map_err(|_| "Codex server lock poisoned")?;
+    // The reader thread ends with Codex, and with it the sending side of the queue.
+    if let Some(running) = server.as_ref().filter(|it| !it.lines.is_disconnected()) {
+        return Ok(running.clone());
     }
-    let started = CodexAppServer::start()?;
+    let started = start()?;
     *server = Some(started.clone());
     Ok(started)
 }
@@ -10326,7 +10345,7 @@ mod claude_dispatch_tests {
 #[cfg(all(test, target_os = "macos"))]
 mod codex_app_server_tests {
     use super::*;
-    use std::{process::Command, sync::Arc};
+    use std::{cell::Cell, process::Command, sync::Arc, time::Duration};
 
     // Answers with the model its thread was started with and the interrupts it has seen. Any
     // other prompt is the reason it gives for a failed turn.
@@ -10410,6 +10429,47 @@ for line in sys.stdin:
             // Codex takes the model of the user's own configuration if it gets none.
             assert_eq!(answer["model"].as_str().unwrap_or("default"), picked);
         }
+    }
+
+    #[test]
+    fn codex_survives_what_it_writes_while_nobody_reads() {
+        let server = fake_codex().unwrap();
+        let session_id = Uuid::new_v4();
+        let stopped = Cell::new(false);
+        let superseded = server.generate::<serde_json::Value>(
+            session_id,
+            "never finish",
+            "default",
+            "default",
+            "{}",
+            || !stopped.get(),
+            || stopped.set(true),
+        );
+        assert!(matches!(superseded, Err(CodexFailure::Superseded)));
+        // Pausing and stopping interrupt whatever runs, but this turn is over.
+        for _ in 0..3 {
+            server.interrupt_active().unwrap();
+        }
+        // Longer than the reader lets a message wait before it gives up on Codex.
+        std::thread::sleep(Duration::from_millis(1_500));
+        let answer = ask(&server, session_id, "default", "answer").unwrap();
+        assert_eq!(answer["interrupts"], 1);
+    }
+
+    #[test]
+    fn a_codex_that_exited_is_replaced_before_the_next_request() {
+        let slot = Mutex::new(None);
+        let first = running_codex(&slot, fake_codex).unwrap();
+        let again = running_codex(&slot, || panic!("Codex is still running")).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        first.child.lock().unwrap().kill().unwrap();
+        // Codex has closed its output, which the reader passes on.
+        assert!(first
+            .lines
+            .recv_timeout(Duration::from_secs(20))
+            .is_err_and(|error| error == flume::RecvTimeoutError::Disconnected));
+        let next = running_codex(&slot, fake_codex).unwrap();
+        ask(&next, Uuid::new_v4(), "default", "answer").unwrap();
     }
 }
 
