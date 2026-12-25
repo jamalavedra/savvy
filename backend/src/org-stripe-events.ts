@@ -10,6 +10,7 @@ import {
 } from "./org-billing.js";
 import {
   applyRetirementPlan,
+  endUncreatedCheckout,
   findCheckout,
   organizationCustomer,
   recordOrganizationCheckout,
@@ -26,6 +27,7 @@ import {
   field,
   get,
   integer,
+  logRetry,
   post,
   resolveCustomer,
   stripeId,
@@ -317,6 +319,11 @@ async function synchronizeSubscription(
           "applied",
           { where: "id=?", params: [operation.id] },
         );
+        state.db
+          .prepare(
+            "UPDATE organization_subscriptions SET external_change=0 WHERE organization_id=?",
+          )
+          .run(org);
       } else if (
         operation &&
         operation.stripe_subscription_id === id &&
@@ -588,12 +595,16 @@ export async function refreshOrganizationLocked(
 ) {
   requireLock(state, org);
   const customer = organizationCustomer(state, org);
-  if (!customer) return;
   const pending = state.db
     .prepare<[bigint], Checkout>(
       "SELECT * FROM organization_checkouts WHERE organization_id=? AND state IN ('pending','payment_pending','unknown') ORDER BY updated_at_ms LIMIT 1",
     )
     .all(org);
+  if (!customer) {
+    // Stripe has no checkout for a team it does not know.
+    for (const row of pending) endUncreatedCheckout(state, row.id);
+    return;
+  }
   for (const row of pending) {
     const session = row.stripe_session_id
       ? await get(
@@ -636,6 +647,12 @@ export async function refreshOrganizationLocked(
 const NEEDS_READ = `((s.organization_id IS NOT NULL AND COALESCE(s.checked_at_ms,0)<=CASE WHEN s.status NOT IN ('canceled','incomplete_expired') AND COALESCE(s.paid_through_ms,0)<=? THEN ? ELSE ? END)
       OR EXISTS(SELECT 1 FROM organization_checkouts c WHERE c.organization_id=o.id AND c.state IN ('pending','payment_pending','unknown'))
       OR EXISTS(SELECT 1 FROM organization_quantity_changes q WHERE q.organization_id=o.id AND q.state IN ('pending','unknown')))`;
+
+/** The messages of our own errors are fixed texts, with nothing about a customer. */
+function logTeamRetry(org: bigint, error: unknown) {
+  const cause = error instanceof ApiError ? ` (${error.message})` : "";
+  logRetry(`read of team ${org}${cause}`, error);
+}
 
 /**
  * Reads a member's team billing from Stripe, at most every 5 s. With
@@ -688,7 +705,7 @@ export async function refreshOrganizationForAccount(
       (error.code === "rate_limited" || error.code === "payment_pending")
     )
       return;
-    console.warn("organization billing refresh requires retry");
+    logTeamRetry(member.organization_id, error);
   } finally {
     release?.();
   }
@@ -705,12 +722,16 @@ export async function reconcileOrganizationBilling(state: ServiceState) {
   for (const org of orgs) {
     // Out of time: the teams not reached keep their place in the queue.
     checkDeadline();
-    let release: (() => void) | undefined;
+    let release: () => void;
     try {
       release = acquireBilling(state, `org:${org.id}`);
-      await refreshOrganizationLocked(state, org.id);
     } catch {
-      console.warn("organization billing reconciliation requires retry");
+      continue;
+    }
+    try {
+      await refreshOrganizationLocked(state, org.id);
+    } catch (error) {
+      logTeamRetry(org.id, error);
       // It is still due, so queue it behind the teams that have waited longer.
       state.db
         .prepare(
@@ -718,7 +739,7 @@ export async function reconcileOrganizationBilling(state: ServiceState) {
         )
         .run(state.clock(), org.id);
     } finally {
-      release?.();
+      release();
     }
     if (state.draining) return;
   }

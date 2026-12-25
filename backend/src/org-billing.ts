@@ -35,6 +35,27 @@ export function invoiceIsReversed(
     )
     .get(org, invoice);
 }
+// Money that went back for good. Winning a dispute that is still open returns its seats.
+const RETURNED_INVOICES =
+  "SELECT invoice_id FROM organization_reversals WHERE kind='refund' OR status='lost'";
+/** Whether seats bought now would overlap a month the team has paid and not got back. */
+export function hasPaidTime(state: ServiceState, org: bigint) {
+  return !!state.db
+    .prepare(
+      `SELECT 1 FROM seat_periods WHERE organization_id=? AND ends_ms>? AND invoice_id NOT IN (${RETURNED_INVOICES}) LIMIT 1`,
+    )
+    .get(org, state.clock());
+}
+/** Whether the team bought seats again for the same time after this invoice's money went back. */
+function invoiceIsReplaced(state: ServiceState, org: bigint, invoice: string) {
+  return !!state.db
+    .prepare(
+      `SELECT 1 FROM seat_periods p JOIN seat_periods n ON n.organization_id=p.organization_id AND n.invoice_id<>p.invoice_id
+    AND n.starts_ms<p.ends_ms AND n.ends_ms>p.starts_ms AND n.financial_status='paid'
+    WHERE p.organization_id=? AND p.invoice_id=? LIMIT 1`,
+    )
+    .get(org, invoice);
+}
 
 export function reconcileSeats(
   state: ServiceState,
@@ -200,7 +221,7 @@ export function fulfillSeatInvoice(
   if (
     db
       .prepare(
-        "SELECT 1 FROM seat_periods WHERE organization_id=? AND starts_ms<? AND ends_ms>? AND invoice_id<>? LIMIT 1",
+        `SELECT 1 FROM seat_periods WHERE organization_id=? AND starts_ms<? AND ends_ms>? AND invoice_id<>? AND invoice_id NOT IN (${RETURNED_INVOICES}) LIMIT 1`,
       )
       .get(org, ends, starts, id)
   )
@@ -333,7 +354,9 @@ export function applyOrganizationReversal(
   db.prepare(
     "INSERT INTO organization_reversals(stripe_object_id,organization_id,invoice_id,kind,status,created_ms) VALUES(?,?,?,?,?,?) ON CONFLICT(stripe_object_id) DO UPDATE SET status=excluded.status",
   ).run(object, org, invoice, kind, status, now);
-  const reversed = invoiceIsReversed(state, org, invoice);
+  const reversed =
+    invoiceIsReversed(state, org, invoice) ||
+    invoiceIsReplaced(state, org, invoice);
   const sessions = reversed
     ? db
         .prepare<[bigint, string], SessionRow>(
