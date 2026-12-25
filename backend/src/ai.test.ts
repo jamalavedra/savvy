@@ -1780,6 +1780,35 @@ test("racing HTTP requests for the last brief dispatch once and monthly allowanc
   );
 });
 
+test("a brief spends allowance renewed while its request waited, once", async (t) => {
+  const h = await fixture(t);
+  const brief = (idempotencyKey: string) =>
+    h.post("/v1/briefs", { idempotencyKey, request }, "b");
+  const gate = barrier();
+  h.state.aiHealth.blockedUntil = h.state.clock();
+  h.state.aiHealth.probe = gate.wait();
+  const waiting = brief("waiting");
+  for (let i = 0; i < 200 && !h.state.aiInFlight.size; i++)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  h.advance(300n);
+  h.db
+    .transaction(() =>
+      insertGrant(h.db, 2n, "renewal", "pack", 0n, 1n, h.state.clock(), null),
+    )
+    .immediate();
+  gate.release();
+  assert.equal((await waiting).status, 200);
+  assert.deepEqual(
+    h.db
+      .prepare(
+        "SELECT briefs_used,briefs_reserved FROM allowance_grants WHERE account_id=2",
+      )
+      .all(),
+    [{ briefs_used: 1n, briefs_reserved: 0n }],
+  );
+  assert.equal((await brief("next")).status, 402);
+});
+
 test("failed generation and invalid JSON release allowance, retain typed errors and never redispatch a failed key", async (t) => {
   const h = await fixture(t);
   h.setStatus(500);
