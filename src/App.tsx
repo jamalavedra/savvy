@@ -3963,7 +3963,11 @@ function SettingsView({
           </div>
           <SettingSelect
             title="Reasoning Model"
-            detail="Choose the reasoning model used to generate live guidance."
+            detail={
+              settings.recommendationProvider === "claude"
+                ? "Choose the reasoning model used to generate live guidance."
+                : "Choose the reasoning model used to generate live guidance. If your plan or Codex version doesn't include it, Savvy uses the one Codex recommends."
+            }
             value={
               settings.recommendationProvider === "claude"
                 ? settings.claudeModel
