@@ -6366,38 +6366,8 @@ async fn run_provider_enhancement(app: AppHandle, pending: PendingGeneration, pr
     match attempt {
         Ok((_, generated)) => {
             let state = app.state::<AppState>();
-            let GeneratedRecommendation {
-                recommendation,
-                memory_updates,
-            } = generated;
             let terminal = state.live_meeting.lock().ok().and_then(|mut guard| {
-                let live = guard.as_mut()?;
-                if !live.coordinator.accepts(token) {
-                    return None;
-                }
-                if let Some(recommendation) = recommendation.as_ref() {
-                    if let Err(error) = state
-                        .storage
-                        .lock()
-                        .map_err(|_| "storage lock poisoned".to_owned())
-                        .and_then(|storage| {
-                            storage
-                                .save_recommendation(recommendation)
-                                .map_err(|error| error.to_string())
-                        })
-                    {
-                        return Some(Err(error));
-                    }
-                    let allowed_turns = live
-                        .context
-                        .turns()
-                        .iter()
-                        .map(|turn| turn.id)
-                        .collect::<HashSet<_>>();
-                    apply_ledger_updates(&mut live.ledger, memory_updates, &allowed_turns);
-                }
-                live.coordinator.finish_generation(token);
-                Some(Ok((live.coordinator.next_sequence(), recommendation)))
+                accept_generated(guard.as_mut()?, &state.storage, token, generated)
             });
             let Some(terminal) = terminal else {
                 log::debug!(
@@ -6492,6 +6462,46 @@ async fn run_provider_enhancement(app: AppHandle, pending: PendingGeneration, pr
         }
     }
     log::debug!("reasoning enhancement finished provider={provider_label}");
+}
+
+/// Saves advice that is shown and keeps the notes for later requests; an answer that skips the
+/// advice brings notes too. `None` if another request has taken over.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn accept_generated(
+    live: &mut LiveMeeting,
+    storage: &Mutex<Storage>,
+    token: GenerationToken,
+    generated: GeneratedRecommendation,
+) -> Option<Result<(u64, Option<Recommendation>), String>> {
+    if !live.coordinator.accepts(token) {
+        return None;
+    }
+    let GeneratedRecommendation {
+        recommendation,
+        memory_updates,
+    } = generated;
+    if let Some(recommendation) = recommendation.as_ref() {
+        if let Err(error) = storage
+            .lock()
+            .map_err(|_| "storage lock poisoned".to_owned())
+            .and_then(|storage| {
+                storage
+                    .save_recommendation(recommendation)
+                    .map_err(|error| error.to_string())
+            })
+        {
+            return Some(Err(error));
+        }
+    }
+    let allowed_turns = live
+        .context
+        .turns()
+        .iter()
+        .map(|turn| turn.id)
+        .collect::<HashSet<_>>();
+    apply_ledger_updates(&mut live.ledger, memory_updates, &allowed_turns);
+    live.coordinator.finish_generation(token);
+    Some(Ok((live.coordinator.next_sequence(), recommendation)))
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -8611,6 +8621,39 @@ mod tests {
         fixed.language = "English".into();
         assert_eq!(resolve(&fixed, "english").unwrap(), "English");
         assert!(resolve(&fixed, "Spanish").is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn the_next_request_knows_the_notes_of_a_skipped_answer() {
+        let live = scan_meeting(&[10_000, 12_000]);
+        let (said, unknown) = (live.scan_turn_ids[0], Uuid::new_v4());
+        let (app, scan) = asked_during(live, Trigger::Opportunity);
+        let note = |text: &str, turn_id: Uuid| serde_json::json!({"kind": "constraint", "text": text, "sourceTurnIds": [turn_id]});
+        let skipped = serde_json::from_value(serde_json::json!({
+            "action": "skip", "say": "", "avoid": "", "rationale": "", "language": "English",
+            "evidenceIds": [], "turnIds": [], "validForMs": 1_000, "memoryUpdates": [
+                note("Needs legal sign-off before April", said),
+                note("Cites a turn of another meeting", unknown),
+            ],
+        }))
+        .unwrap();
+        let generated =
+            resolve_provider_advice(scan.recommendation_id, scan.request, skipped, "codex", None)
+                .unwrap();
+        let state = app.state::<AppState>();
+        let mut meeting = state.live_meeting.lock().unwrap();
+        let live = meeting.as_mut().unwrap();
+        let (_, shown) = accept_generated(live, &state.storage, scan.token, generated)
+            .unwrap()
+            .unwrap();
+        assert!(shown.is_none());
+        let next = generation_seed(live, vec![said], Trigger::Question, None, 13_000);
+        let notes = next.ledger.items.iter().map(|item| item.text.as_str());
+        assert_eq!(
+            notes.collect::<Vec<_>>(),
+            ["Needs legal sign-off before April"]
+        );
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
