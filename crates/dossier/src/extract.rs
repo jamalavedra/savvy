@@ -448,8 +448,15 @@ fn extract_pdf(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionError> {
     Ok(sections)
 }
 
+/// Whether a part holds the text of a Word document. Word on the web adds a number to its name.
+fn is_word_text(name: &str) -> bool {
+    name.strip_prefix("word/document")
+        .and_then(|rest| rest.strip_suffix(".xml"))
+        .is_some_and(|number| number.chars().all(|character| character.is_ascii_digit()))
+}
+
 fn extract_docx(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionError> {
-    let parts = read_zip_parts(path, |name| name == "word/document.xml")?;
+    let parts = read_zip_parts(path, is_word_text)?;
     let (_, xml) = parts
         .first()
         .ok_or_else(|| ExtractionError::Malformed(path.into()))?;
@@ -812,6 +819,22 @@ mod tests {
                 WORD,
                 r#"<w:p><w:r><w:t>nego</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">tiation costs $1</w:t></w:r><w:r><w:t>,200</w:t></w:r></w:p>"#,
                 "negotiation costs $1,200",
+    #[test]
+    fn word_files_from_the_web_are_read() {
+        // Word on the web and SharePoint number the part that holds the text.
+        for part in [WORD, "word/document2.xml", "word/document22.xml"] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("offer.docx");
+            let parts = [
+                ("word/documentSettings.xml", "<w:t>settings</w:t>"),
+                (part, "<w:t>1200</w:t>"),
+            ];
+            write_zip(&path, CompressionMethod::Stored, &parts);
+            let sections = extract_document(&path, DocumentKind::Docx).unwrap();
+            assert_eq!(sections[0].text, "1200", "{part}");
+        }
+    }
+
             ),
             (
                 WORD,
