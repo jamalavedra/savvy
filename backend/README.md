@@ -274,7 +274,9 @@ account totals exclude seat grants; `/v1/account` adds `organization` and
 `organizationAllowance`. Advice and audio inherit the session's payer. Seat loss,
 exhaustion, refund or dispute never causes fallback to another allowance. Any
 partial refund invalidates that invoice's whole seat budget. A won dispute cannot
-undo a refund or another open dispute. Reassignment transfers only the unspent
+undo a refund or another open dispute. A team whose subscription has ended can buy
+seats again when its paid month is over, or at once if that payment was refunded or
+its dispute lost. Reassignment transfers only the unspent
 remainder, without transferring personal data or creating fresh allowance.
 
 New desktop preferences are stored per verified issuer and subject. Paid pending

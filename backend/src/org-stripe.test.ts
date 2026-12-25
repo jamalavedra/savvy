@@ -743,11 +743,8 @@ test("a rejected background retry of a quantity change fails it and restores the
 
 test("a canceled subscription's remaining paid window blocks another team purchase", async (t) => {
   const h = await fixture(t);
-  h.db
-    .prepare(
-      "INSERT INTO organization_subscriptions(organization_id,stripe_subscription_id,price_id,status,quantity_next,paid_through_ms,updated_at_ms) VALUES(?,'sub_old','price_monthly','canceled',2,?,?)",
-    )
-    .run(h.org, h.now() + 100_000n, h.now());
+  paidTeam(h);
+  h.db.prepare("UPDATE organization_subscriptions SET status='canceled'").run();
   await assert.rejects(
     organizationCheckout(h.state, 1n, h.org, {
       quantity: 2,

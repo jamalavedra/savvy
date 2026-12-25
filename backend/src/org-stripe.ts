@@ -12,6 +12,7 @@ import {
   validTeamPortalConfiguration,
 } from "./capability.js";
 import { requireOwner } from "./org.js";
+import { hasPaidTime } from "./org-billing.js";
 import { validatePrice } from "./catalog.js";
 import {
   acquireBilling,
@@ -142,15 +143,8 @@ export function recordOrganizationCheckout(
   state.db
     .transaction(() => {
       const existing = state.db
-        .prepare<
-          [bigint],
-          {
-            stripe_subscription_id: string;
-            status: string;
-            paid_through_ms: bigint | null;
-          }
-        >(
-          "SELECT stripe_subscription_id,status,paid_through_ms FROM organization_subscriptions WHERE organization_id=?",
+        .prepare<[bigint], { stripe_subscription_id: string; status: string }>(
+          "SELECT stripe_subscription_id,status FROM organization_subscriptions WHERE organization_id=?",
         )
         .get(row.organization_id);
       if (
@@ -158,7 +152,7 @@ export function recordOrganizationCheckout(
         subscription &&
         existing.stripe_subscription_id !== subscription &&
         (!["canceled", "incomplete_expired"].includes(existing.status) ||
-          (existing.paid_through_ms ?? 0n) > state.clock())
+          hasPaidTime(state, row.organization_id))
       )
         throw new ApiError(
           "invalid_request",
@@ -181,7 +175,7 @@ export function recordOrganizationCheckout(
       if (subscription && paid)
         state.db
           .prepare(
-            "INSERT INTO organization_subscriptions(organization_id,stripe_subscription_id,price_id,status,quantity_next,updated_at_ms) VALUES(?,?,?,'incomplete',?,?) ON CONFLICT(organization_id) DO UPDATE SET stripe_subscription_id=excluded.stripe_subscription_id,stripe_item_id=NULL,price_id=excluded.price_id,status='incomplete',quantity_next=excluded.quantity_next,paid_through_ms=NULL,cancel_at_period_end=0,external_change=0,checked_at_ms=0,updated_at_ms=excluded.updated_at_ms WHERE organization_subscriptions.stripe_subscription_id<>excluded.stripe_subscription_id AND organization_subscriptions.status IN ('canceled','incomplete_expired') AND COALESCE(organization_subscriptions.paid_through_ms,0)<=excluded.updated_at_ms",
+            "INSERT INTO organization_subscriptions(organization_id,stripe_subscription_id,price_id,status,quantity_next,updated_at_ms) VALUES(?,?,?,'incomplete',?,?) ON CONFLICT(organization_id) DO UPDATE SET stripe_subscription_id=excluded.stripe_subscription_id,stripe_item_id=NULL,price_id=excluded.price_id,status='incomplete',quantity_next=excluded.quantity_next,paid_through_ms=NULL,cancel_at_period_end=0,external_change=0,checked_at_ms=0,updated_at_ms=excluded.updated_at_ms WHERE organization_subscriptions.stripe_subscription_id<>excluded.stripe_subscription_id AND organization_subscriptions.status IN ('canceled','incomplete_expired')",
           )
           .run(
             row.organization_id,
@@ -300,14 +294,14 @@ export async function organizationCheckout(
       requireAcquisition(state);
       reserveBilling(state, actor);
       const previous = state.db
-        .prepare<[bigint], { status: string; paid_through_ms: bigint | null }>(
-          "SELECT status,paid_through_ms FROM organization_subscriptions WHERE organization_id=?",
+        .prepare<[bigint], { status: string }>(
+          "SELECT status FROM organization_subscriptions WHERE organization_id=?",
         )
         .get(org);
       if (
         previous &&
         ["canceled", "incomplete_expired"].includes(previous.status) &&
-        (previous.paid_through_ms ?? 0n) <= state.clock()
+        !hasPaidTime(state, org)
       )
         await refreshOrganizationLocked(state, org);
       const price = await validatePrice(state, "monthly");
@@ -329,13 +323,18 @@ export async function organizationCheckout(
           if (
             state.db
               .prepare(
-                "SELECT 1 FROM organization_subscriptions WHERE organization_id=? AND (status NOT IN ('canceled','incomplete_expired') OR COALESCE(paid_through_ms,0)>?)",
+                "SELECT 1 FROM organization_subscriptions WHERE organization_id=? AND status NOT IN ('canceled','incomplete_expired')",
               )
-              .get(org, state.clock())
+              .get(org)
           )
             throw new ApiError(
               "session_conflict",
               "manage the existing team subscription",
+            );
+          if (hasPaidTime(state, org))
+            throw new ApiError(
+              "session_conflict",
+              "your last payment covers the current month; buy new seats when it ends",
             );
           const now = state.clock();
           state.db
