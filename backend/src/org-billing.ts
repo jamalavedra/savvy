@@ -168,6 +168,11 @@ export function fulfillSeatInvoice(
     )
     .get(org, subscription);
   const isCurrent = known?.stripe_subscription_id === subscription;
+  const existing = db
+    .prepare<[bigint, string], SeatPeriod>(
+      "SELECT * FROM seat_periods WHERE organization_id=? AND invoice_id=?",
+    )
+    .all(org, id);
   const item =
     initial?.stripe_item_id ?? (isCurrent ? known?.stripe_item_id : null);
   if (
@@ -179,7 +184,7 @@ export function fulfillSeatInvoice(
     ) !== item ||
     (invoice.billing_reason === "subscription_create" &&
       initial.quantity !== BigInt(quantity)) ||
-    (!isCurrent && ends > now)
+    (!isCurrent && ends > now && !existing.length)
   )
     throw new ApiError(
       "invalid_request",
@@ -203,11 +208,6 @@ export function fulfillSeatInvoice(
       "invalid_request",
       "invalid organization payment allowance",
     );
-  const existing = db
-    .prepare<[bigint, string], SeatPeriod>(
-      "SELECT * FROM seat_periods WHERE organization_id=? AND invoice_id=?",
-    )
-    .all(org, id);
   if (existing.length) {
     if (
       existing.length !== quantity ||

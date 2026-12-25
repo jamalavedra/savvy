@@ -2531,6 +2531,9 @@ for (const returned of ["refund", "lost dispute"])
     assert.throws(seat, { code: "no_seat" });
     await buyAgain(h, 2, 1100, 2100);
     assert.equal(seat(), 20n);
+    const late = event("evt_late", "customer.subscription.deleted", "sub_org");
+    assert.equal((await h.deliver(late)).status, 200);
+    assert.equal(seat(), 20n);
     assert.deepEqual(
       h.db
         .prepare(
