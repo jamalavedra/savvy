@@ -4017,10 +4017,10 @@ fn start_meeting_inner(
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         let path = recordings_directory(state)?.join(format!("{}.wav", session.id));
-        let recording_app = app.clone();
+        let (failed, failures) = tokio::sync::mpsc::unbounded_channel();
         let capture = Capture::start(&settings, path.clone(), move |message| {
             log::error!("{message}");
-            let _ = recording_app.emit("meeting://capture-error", message);
+            let _ = failed.send(message);
         })?;
         log::info!("microphone capture started");
         play_configured_feedback(state, true);
@@ -4098,7 +4098,7 @@ fn start_meeting_inner(
         drop(guard);
         prepare_providers(app, state, session.id);
         overlay::show(app, &settings);
-        announce_meeting(app, &session, warning);
+        announce_meeting(app, &session, warning, Some(failures));
         if let ResumeOutcome::StreamUnavailable(error) = outcome {
             log::error!("live transcription unavailable: {error}");
             report_stream_unavailable(app, service_mode, session_id, &error);
@@ -4108,13 +4108,14 @@ fn start_meeting_inner(
     }
 }
 
-/// Tells the windows about a meeting that records now, and then what it cannot hear. In the other
-/// order the warning is lost, because a window that opens a meeting clears older messages.
+/// Tells the windows about a meeting that records now, and then what it cannot hear or save. In
+/// the other order the message is lost, because a window that opens a meeting clears older ones.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn announce_meeting(
     app: &AppHandle<impl tauri::Runtime>,
     session: &MeetingSession,
     warning: Option<String>,
+    recording_failures: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
 ) {
     // The transition is committed; notification failure must not undo its result.
     if let Err(error) = app.emit("meeting://session", session) {
@@ -4122,6 +4123,14 @@ fn announce_meeting(
     }
     if let Some(warning) = warning {
         let _ = app.emit("meeting://provider-error", warning);
+    }
+    if let Some(mut failures) = recording_failures {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            while let Some(message) = failures.recv().await {
+                let _ = app.emit("meeting://capture-error", message);
+            }
+        });
     }
 }
 
@@ -5702,7 +5711,7 @@ fn resume_live_meeting(
     };
     let session = live.session.clone();
     drop(guard);
-    announce_meeting(app, &session, warning);
+    announce_meeting(app, &session, warning, None);
     match outcome? {
         ResumeOutcome::Recording => time_left::watch(app, session_id),
         ResumeOutcome::StreamUnavailable(error) => {
@@ -8535,7 +8544,12 @@ mod tests {
         use tauri::Listener;
         let app = tauri::test::mock_app();
         let (sender, heard) = std::sync::mpsc::channel();
-        for event in ["meeting://session", "meeting://provider-error"] {
+        let expected = [
+            "meeting://session",
+            "meeting://provider-error",
+            "meeting://capture-error",
+        ];
+        for event in expected {
             let sender = sender.clone();
             app.listen_any(event, move |_| sender.send(event).unwrap());
         }
@@ -8546,11 +8560,16 @@ mod tests {
         };
         let warning = sources.warning();
         assert!(warning.as_deref().unwrap().contains("permission denied"));
-        announce_meeting(app.handle(), &scan_meeting(&[]).session, warning);
-        assert_eq!(
-            heard.try_iter().collect::<Vec<_>>(),
-            ["meeting://session", "meeting://provider-error"]
-        );
+        let (failed, failures) = tokio::sync::mpsc::unbounded_channel();
+        failed.send("Recording stopped".to_owned()).unwrap();
+        let session = scan_meeting(&[]).session;
+        announce_meeting(app.handle(), &session, warning, Some(failures));
+        for event in expected {
+            assert_eq!(
+                heard.recv_timeout(std::time::Duration::from_secs(5)),
+                Ok(event)
+            );
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]

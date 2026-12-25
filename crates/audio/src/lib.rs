@@ -871,7 +871,8 @@ fn publish_system_frame(sender: &Sender<AudioFrame>, level: &AtomicU32, frame: A
 const MAX_WAV_BYTES: u64 = u32::MAX as u64 - 1_024;
 
 /// Records until the microphone stops. A failure before that ends the recording but not the
-/// meeting, so the user hears about it now and `stop` has nothing left to report.
+/// meeting, so the user hears about it now, and again at the end: by then the first message can
+/// be gone from the screen.
 fn record(
     path: &Path,
     receiver: &Receiver<AudioFrame>,
@@ -882,25 +883,24 @@ fn record(
         return Ok(());
     };
     let partly_saved = path.is_file();
-    if receiver.is_disconnected() {
-        let lost = if partly_saved {
-            "the end of the recording"
+    if !receiver.is_disconnected() {
+        let outcome = if partly_saved {
+            "The part until now is saved, and transcription continues."
         } else {
-            "the recording"
+            "Transcription continues."
         };
-        return Err(AudioError::Capture(format!(
-            "{lost} could not be saved: {reason}"
-        )));
+        on_failure(format!(
+            "Recording stopped: {reason}. {outcome} To record again, start a new meeting."
+        ));
     }
-    let outcome = if partly_saved {
-        "The part until now is saved, and transcription continues."
+    let lost = if partly_saved {
+        "the end of the recording"
     } else {
-        "Transcription continues."
+        "the recording"
     };
-    on_failure(format!(
-        "Recording stopped: {reason}. {outcome} To record again, start a new meeting."
-    ));
-    Ok(())
+    Err(AudioError::Capture(format!(
+        "{lost} could not be saved: {reason}"
+    )))
 }
 
 fn write_recording(
@@ -1222,7 +1222,9 @@ mod tests {
         assert_eq!(WavReader::open(&path).unwrap().len(), 200);
         assert!(!path.with_extension("wav.part").exists());
         drop(microphone);
-        recorder.join().unwrap().expect("nothing is left to report");
+        // The message can be gone from the screen by the time the meeting stops.
+        let repeated = recorder.join().unwrap().unwrap_err().to_string();
+        assert!(repeated.contains("the end of the recording could not be saved"));
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
