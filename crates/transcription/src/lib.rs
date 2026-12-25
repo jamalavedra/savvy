@@ -603,6 +603,9 @@ async fn stream_provider_socket(
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     keepalive.tick().await;
     let mut audio_buffer = Vec::with_capacity(STREAMING_CHUNK_BYTES * 2);
+    let mut captured_ms = 0.0;
+    let mut sent_chunks = 0_u64;
+    let mut last_frame = None;
 
     loop {
         tokio::select! {
@@ -629,12 +632,15 @@ async fn stream_provider_socket(
             }
             frame = frames.recv_async() => {
                 let frame = frame.map_err(|_| TranscriptionError::Failed("microphone stream ended".into()))?;
+                captured_ms += capture_step_ms(&frame, &frames, last_frame);
+                last_frame = Some(Instant::now());
                 let pcm = frame_to_pcm16(&frame);
                 if pcm.len() > 32_000 { continue; }
                 if audio_buffer.len() + pcm.len() > 32_000 { audio_buffer.clear(); }
                 audio_buffer.extend(pcm);
                 while let Some(chunk) = take_streaming_chunk(&mut audio_buffer) {
                     if !write_message(&mut writer, Message::Binary(chunk.into()), &mut stop).await? { return Ok(()); }
+                    sent_chunks += 1;
                 }
             }
             message = reader.next() => {
@@ -649,7 +655,8 @@ async fn stream_provider_socket(
                             });
                         }
                         if let Some(transcript) = parse_provider_message(provider, text.as_ref(), language, source) {
-                            if !deliver_transcript(&transcripts, transcript, connection_epoch, &mut stop).await? { return Ok(()); }
+                            let epoch = connection_epoch + lost_ms(captured_ms, sent_chunks, audio_buffer.len());
+                            if !deliver_transcript(&transcripts, transcript, epoch, &mut stop).await? { return Ok(()); }
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
@@ -737,6 +744,7 @@ pub async fn stream_managed_transcription(
 
     let started = Instant::now();
     let mut captured_frames = 0_u64;
+    let mut captured_ms = 0.0;
     let mut sent_chunks = 0_u64;
     let mut discarded_bytes = 0_usize;
     let mut last_frame = None;
@@ -768,6 +776,7 @@ pub async fn stream_managed_transcription(
             frame = frames.recv_async() => {
                 let frame = frame.map_err(|_| TranscriptionError::Failed("capture stream ended".into()))?;
                 captured_frames += 1;
+                captured_ms += capture_step_ms(&frame, &frames, last_frame);
                 last_frame = Some(Instant::now());
                 let pcm=frame_to_pcm16(&frame);
                 if pcm.len()>32_000 {discarded_bytes += pcm.len(); continue;}
@@ -808,7 +817,8 @@ pub async fn stream_managed_transcription(
                         if let Some(transcript) = parse_provider_message(
                             StreamingProvider::Deepgram, text.as_ref(), language, source
                         ) {
-                            if !deliver_transcript(&transcripts, transcript, connection_epoch, &mut stop).await? { return Ok(()); }
+                            let epoch = connection_epoch + lost_ms(captured_ms, sent_chunks, audio_buffer.len());
+                            if !deliver_transcript(&transcripts, transcript, epoch, &mut stop).await? { return Ok(()); }
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
@@ -878,6 +888,32 @@ fn take_streaming_chunk(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
     }
     let remaining = buffer.split_off(STREAMING_CHUNK_BYTES);
     Some(std::mem::replace(buffer, remaining))
+}
+
+/// How far capture moved on since `last_frame`, in milliseconds: the length of `frame`, plus what a
+/// full `queue` had to drop while this stream was stalled.
+fn capture_step_ms(
+    frame: &AudioFrame,
+    queue: &Receiver<AudioFrame>,
+    last_frame: Option<Instant>,
+) -> f64 {
+    let samples = frame.samples.len() as f64 / f64::from(frame.channels.max(1));
+    let frame_ms = samples * 1_000.0 / f64::from(frame.sample_rate.max(1));
+    let capacity = queue.capacity().unwrap_or(usize::MAX);
+    if queue.len() + 1 < capacity {
+        return frame_ms;
+    }
+    let unread_ms = last_frame.map_or(0.0, |last| last.elapsed().as_secs_f64() * 1_000.0);
+    frame_ms + (unread_ms - capacity as f64 * frame_ms).max(0.0)
+}
+
+/// Milliseconds captured that never reach the provider: the part of a sample each buffer loses in
+/// conversion, and dropped audio. Providers time words by the audio they received, so their times
+/// run early by this much. Don't carry the lost part over to the next buffer instead: the loss is
+/// what lets audio queued up while connecting catch up.
+fn lost_ms(captured_ms: f64, sent_chunks: u64, buffered_bytes: usize) -> u64 {
+    let kept_bytes = sent_chunks as usize * STREAMING_CHUNK_BYTES + buffered_bytes;
+    (captured_ms - kept_bytes as f64 / 32.0) as u64 // 16 kHz, 16-bit mono
 }
 
 /// AssemblyAI accepts the upgrade, then refuses keys, tokens and accounts with close code 1008
@@ -1205,6 +1241,156 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(empty, super::TranscriptionError::Rejected(_)));
+    }
+
+    fn silence(samples: usize, sample_rate: u32) -> AudioFrame {
+        AudioFrame {
+            source: AudioSource::Microphone,
+            samples: vec![0.0; samples],
+            sample_rate,
+            channels: 1,
+            timestamp_ms: 0,
+        }
+    }
+
+    /// A stream under test, with its capture queue and a local supplier at the other end.
+    struct Call {
+        capture: flume::Sender<AudioFrame>,
+        supplier: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        received: usize,
+        words: tokio::sync::mpsc::Receiver<LiveTranscript>,
+        _stop: watch::Sender<bool>,
+    }
+
+    impl Call {
+        async fn connect(managed: bool, queue: usize) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (capture, frames) = flume::bounded(queue);
+            let (_stop, stop) = watch::channel(false);
+            let (transcripts, words) = tokio::sync::mpsc::channel(1);
+            let source = AudioSource::Microphone;
+            tokio::spawn(async move {
+                if managed {
+                    let url = format!("http://{address}");
+                    return stream_managed_transcription(
+                        &url,
+                        "id",
+                        "token",
+                        None,
+                        None,
+                        "en",
+                        1,
+                        frames,
+                        stop,
+                        transcripts,
+                        source,
+                    )
+                    .await;
+                }
+                let request = format!("ws://{address}").into_client_request().unwrap();
+                let provider = StreamingProvider::Deepgram;
+                stream_provider_socket(request, provider, "en", frames, stop, transcripts, source)
+                    .await
+            });
+            let (stream, _) = listener.accept().await.unwrap();
+            let supplier = tokio_tungstenite::accept_async(stream).await.unwrap();
+            Self {
+                capture,
+                supplier,
+                received: 0,
+                words,
+                _stop,
+            }
+        }
+
+        /// Lets the supplier report a word once it has `bytes` of audio, and returns the time the
+        /// stream gives that word.
+        async fn word_at(&mut self, bytes: usize) -> u64 {
+            while self.received < bytes {
+                let message = self.supplier.next().await.unwrap().unwrap();
+                self.received += if message.is_binary() {
+                    message.len()
+                } else {
+                    0
+                };
+            }
+            let word = serde_json::json!({"type":"Results", "start":bytes as f64 / 32_000.0,
+                "duration":0.0, "channel":{"alternatives":[{"transcript":"word"}]}});
+            let word = Message::Text(word.to_string().into());
+            self.supplier.send(word).await.unwrap();
+            self.words.recv().await.unwrap().start_ms
+        }
+    }
+
+    #[tokio::test]
+    async fn words_keep_their_capture_time_ten_minutes_into_a_mac_call() {
+        // Each 512-frame buffer converts to 170 samples and loses two thirds of one.
+        let mut call = Call::connect(false, 1_000).await;
+        for _ in 0..5 {
+            call.capture.send(silence(512, 48_000)).unwrap();
+        }
+        let first = call.word_at(1_600).await;
+        let capture = call.capture.clone();
+        tokio::spawn(async move {
+            for _ in 0..48_000 * 600 / 512 {
+                capture.send_async(silence(512, 48_000)).await.unwrap();
+            }
+        });
+        let last = call
+            .word_at(48_000 * 600 / 512 * 170 * 2 / 1_600 * 1_600)
+            .await;
+        let drift = (last - first).abs_diff(600_000);
+        assert!(drift < 500, "the microphone's times are off by {drift} ms");
+    }
+
+    #[tokio::test]
+    async fn words_after_discarded_audio_keep_their_capture_time() {
+        for managed in [false, true] {
+            let mut call = Call::connect(managed, 1_000).await;
+            call.capture.send(silence(800, 16_000)).unwrap();
+            let first = call.word_at(1_600).await;
+            // Buffers longer than a second are thrown away.
+            for _ in 0..3 {
+                call.capture.send(silence(20_000, 16_000)).unwrap();
+            }
+            call.capture.send(silence(800, 16_000)).unwrap();
+            assert_eq!(call.word_at(3_200).await - first, 3 * 1_250 + 50);
+        }
+    }
+
+    #[tokio::test]
+    async fn words_after_a_frozen_app_keep_their_capture_time() {
+        for managed in [false, true] {
+            let mut call = Call::connect(managed, 4).await;
+            let began = Instant::now();
+            call.capture.send(silence(800, 16_000)).unwrap();
+            let first = call.word_at(1_600).await;
+            // Capture carries on for 700 ms, but its queue only has room for 200.
+            for _ in 0..14 {
+                let _ = call.capture.try_send(silence(800, 16_000));
+            }
+            std::thread::sleep(Duration::from_millis(700));
+            let apart = call.word_at(5 * 1_600).await - first;
+            let elapsed = began.elapsed().as_millis() as u64;
+            assert!((700..=elapsed).contains(&apart), "{apart} of {elapsed} ms");
+        }
+    }
+
+    #[tokio::test]
+    async fn buffers_that_convert_exactly_keep_the_supplier_times() {
+        // Windows delivers 10 ms at a time, and macOS system audio 20 ms.
+        for (samples, sample_rate) in [(480, 48_000), (441, 44_100), (960, 48_000)] {
+            for managed in [false, true] {
+                let mut call = Call::connect(managed, 1_000).await;
+                for _ in 0..50 {
+                    call.capture.send(silence(samples, sample_rate)).unwrap();
+                }
+                let first = call.word_at(1_600).await;
+                let last = call.word_at(16_000).await;
+                assert_eq!(last - first, 450, "{samples} at {sample_rate}");
+            }
+        }
     }
 
     async fn assemblyai_error_after_upgrade(error: &'static str) -> super::TranscriptionError {
