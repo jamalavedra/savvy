@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chromium, type Browser, type Page } from "playwright";
+import { chromium, type Browser, type Page, type Route } from "playwright";
 import { SMTPServer } from "smtp-server";
 import { createServer } from "node:http";
 import { createServer as portListener } from "node:net";
@@ -287,6 +287,16 @@ test(
       }
       const ownerContext = await context(),
         owner = await ownerContext.newPage();
+      const alert = (text: string) =>
+        owner.getByRole("alert").filter({ hasText: text }).waitFor();
+      for (const answer of [
+        (route: Route) => route.abort(),
+        (route: Route) => route.fulfill({ status: 502, body: "<!DOCTYPE>" }),
+      ]) {
+        await owner.route("**/v1/org", answer, { times: 1 });
+        await owner.goto(base + "/team");
+        await alert("Could not load your team. Try again.");
+      }
       await owner.goto(base + "/team");
       await owner.getByRole("link", { name: "Sign in", exact: true }).click();
       await login(owner, "owner@example.test");

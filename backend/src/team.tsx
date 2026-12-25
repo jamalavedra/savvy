@@ -76,22 +76,26 @@ class TeamError extends Error {
   }
 }
 async function api<T>(path: string, body?: unknown): Promise<T> {
-  const response = await fetch(path, {
-    credentials: "same-origin",
-    ...(body === undefined
-      ? {}
-      : {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(body),
-        }),
-  });
-  const data = await response.json();
+  const failed = `Could not ${body === undefined ? "load" : "update"} your team. Try again.`;
+  let response: Response, data;
+  try {
+    response = await fetch(path, {
+      credentials: "same-origin",
+      ...(body === undefined
+        ? {}
+        : {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          }),
+    });
+    data = await response.json();
+  } catch {
+    // Offline, or a proxy's error page, whose status says nothing about the request.
+    throw new TeamError(failed, 0);
+  }
   if (!response.ok)
-    throw new TeamError(
-      data.message ?? "Could not update your team. Try again.",
-      response.status,
-    );
+    throw new TeamError(data.message ?? failed, response.status);
   return data as T;
 }
 const inviteKey = "savvy.invite";
