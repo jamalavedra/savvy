@@ -217,6 +217,8 @@ describe("App", () => {
     await api.updateAppSettings({
       ...settings,
       serviceMode: "managed",
+      transcriptionProvider: "assemblyAi",
+      transcriptionModel: "u3-rt-pro",
       onboardingCompleted: true,
     });
     const view = render(<App />);
@@ -228,6 +230,12 @@ describe("App", () => {
     expect(
       screen.queryByRole("button", { name: "Reasoning model" }),
     ).not.toBeInTheDocument();
+    fireEvent.focus(
+      screen.getByRole("button", { name: "Conversation language information" }),
+    );
+    expect(screen.getByRole("tooltip")).toHaveTextContent(
+      "via Deepgram Nova-3.",
+    );
     view.unmount();
 
     await api.updateAppSettings({

@@ -1764,10 +1764,14 @@ function PrepareView({
             <SettingSelect
               title="Conversation language"
               detail={`Used for transcripts and recommendations via ${
-                transcriptionProviders.find(
-                  ({ value }) => value === transcriptionProvider,
-                )?.label ?? transcriptionProvider
-              } ${selectedTranscriptionModel.label}.`}
+                provider === "managed"
+                  ? "Deepgram Nova-3"
+                  : `${
+                      transcriptionProviders.find(
+                        ({ value }) => value === transcriptionProvider,
+                      )?.label ?? transcriptionProvider
+                    } ${selectedTranscriptionModel.label}`
+              }.`}
               value={transcriptionLanguage}
               options={meetingLanguageOptions}
               disabled={busy || settingsBusy}
