@@ -6584,12 +6584,17 @@ fn resolve_provider_advice(
     {
         return Err(format!("{provider} returned empty advice"));
     }
-    if !advice.language.eq_ignore_ascii_case(&request.language) {
+    // Auto Detect leaves the language to the provider, which may answer with its name.
+    let language = if request.language == recommendation_language("multi") {
+        advice.language
+    } else if advice.language.eq_ignore_ascii_case(&request.language) {
+        request.language
+    } else {
         return Err(format!(
             "provider returned {} instead of {}",
             advice.language, request.language
         ));
-    }
+    };
     let allowed_sources = request
         .evidence
         .iter()
@@ -6658,7 +6663,7 @@ fn resolve_provider_advice(
         rationale: advice.rationale.trim().to_owned(),
         grounding,
         grounding_score,
-        language: request.language,
+        language,
         sources,
         source_turn_ids: advice.turn_ids,
         created_at: now,
@@ -8509,6 +8514,57 @@ mod tests {
             focal_turn_ids: recent_turns.iter().map(|turn| turn.id).collect(),
             deterministic_avoid: None,
         }
+    }
+
+    /// Asks for advice on what was said in `live`, which goes on in the returned app.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn asked_during(
+        mut live: LiveMeeting,
+        trigger: Trigger,
+    ) -> (tauri::App<tauri::test::MockRuntime>, PendingGeneration) {
+        let turns = live.scan_turn_ids.clone();
+        let seed = generation_seed(&mut live, turns, trigger, None, 30_000);
+        let app = app_with(Storage::in_memory().unwrap(), Path::new("unused"));
+        let state = app.state::<AppState>();
+        *state.live_meeting.lock().unwrap() = Some(live);
+        let pending = prepare_generation(&state, seed).unwrap();
+        (app, pending)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn auto_detect_gives_advice_in_the_language_of_the_conversation() {
+        let mut live = scan_meeting(&[10_000]);
+        live.context_pack.language_policy = LanguagePolicy::Auto {
+            preferred: "en".into(),
+        };
+        let (_app, pending) = asked_during(live, Trigger::Question);
+        let request = pending.request;
+        // The service admits only this phrase as the language of its answer.
+        let phrase = "the dominant language used in the recent transcript";
+        assert_eq!(request.to_wire().language, phrase);
+        let prompt = build_recommendation_prompt(&request).unwrap();
+        assert!(prompt.contains(&format!("thing to say entirely in {phrase}")));
+
+        let resolve = |request: &RecommendationRequest, language: &str| {
+            let advice = serde_json::from_value(serde_json::json!({
+                "action": "show", "say": "Podemos empezar en marzo.", "avoid": "",
+                "rationale": "Han preguntado por la fecha.", "language": language,
+                "evidenceIds": [], "turnIds": request.focal_turn_ids, "memoryUpdates": [],
+                "validForMs": 30_000,
+            }))
+            .unwrap();
+            resolve_provider_advice(Uuid::new_v4(), request.clone(), advice, "codex", None)
+                .map(|generated| generated.recommendation.unwrap().language)
+        };
+        // A CLI may name the language it chose instead.
+        for language in [phrase, "Spanish"] {
+            assert_eq!(resolve(&request, language).unwrap(), language);
+        }
+        let mut fixed = request;
+        fixed.language = "English".into();
+        assert_eq!(resolve(&fixed, "english").unwrap(), "English");
+        assert!(resolve(&fixed, "Spanish").is_err());
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
