@@ -7112,8 +7112,8 @@ fn run_claude_json<T: DeserializeOwned>(
         schema,
         result_name,
         timeout_seconds,
+        reasoning_effort,
         cancellation,
-        ..
     } = request;
     use std::process::Stdio;
 
@@ -7143,6 +7143,8 @@ fn run_claude_json<T: DeserializeOwned>(
                 "--disable-slash-commands",
                 "--no-session-persistence",
             ])
+            // As for live answers. Left alone, a brief from a big folder can outlast its limit.
+            .env("CLAUDE_CODE_EFFORT_LEVEL", reasoning_effort)
             .current_dir(std::env::temp_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::from(output))
@@ -8800,7 +8802,7 @@ mod tests {
     /// whether Claude Code may also contact Anthropic for anything but the answer.
     #[cfg(target_os = "macos")]
     #[test]
-    fn only_live_claude_answers_ask_for_medium_effort_and_no_side_traffic() {
+    fn claude_briefs_and_answers_get_medium_and_only_answers_skip_side_traffic() {
         use std::os::unix::fs::PermissionsExt;
         const STAND_IN: &str = r#"#!/bin/sh
 cat > /dev/null
@@ -8820,7 +8822,7 @@ echo '{"structured_output": {"action": "skip", "say": "", "avoid": "", "rational
             fs::set_permissions(programs.join(name), fs::Permissions::from_mode(0o700)).unwrap();
         }
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("tests::only_live_claude_answers_ask_for_medium_effort_and_no_side_traffic")
+            .arg("tests::claude_briefs_and_answers_get_medium_and_only_answers_skip_side_traffic")
             .env("SAVVY_TEST_STAND_IN", "1")
             .env("HOME", &home)
             .env("CLAUDE_CODE_EFFORT_LEVEL", "inherited")
@@ -8832,7 +8834,7 @@ echo '{"structured_output": {"action": "skip", "say": "", "avoid": "", "rational
             fs::read_to_string(home.join("calls")).unwrap(),
             "codex --version inherited\ncodex login inherited\n\
              claude --version inherited\nclaude auth inherited\n\
-             claude -p inherited\nclaude -p medium, no side traffic\n",
+             claude -p medium\nclaude -p medium, no side traffic\n",
             "status checks, then a brief, then a live answer"
         );
         fs::remove_dir_all(home).unwrap();
