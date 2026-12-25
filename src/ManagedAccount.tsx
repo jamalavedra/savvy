@@ -251,6 +251,8 @@ export default function ManagedAccount({
                 account.monthlyMsUsed >= account.monthlyMsTotal * 0.8
               ? "80% of your included meeting time has been used."
               : "");
+  // An error shows once: in the open dialog, else in the pricing block, else below.
+  const dialogOpen = confirmSignOut || !!confirmFunding;
   const pricing = (
     <section
       className="settings-group managed-pricing"
@@ -329,7 +331,7 @@ export default function ManagedAccount({
           Cancel sign-in
         </Button>
       )}
-      {error && <Alert role="alert">{error}</Alert>}
+      {error && !dialogOpen && <Alert role="alert">{error}</Alert>}
       <p>
         Returning from checkout does not confirm payment. Refresh your account
         to check the result.
@@ -924,7 +926,9 @@ export default function ManagedAccount({
           </p>
         </details>
       )}
-      {error && !confirmSignOut && <Alert role="alert">{error}</Alert>}
+      {error && !dialogOpen && !(noPlan && showPlans) && (
+        <Alert role="alert">{error}</Alert>
+      )}
     </section>
   );
 }

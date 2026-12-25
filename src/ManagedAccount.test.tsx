@@ -182,6 +182,36 @@ describe("managed account fixtures", () => {
     }
   });
 
+  it("shows a failure once, next to the action that failed", async () => {
+    const user = userEvent.setup();
+    await managedSignInFinish(await managedSignInBegin());
+    const billing = vi
+      .spyOn(api, "managedBilling")
+      .mockRejectedValue(new Error("checkout failed"));
+    try {
+      render(<ManagedAccount />);
+      await user.click(
+        await screen.findByRole("button", { name: "View plans and pricing" }),
+      );
+      await user.click(
+        screen.getByRole("button", { name: "Continue to checkout" }),
+      );
+      const pricing = screen.getByRole("region", { name: "Plans and pricing" });
+      const failure = await within(pricing).findByRole("alert");
+      expect(failure).toHaveTextContent("checkout failed");
+      expect(screen.getAllByRole("alert")).toEqual([failure]);
+
+      await user.click(screen.getByRole("button", { name: "Sign out" }));
+      const dialog = within(screen.getByRole("dialog"));
+      await user.click(dialog.getByRole("button", { name: "Manage billing" }));
+      expect(screen.getAllByRole("alert")).toEqual([
+        await dialog.findByRole("alert"),
+      ]);
+    } finally {
+      billing.mockRestore();
+    }
+  });
+
   it("hides purchase actions when the backend has no billing", async () => {
     const read = vi.spyOn(api, "managedAccount").mockResolvedValue({
       nowMs: 1,

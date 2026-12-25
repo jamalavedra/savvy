@@ -149,6 +149,12 @@ it("confirms a deliberate funding change through the shared keyboard selector", 
   const dialog = await screen.findByRole("dialog", {
     name: "Change assistance funding?",
   });
+  vi.spyOn(api, "managedSetFunding").mockRejectedValueOnce("End the meeting.");
+  await user.click(
+    within(dialog).getByRole("button", { name: "Use this payer" }),
+  );
+  await within(dialog).findByText("End the meeting.");
+  expect(screen.getAllByRole("alert")).toHaveLength(1);
   expect((await api.managedAccount())!.funding?.kind).toBe("organization");
   await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
   expect((await api.managedAccount())!.funding?.kind).toBe("organization");
