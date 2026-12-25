@@ -1,4 +1,4 @@
-use calamine::{Data, Reader, Xlsx};
+use calamine::{Data, Reader, Xlsx, XlsxError};
 use quick_xml::{escape::resolve_html5_entity, events::Event, name::QName, Reader as XmlReader};
 use savvy_domain::{DocumentKind, SourceLocator};
 use std::{
@@ -373,7 +373,10 @@ fn extract_xlsx(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionError> {
     for sheet_name in workbook.sheet_names().to_vec() {
         let range = workbook
             .worksheet_range(&sheet_name)
-            .map_err(|error| read_error(path, error))?;
+            .map_err(|error| match error {
+                XlsxError::CellLimitExceeded { .. } => ExtractionError::Limit(path.into()),
+                error => read_error(path, error),
+            })?;
         let first_row = range.start().map_or(1, |(row, _)| row + 1);
         for (batch, rows) in range.rows().collect::<Vec<_>>().chunks(50).enumerate() {
             let row_start = first_row + (batch * 50) as u32;
@@ -744,6 +747,16 @@ mod tests {
             let sections = extract_document(&path, DocumentKind::Xlsx).unwrap();
             assert_eq!(sections[0].text.trim(), expected);
         }
+    }
+
+    #[test]
+    fn a_sheet_with_too_many_cells_is_too_large_and_not_damaged() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sparse.xlsx");
+        let sheet = r#"<worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="1048576"><c r="XFD1048576"><v>2</v></c></row></sheetData></worksheet>"#;
+        write_zip(&path, CompressionMethod::Stored, &workbook(sheet));
+        let error = extract_document(&path, DocumentKind::Xlsx).unwrap_err();
+        assert!(matches!(error, ExtractionError::Limit(_)), "{error}");
     }
 
     #[test]
