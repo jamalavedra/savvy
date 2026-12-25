@@ -1,5 +1,11 @@
 import { useState } from "react";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { Select } from "./ui";
@@ -280,4 +286,52 @@ it("leaves Enter in the search field without committing an option", async () => 
   expect(search).toHaveFocus();
   expect(select).not.toHaveBeenCalled();
   expect(screen.getByRole("listbox")).toBeInTheDocument();
+});
+
+function renderBesideButton() {
+  const view = (disabled: boolean) => (
+    <>
+      <Select
+        label="App"
+        selectedValue="salesforce"
+        options={options}
+        onSelect={vi.fn()}
+        disabled={disabled}
+      />
+      <button>Elsewhere</button>
+    </>
+  );
+  const { rerender } = render(view(false));
+  return {
+    trigger: screen.getByRole("button", { name: "App" }),
+    elsewhere: screen.getByRole("button", { name: "Elsewhere" }),
+    setDisabled: (disabled: boolean) => rerender(view(disabled)),
+  };
+}
+
+it("takes focus back after being disabled while a choice is saved", async () => {
+  const { trigger, setDisabled } = renderBesideButton();
+  fireEvent.click(trigger);
+  fireEvent.click(screen.getByRole("option", { name: "Notion" }));
+  setDisabled(true);
+  await waitFor(() => expect(document.body).toHaveFocus());
+  setDisabled(false);
+  expect(trigger).toHaveFocus();
+});
+
+it("leaves focus where it moved while a choice was saved", async () => {
+  const { trigger, elsewhere, setDisabled } = renderBesideButton();
+  trigger.focus();
+  setDisabled(true);
+  await waitFor(() => expect(document.body).toHaveFocus());
+  elsewhere.focus();
+  setDisabled(false);
+  expect(elsewhere).toHaveFocus();
+});
+
+it("does not take focus it did not have when it was disabled", () => {
+  const { setDisabled } = renderBesideButton();
+  setDisabled(true);
+  setDisabled(false);
+  expect(document.body).toHaveFocus();
 });

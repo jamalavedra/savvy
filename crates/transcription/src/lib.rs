@@ -1,19 +1,25 @@
 use flume::Receiver;
 use futures_util::{SinkExt, StreamExt};
+use hyper_util::client::legacy::connect::HttpConnector;
 use savvy_audio::{downmix_to_mono, AudioFrame, AudioSource};
 use savvy_domain::SpeakerChannel;
 use serde_json::Value;
 use std::collections::VecDeque;
+use std::error::Error as _;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc::Sender, watch};
 use tokio_tungstenite::{
-    connect_async_with_config,
+    client_async_tls_with_config,
     tungstenite::{
-        client::IntoClientRequest, http::HeaderValue, protocol::WebSocketConfig, Message,
+        self, client::IntoClientRequest, http::HeaderValue, http::Request,
+        protocol::WebSocketConfig, Message,
     },
+    MaybeTlsStream, WebSocketStream,
 };
+use tower_service::Service;
 
 const ASSUMED_CONFIDENCE: f32 = 0.8;
 /// AssemblyAI lists every word of a turn in about 100 bytes, so a full MAX_TRANSCRIPT_BYTES fits.
@@ -29,6 +35,33 @@ fn socket_config() -> WebSocketConfig {
         .max_frame_size(Some(MAX_PROVIDER_MESSAGE))
         .write_buffer_size(0)
         .max_write_buffer_size(MAX_PROVIDER_MESSAGE)
+}
+
+/// Does what `connect_async_with_config` does, except that it reaches the server the way hosted
+/// HTTP calls do: IPv4 is tried too once IPv6 has been silent for 0.3 s. Some networks announce
+/// IPv6 but don't carry all of it, and waiting for one silent address would use up the time limit.
+async fn connect_socket(
+    request: Request<()>,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, tungstenite::Error> {
+    let mut connector = HttpConnector::new();
+    connector.enforce_http(false);
+    let stream = connector
+        .call(http_address(&request).parse()?)
+        .await
+        // Its own text only says that connecting failed.
+        .map_err(|error| match error.source() {
+            Some(reason) => std::io::Error::other(reason.to_string()),
+            None => std::io::Error::other(error),
+        })?
+        .into_inner();
+    let (socket, _) =
+        client_async_tls_with_config(request, stream, Some(socket_config()), None).await?;
+    Ok(socket)
+}
+
+/// The connector knows the standard ports of http and https, not of ws and wss.
+fn http_address(request: &Request<()>) -> String {
+    request.uri().to_string().replacen("ws", "http", 1)
 }
 
 fn incoming_message(window: &mut (Instant, u32)) -> Result<(), TranscriptionError> {
@@ -555,7 +588,7 @@ pub async fn stream_transcription(
 }
 
 async fn stream_provider_socket(
-    request: tokio_tungstenite::tungstenite::http::Request<()>,
+    request: Request<()>,
     provider: StreamingProvider,
     language: &str,
     frames: Receiver<AudioFrame>,
@@ -568,10 +601,10 @@ async fn stream_provider_socket(
     }
     while frames.try_recv().is_ok() {}
     let connection = tokio::select! {
-        result = tokio::time::timeout(CONNECT_TIMEOUT, connect_async_with_config(request, Some(socket_config()), false)) => result,
+        result = tokio::time::timeout(CONNECT_TIMEOUT, connect_socket(request)) => result,
         _ = stop.changed() => return Ok(()),
     };
-    let (socket, _) = connection
+    let socket = connection
         .map_err(|_| TranscriptionError::Failed("provider connection timed out".into()))?
         .map_err(|error| {
             if let tokio_tungstenite::tungstenite::Error::Http(response) = &error {
@@ -734,10 +767,10 @@ pub async fn stream_managed_transcription(
     }
     while frames.try_recv().is_ok() {}
     let connection = tokio::select! {
-        result=tokio::time::timeout(Duration::from_secs(10),connect_async_with_config(request, Some(socket_config()), false))=>result,
+        result=tokio::time::timeout(Duration::from_secs(10),connect_socket(request))=>result,
         _=stop.changed()=>return Ok(()),
     };
-    let (socket, _) = connection
+    let socket = connection
         .map_err(|_| TranscriptionError::Failed("Savvy service connection timed out".into()))?
         .map_err(|error| {
             if let tokio_tungstenite::tungstenite::Error::Http(response) = &error {
@@ -1171,6 +1204,76 @@ pub fn resample_linear(samples: &[f32], source_rate: u32, target_rate: u32) -> V
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn a_silent_ipv6_address_does_not_hold_up_ipv4() {
+        use std::{net::Ipv6Addr, time::Duration};
+        use tokio::{net::TcpStream, time::timeout};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        // `localhost` is ::1 and 127.0.0.1. The server listens on the second. Nobody accepts on the
+        // first, and once its queue is full, Macs drop new connections without an answer.
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let silent = tokio::net::TcpSocket::new_v6().unwrap();
+        silent.bind((Ipv6Addr::LOCALHOST, port).into()).unwrap();
+        let silent = silent.listen(1).unwrap();
+        let mut queue = Vec::new();
+        let answers = Duration::from_millis(200);
+        let connect = || timeout(answers, TcpStream::connect((Ipv6Addr::LOCALHOST, port)));
+        while let Ok(Ok(waiting)) = connect().await {
+            queue.push(waiting);
+        }
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = server.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap();
+        });
+        let request = format!("ws://localhost:{port}/audio").into_client_request();
+        timeout(
+            Duration::from_secs(4),
+            super::connect_socket(request.unwrap()),
+        )
+        .await
+        .expect("IPv4 is tried although IPv6 is still silent")
+        .unwrap();
+        server.await.unwrap();
+        drop((silent, queue));
+    }
+
+    #[tokio::test]
+    async fn secure_addresses_are_reached_with_tls_on_their_standard_port() {
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let request = |url: &str| url.into_client_request().unwrap();
+        assert_eq!(
+            super::http_address(&request("wss://audio.example/v1?language=en")),
+            "https://audio.example/v1?language=en"
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("wss://{}/audio", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.read_u8().await.unwrap()
+        });
+        assert!(super::connect_socket(request(&url)).await.is_err());
+        let first_byte = tokio::time::timeout(std::time::Duration::from_secs(4), server)
+            .await
+            .expect("the server is reached")
+            .unwrap();
+        assert_eq!(first_byte, 22, "a TLS handshake starts with 22");
+    }
+
+    #[tokio::test]
+    async fn a_failed_connection_names_the_reason_of_the_system() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/audio", closed.local_addr().unwrap());
+        drop(closed);
+        let request = url.into_client_request().unwrap();
+        let error = super::connect_socket(request).await.unwrap_err();
+        assert!(error.to_string().contains("os error"), "{error}");
+    }
 
     #[tokio::test]
     async fn rejected_api_key_is_a_terminal_error_not_a_reconnect() {
