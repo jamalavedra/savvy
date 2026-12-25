@@ -2381,7 +2381,7 @@ button.shortcut-chip {
   flex: 1;
 }
 
-.error-banner > button {
+.error-banner > button:not(.button) {
   display: grid;
   width: 20px;
   height: 20px;
@@ -2394,11 +2394,11 @@ button.shortcut-chip {
   background: transparent;
 }
 
-.error-banner > button:hover {
+.error-banner > button:not(.button):hover {
   background: color-mix(in srgb, var(--danger) 12%, transparent);
 }
 
-.error-banner > button svg {
+.error-banner > button:not(.button) svg {
   width: 13px;
   height: 13px;
 }
