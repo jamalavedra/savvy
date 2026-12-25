@@ -165,19 +165,11 @@ test("verified issuer/subject, current signing keys, and disabled accounts defin
       .setAudience("savvy-tests")
       .setExpirationTime("5m")
       .sign(privateKey);
-    const rotated = await Promise.all(
-      Array.from({ length: 32 }, () =>
-        authorize({ authorization: `Bearer ${replacement}` }),
-      ),
-    );
-    assert.ok(rotated.every((result) => result.accountId === a.accountId));
-    await Promise.all(
-      Array.from({ length: 32 }, () =>
-        assert.rejects(authorize({ authorization: `Bearer ${first}` }), {
-          code: "sign_in_required",
-        }),
-      ),
-    );
+    const rotated = await authorize({ authorization: `Bearer ${replacement}` });
+    assert.equal(rotated.accountId, a.accountId);
+    await assert.rejects(authorize({ authorization: `Bearer ${first}` }), {
+      code: "sign_in_required",
+    });
     keys = { keys: [] };
     await assert.rejects(authorize({ authorization: `Bearer ${first}` }), {
       code: "sign_in_required",

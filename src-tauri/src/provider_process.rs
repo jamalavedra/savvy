@@ -88,7 +88,7 @@ pub fn command(binary: impl AsRef<Path>) -> Result<Command, String> {
                         .map(|directory| directory.join("node.exe")),
                 )
                 .find(|path| path.is_file())
-                .ok_or("Node.js is required for the npm-installed recommendation CLI")?;
+                .ok_or("Node.js is required for the npm-installed recommendation CLI. Install Node.js and reopen Savvy.")?;
             let mut command = Command::new(node);
             // Bypass .cmd/.ps1 wrappers: prompts and schemas never pass through a shell.
             command.arg(binary);

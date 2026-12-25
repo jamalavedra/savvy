@@ -1,7 +1,8 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
-import { beforeEach, expect, it, vi } from "vitest";
+import { beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import AudioCheck from "./AudioCheck";
 import * as api from "./lib/api";
+import type { ManagedAccount } from "./types";
 import { listen } from "@tauri-apps/api/event";
 const CHECK_ONE = "00000000-0000-4000-8000-000000000001";
 const CHECK_TWO = "00000000-0000-4000-8000-000000000002";
@@ -119,7 +120,6 @@ it("honors Stop while the native start command is still pending", async () => {
 });
 
 it("ignores completion events from an earlier audio check", async () => {
-  native.invoke.mockResolvedValue("current-check");
   const { unmount } = render(<AudioCheck managed microphoneOnly />);
   await act(async () => {});
   await act(async () => {
@@ -222,7 +222,8 @@ it("distinguishes each detected source from silence and resets evidence on retry
 it("saves microphone selection before capture and keeps the previous choice on failure", async () => {
   const settings = await api.getAppSettings();
   const devices = vi.spyOn(api, "getInputDevices").mockResolvedValue([
-    { name: "Built-in", isDefault: true, channels: 1 },
+    { name: "System default", isDefault: true, channels: 1 },
+    { name: "Built-in", isDefault: false, channels: 1 },
     { name: "USB", isDefault: false, channels: 2 },
   ]);
   const read = vi.spyOn(api, "getAppSettings").mockResolvedValue({
@@ -271,6 +272,9 @@ it("saves microphone selection before capture and keeps the previous choice on f
   native.invoke.mockClear();
 
   fireEvent.click(mic);
+  expect(
+    screen.getAllByRole("option").map((option) => option.textContent),
+  ).toEqual(["System default", "Built-in", "USB"]);
   fireEvent.click(screen.getByRole("option", { name: "USB" }));
   await act(async () => {});
   expect(save).toHaveBeenCalledWith({
@@ -307,6 +311,32 @@ it("saves microphone selection before capture and keeps the previous choice on f
   devices.mockRestore();
   read.mockRestore();
   save.mockRestore();
+});
+
+it("asks for a microphone when the computer has none", async () => {
+  // The native list starts with the system default even without any device.
+  const systemDefault = {
+    name: "System default",
+    isDefault: true,
+    channels: 1,
+  };
+  const devices = vi
+    .spyOn(api, "getInputDevices")
+    .mockResolvedValue([systemDefault]);
+  onTestFinished(() => devices.mockRestore());
+  render(<AudioCheck managed microphoneOnly configureInput />);
+  expect(await screen.findByText(/^No microphones found/)).toBeVisible();
+  devices.mockResolvedValue([
+    systemDefault,
+    { name: "USB", isDefault: false, channels: 1 },
+  ]);
+  fireEvent.click(screen.getByText("Input options"));
+  await act(async () =>
+    fireEvent.click(
+      screen.getByRole("button", { name: "Refresh microphones" }),
+    ),
+  );
+  expect(screen.queryByText(/^No microphones found/)).not.toBeInTheDocument();
 });
 
 it.each([false, true])(
@@ -442,14 +472,21 @@ it("opens either audio permission pane without claiming a successful check", asy
   }
 });
 
-it.each([0, 0.3])(
-  "offers permission recovery after an undetected signal, level %s",
-  async (microphoneLevel) => {
+it.each([
+  ["Check signal", 0, "macos"],
+  ["Check signal", 0, "windows"],
+  ["Check signal", 0.3, "macos"],
+  // This one only asks the customer to speak, so silent meeting audio is fine.
+  ["Start transcription test", 0.3, "macos"],
+])(
+  "offers permission recovery after an undetected signal, %s with level %s on %s",
+  async (name, microphoneLevel, platform) => {
     window.__TAURI_INTERNALS__ = {};
+    document.documentElement.dataset.platform = platform;
     try {
-      render(<AudioCheck managed microphoneOnly />);
+      render(<AudioCheck managed microphoneOnly={name === "Check signal"} />);
       await act(async () => {});
-      fireEvent.click(screen.getByRole("button", { name: "Check signal" }));
+      fireEvent.click(screen.getByRole("button", { name }));
       for (const status of ["listening", "finished"]) {
         act(() =>
           native.listener?.({
@@ -469,9 +506,11 @@ it.each([0, 0.3])(
       });
       if (microphoneLevel === 0) {
         expect(recovery).toBeEnabled();
+        const settings =
+          platform === "windows" ? "Windows Settings" : "System Settings";
         expect(
-          screen.getByLabelText("Microphone signal status"),
-        ).toHaveTextContent("permissions in System Settings");
+          screen.getAllByText(new RegExp(`permissions in ${settings}, then`)),
+        ).toHaveLength(2);
         fireEvent.click(recovery!);
         expect(native.invoke).toHaveBeenLastCalledWith("open_audio_settings", {
           system: false,
@@ -482,10 +521,40 @@ it.each([0, 0.3])(
       expect(screen.queryByLabelText("Test transcript")).toBeNull();
       expect(screen.queryByRole("button", { name: "Stop check" })).toBeNull();
     } finally {
+      delete document.documentElement.dataset.platform;
       delete window.__TAURI_INTERNALS__;
     }
   },
 );
+
+it("blames permissions in setup only for the source that was tested", async () => {
+  render(<AudioCheck managed={false} microphoneOnly={false} configureInput />);
+  await act(async () => {});
+  window.__TAURI_INTERNALS__ = {};
+  onTestFinished(() => {
+    delete window.__TAURI_INTERNALS__;
+  });
+  const recovery = () =>
+    screen.queryByRole("button", { name: "Open microphone settings" });
+  fireEvent.click(screen.getByRole("button", { name: "Check signal" }));
+  emitCheck(CHECK_ONE, { status: "listening", systemLevel: 0 });
+  emitCheck(CHECK_ONE, { status: "finished" });
+  expect(screen.getByLabelText("Microphone signal status")).toHaveTextContent(
+    "Input detected",
+  );
+  expect(recovery()).toBeNull();
+
+  // Nobody was asked to play a sound yet.
+  fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+  const system = screen.getByLabelText("System audio signal status");
+  expect(system).toHaveTextContent("Not checked");
+  expect(recovery()).toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "Check signal" }));
+  emitCheck(CHECK_TWO, { status: "finished" });
+  expect(system).toHaveTextContent("No signal detected");
+  expect(recovery()).toBeVisible();
+});
 
 it.each(["Check signal", "Start transcription test"])(
   "shows permission recovery when %s is refused before capture starts",
@@ -600,3 +669,168 @@ it("keeps signal meter values finite and within their advertised range", async (
     screen.getByRole("meter", { name: "System audio signal" }),
   ).toHaveAttribute("value", "0.25");
 });
+
+const noTime = {
+  meetingMsAvailable: 0,
+  organizationAllowance: null,
+} as ManagedAccount;
+const withTime = { ...noTime, meetingMsAvailable: 36_000_000 };
+
+function emitCheck(
+  id: string,
+  payload: { status: string; message?: string; systemLevel?: number },
+) {
+  act(() =>
+    native.listener?.({
+      payload: {
+        id,
+        microphoneLevel: 0.3,
+        systemLevel: 0.2,
+        message: "",
+        ...payload,
+      },
+    }),
+  );
+}
+
+/** Passes the signal checks of a setup whose service answers with this balance. */
+async function reachLastStep(
+  answer: () => Promise<ManagedAccount | null>,
+  managed = true,
+) {
+  const read = vi.spyOn(api, "managedAccount").mockImplementation(answer);
+  onTestFinished(() => read.mockRestore());
+  const finish = vi.fn();
+  render(
+    <AudioCheck
+      managed={managed}
+      microphoneOnly={false}
+      configureInput
+      onComplete={finish}
+    />,
+  );
+  await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: "Check signal" }));
+  emitCheck(CHECK_ONE, { status: "listening" });
+  fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "Continue" })),
+  );
+  emitCheck(CHECK_ONE, { status: "cancelled" });
+  return finish;
+}
+
+it("finishes setup without a transcription test when no meeting time is left", async () => {
+  const finish = await reachLastStep(async () => noTime);
+  expect(
+    screen.getByRole("heading", { name: "Check transcription later" }),
+  ).toHaveFocus();
+  expect(screen.getByText(/needs meeting time/)).toHaveTextContent(
+    "run it from General",
+  );
+  expect(
+    screen.getAllByRole("button").map((button) => button.textContent),
+  ).toEqual(["Finish setup", "Choose a different input"]);
+  expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Finish setup" }));
+  expect(finish).toHaveBeenCalledOnce();
+});
+
+it.each<[string, () => Promise<ManagedAccount | null>, boolean?]>([
+  ["meeting time is left", async () => withTime],
+  [
+    "a team seat has meeting time",
+    async () => ({
+      ...noTime,
+      organizationAllowance: {
+        totalMs: 36_000_000,
+        usedMs: 0,
+        reservedMs: 0,
+        totalBriefs: 20,
+        usedBriefs: 0,
+        reservedBriefs: 0,
+      },
+    }),
+  ],
+  ["the customer uses their own providers", async () => noTime, false],
+  [
+    "a payment settles during the signal checks",
+    vi.fn(async () => withTime).mockResolvedValueOnce(noTime),
+  ],
+  ["the service cannot be reached", () => Promise.reject(new Error("offline"))],
+  ["the balance is missing", async () => ({}) as ManagedAccount],
+  ["nobody is signed in", async () => null],
+  ["the balance is still loading", () => new Promise(() => {})],
+])(
+  "keeps the transcription test in setup when %s",
+  async (_, answer, managed) => {
+    await reachLastStep(answer, managed);
+    expect(
+      screen.getByRole("heading", { name: "Check transcription" }),
+    ).toHaveFocus();
+    expect(
+      screen.getByRole("button", { name: "Start transcription test" }),
+    ).toBeEnabled();
+  },
+);
+
+it("brings the transcription test back when the customer returns with a plan", async () => {
+  await reachLastStep(async () => noTime);
+  const answers: ((account: ManagedAccount) => void)[] = [];
+  vi.mocked(api.managedAccount).mockImplementation(
+    () => new Promise((resolve) => answers.push(resolve)),
+  );
+  screen.getByRole("button", { name: "Finish setup" }).focus();
+  fireEvent.focus(window);
+  fireEvent.focus(window);
+  await act(async () => answers[1](withTime));
+  // The first answer was asked for before the payment and arrives last.
+  await act(async () => answers[0](noTime));
+  expect(
+    screen.getByRole("heading", { name: "Check transcription" }),
+  ).toHaveFocus();
+  expect(
+    screen.getByRole("button", { name: "Start transcription test" }),
+  ).toBeEnabled();
+});
+
+it("leaves a transcription test on screen once it has started", async () => {
+  await reachLastStep(() => Promise.reject(new Error("offline")));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Start transcription test" }),
+  );
+  vi.mocked(api.managedAccount).mockResolvedValue(noTime);
+  await act(async () => fireEvent.focus(window));
+  expect(screen.getByRole("button", { name: "Stop check" })).toBeEnabled();
+});
+
+it.each([
+  "quota_exhausted: no meeting time remains; buy an hours pack to continue",
+  "quota_exhausted: no meeting time remains on your organization seat",
+  "transcription failed: quota_exhausted",
+])(
+  "explains missing meeting time instead of blaming permissions (%s)",
+  async (message) => {
+    window.__TAURI_INTERNALS__ = {};
+    onTestFinished(() => {
+      delete window.__TAURI_INTERNALS__;
+    });
+    const { rerender } = render(<AudioCheck managed microphoneOnly />);
+    await act(async () => {});
+    fireEvent.click(
+      screen.getByRole("button", { name: "Start transcription test" }),
+    );
+    emitCheck(CHECK_ONE, { status: "failed", message });
+    expect(screen.getByRole("status")).toHaveTextContent(
+      /needs meeting time, and none is left\. Check your balance in Account\.$/,
+    );
+    expect(screen.queryByText(/quit and reopen Savvy/)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Start transcription test" }),
+    ).toBeEnabled();
+    // Own providers have no meeting time that could run out.
+    rerender(<AudioCheck managed={false} microphoneOnly />);
+    expect(screen.getByRole("status")).toHaveTextContent(message);
+    expect(screen.getByText(/quit and reopen Savvy/)).toBeVisible();
+  },
+);

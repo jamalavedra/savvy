@@ -114,10 +114,12 @@ export class SavvyBackend extends Backend {
 // message per second of audio whose start and duration track the audio
 // received, as live interim results arrive.
 // "stall" stops answering, even close frames; "hang" never completes the
-// upgrade; "close" drops every open supplier socket.
+// upgrade; "refuse" answers it with 402; "close" drops every open supplier
+// socket.
 export class FakeDeepgram extends DurableObject {
   stall = false;
   hang = false;
+  refuse = false;
   closeCodes: number[] = [];
   connections = 0;
   forwarded = 0;
@@ -128,8 +130,9 @@ export class FakeDeepgram extends DurableObject {
     const action = new URL(request.url).pathname.slice(DEEPGRAM.length);
     if (action === "stall") this.stall = true;
     if (action === "hang") this.hang = true;
+    if (action === "refuse") this.refuse = true;
     if (action === "reset") {
-      this.stall = this.hang = false;
+      this.stall = this.hang = this.refuse = false;
       this.connections = this.forwarded = 0;
       this.requests = [];
       this.closeCodes = [];
@@ -151,6 +154,7 @@ export class FakeDeepgram extends DurableObject {
       query: url.search,
     });
     if (this.hang) await sleep(30_000);
+    if (this.refuse) return new Response("no credit", { status: 402 });
     const [client, server] = Object.values(new WebSocketPair());
     server!.accept({ allowHalfOpen: true });
     server!.binaryType = "arraybuffer";

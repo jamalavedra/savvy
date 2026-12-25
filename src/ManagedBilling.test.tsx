@@ -166,7 +166,7 @@ describe("desktop billing command boundary", () => {
       screen.queryByRole("button", { name: "Monthly plan" }),
     ).not.toBeInTheDocument();
     expect(
-      screen.queryByText(/Your last payment was not completed/),
+      screen.queryByRole("region", { name: "Payment not completed" }),
     ).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Try checkout again" }),
@@ -313,4 +313,74 @@ describe("desktop billing command boundary", () => {
       await screen.findByRole("button", { name: "Retry pending monthly plan" }),
     ).toBeEnabled();
   });
+
+  const now = Date.UTC(2027, 0, 15);
+  const day = 86_400_000;
+  const tomorrow = new Date(now + day).toLocaleDateString();
+  const yesterday = new Date(now - day).toLocaleDateString();
+  const settle = "Open Manage billing to settle the payment.";
+  it.each([
+    ["active", now + day, false, `Your monthly plan renews ${tomorrow}.`],
+    [
+      "active",
+      now - day,
+      false,
+      "Your monthly plan renews on a date not yet confirmed.",
+    ],
+    [
+      "active",
+      now + day,
+      true,
+      `Renewal canceled. Paid access ends ${tomorrow}.`,
+    ],
+    [
+      "canceled",
+      now - day,
+      false,
+      `Renewal canceled. Paid access ended ${yesterday}.`,
+    ],
+    [
+      "past_due",
+      now - day,
+      false,
+      `Payment overdue. Paid access ended ${yesterday}. ${settle}`,
+    ],
+    [
+      "unpaid",
+      now - day,
+      true,
+      `Payment failed, so your monthly plan is on hold. Renewal canceled. Paid access ended ${yesterday}. ${settle}`,
+    ],
+    ["trialing", null, false, "Your monthly plan is on trial."],
+    ["paused", null, false, "Your monthly plan is paused and does not renew."],
+    [
+      "incomplete",
+      null,
+      false,
+      `Your monthly plan has not started, because its first payment is not complete. ${settle}`,
+    ],
+    [
+      "incomplete_expired",
+      null,
+      false,
+      "Your monthly plan never started, because its first payment was not completed. You are not being charged.",
+    ],
+    ["unknown", null, false, "Open Manage billing to check your monthly plan."],
+  ])(
+    "says what a subscription with status %s means (paid through %s, canceled %s)",
+    async (status, paidThroughMs, cancelAtPeriodEnd, text) => {
+      window.__TAURI_INTERNALS__ = {};
+      vi.mocked(invoke).mockResolvedValue({
+        ...account,
+        nowMs: now,
+        paymentPending: false,
+        pendingPurchases: [],
+        subscription: { status, paidThroughMs, cancelAtPeriodEnd },
+      });
+      render(<ManagedAccount />);
+      expect(
+        await screen.findByText(`${text} Purchased packs remain available.`),
+      ).toBeVisible();
+    },
+  );
 });

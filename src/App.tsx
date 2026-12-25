@@ -3,6 +3,7 @@ import { moveListboxFocus } from "./lib/listbox";
 import { MeetingDetails } from "./MeetingDetails";
 import { transcriptionModels } from "./lib/transcriptionModels";
 import ConfirmDialog from "./ConfirmDialog";
+import FolderAlert from "./FolderAlert";
 import AudioCheck from "./AudioCheck";
 import MeetingReadiness from "./MeetingReadiness";
 import {
@@ -104,6 +105,7 @@ import {
   isWindows,
   defaultListeningShortcut,
   formatShortcut,
+  shortcutKey,
 } from "./lib/platform";
 import { requestPermissionDecision } from "./lib/permissions";
 import {
@@ -214,6 +216,8 @@ function App() {
   const [loadedPreparation, setPreparation] =
     useState<PreparationSnapshot | null>(null);
   const [preparationRevision, setPreparationRevision] = useState(0);
+  const [readingFolder, setReadingFolder] = useState(false);
+  const folderRead = useRef(0);
   const [meetingObjective, setMeetingObjective] = useState("");
   const [pendingRemoval, setPendingRemoval] = useState<
     { kind: "client"; client: ClientWorkspace } | { kind: "brief" } | null
@@ -275,12 +279,15 @@ function App() {
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
+  const [shortcutProblem, setShortcutProblem] = useState<string | null>(null);
   // null while the check is in flight, so onboarding never flashes on startup.
   const [onboarding, setOnboarding] = useState<"new" | "done" | null>(null);
   const [version, setVersion] = useState(appVersion);
   const [meeting, setMeeting] = useState(idleMeeting);
   const [meetingBusy, setMeetingBusy] = useState(false);
   const meetingRef = useRef(idleMeeting);
+  // Rust reports a failed request as an error and, in the same words, as an event.
+  const adviceErrors = useRef(new Set<string>());
   const dispatchMeeting = useCallback(
     (action: MeetingAction) => {
       const previous = meetingRef.current;
@@ -291,6 +298,18 @@ function App() {
       if (next.session && next.session.id !== previous.session?.id) {
         setError(null);
       }
+      const event = action.type === "event" ? action.event : null;
+      if (event?.type === "recommendationFailed" && event.message) {
+        adviceErrors.current.add(event.message);
+      } else if (event?.type === "recommendationCompleted") {
+        const failures = adviceErrors.current;
+        setError((current) =>
+          current &&
+          (failures.has(current) || current.startsWith("Advice is unavailable"))
+            ? null
+            : current,
+        );
+      }
       if (!overlayWindow && previous.session && !next.session) {
         setView("meetings");
       }
@@ -298,17 +317,22 @@ function App() {
     [overlayWindow],
   );
   const handleStartRequest = useEffectEvent(() => {
-    if (onboarding !== "done") {
-      // Tray and shortcut starts land here too; while setup is showing, surface
-      // it instead of starting a meeting underneath it.
-      if (window.__TAURI_INTERNALS__) {
-        const mainWindow = getCurrentWindow();
-        void mainWindow.show().then(() => mainWindow.setFocus());
-      }
+    if (onboarding === "done" && meeting.session) {
+      void endActiveMeeting();
       return;
     }
-    if (meeting.session) void endActiveMeeting();
-    else void startActiveMeeting();
+    // Tray and shortcut starts work while the window is hidden, and setup, the
+    // readiness check and the reason a meeting cannot start yet all show there.
+    if (window.__TAURI_INTERNALS__) {
+      const mainWindow = getCurrentWindow();
+      void mainWindow
+        .show()
+        .then(() => mainWindow.setFocus())
+        .catch((reason) =>
+          setError(reason instanceof Error ? reason.message : String(reason)),
+        );
+    }
+    if (onboarding === "done") startActiveMeeting();
   });
   useEffect(() => {
     if (!meeting.thinking) return;
@@ -344,6 +368,7 @@ function App() {
       .then(([status, settings]) => {
         setAppSettings(settings);
         setVersion(status.version);
+        setShortcutProblem(status.shortcutProblem ?? null);
         document.documentElement.dataset.platform = status.platform;
         if (!settings.onboardingCompleted) {
           setOnboarding("new");
@@ -367,7 +392,8 @@ function App() {
       : null;
 
   useEffect(() => {
-    if (clientRevision === null) return;
+    // The overlay shows no preparation, so only the main window scans documents.
+    if (overlayWindow || clientRevision === null) return;
     let cancelled = false;
     const read = ++preparationRead.current;
     getPreparationSnapshot(activeClientId)
@@ -383,8 +409,13 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeClientId, clientRevision, preparationRevision]);
+  }, [overlayWindow, activeClientId, clientRevision, preparationRevision]);
 
+  const refreshOnFocus = useEffectEvent(() => {
+    // Only the first read selects a client, so a focus repeats it until it works.
+    if (dashboard) void refreshDashboard();
+    else setDashboardAttempt((attempt) => attempt + 1);
+  });
   useEffect(() => {
     let cancelled = false;
     const read = ++dashboardRead.current;
@@ -401,7 +432,7 @@ function App() {
             reason instanceof Error ? reason.message : String(reason),
           );
       });
-    const refresh = () => void refreshDashboard();
+    const refresh = () => refreshOnFocus();
     if (!overlayWindow) window.addEventListener("focus", refresh);
     return () => {
       cancelled = true;
@@ -455,6 +486,10 @@ function App() {
           ),
           listen<string>("meeting://provider-error", (event) =>
             setError(event.payload),
+          ),
+          listen<{ sessionId: string; minutesLeft: number | null }>(
+            "meeting://time-left",
+            (event) => dispatchMeeting({ type: "timeLeft", ...event.payload }),
           ),
           listen<{ sessionId: string; message: string }>(
             "meeting://stream-recovered",
@@ -612,7 +647,10 @@ function App() {
           ? {
               ...current,
               clients: current.clients.map((client) =>
-                client.id === updated.id ? updated : client,
+                client.id === updated.id
+                  ? // A choice changes no file, so an open list need not be read again.
+                    { ...updated, lastIndexedAt: client.lastIndexedAt }
+                  : client,
               ),
             }
           : current,
@@ -629,8 +667,13 @@ function App() {
   async function prepareBrief(
     instructions = appSettings?.briefGenerationPrompt,
   ) {
-    if (!instructions || contextSelection || contextSelectionInFlight.current)
+    if (contextSelection || contextSelectionInFlight.current) return;
+    if (!instructions?.trim()) {
+      setError(
+        "The brief prompt is empty. Write one under Meeting options, then prepare the brief again.",
+      );
       return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -745,6 +788,22 @@ function App() {
     }
   }
 
+  function openBrief(briefId: string) {
+    setError(null);
+    void openBriefDocument(briefId).catch((reason) =>
+      setError(reason instanceof Error ? reason.message : String(reason)),
+    );
+  }
+
+  function openFolder(path: string) {
+    setError(null);
+    void revealPath(path).catch(() =>
+      setError(
+        `The folder is missing or cannot be opened: ${path}. Check that it was not moved and that its drive is connected.`,
+      ),
+    );
+  }
+
   async function replaceCurrentBrief() {
     const brief = preparation?.brief;
     if (!brief) return;
@@ -765,6 +824,24 @@ function App() {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
       setBusy(false);
+    }
+  }
+
+  /** The folder may have changed since it was last read, perhaps days ago. */
+  async function readClientFolder() {
+    const read = ++folderRead.current;
+    setReadingFolder(true);
+    try {
+      const { client } = await getPreparationSnapshot(activeClientId);
+      setPreparation((current) =>
+        current && current.client?.id === client?.id
+          ? { ...current, client }
+          : current,
+      );
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      if (read === folderRead.current) setReadingFolder(false);
     }
   }
 
@@ -800,15 +877,7 @@ function App() {
     } else {
       setReadinessBrief(selected ? { ...selected } : null);
       setReadinessOpen(true);
-    }
-    if (window.__TAURI_INTERNALS__) {
-      const mainWindow = getCurrentWindow();
-      void mainWindow
-        .show()
-        .then(() => mainWindow.setFocus())
-        .catch((reason) =>
-          setError(reason instanceof Error ? reason.message : String(reason)),
-        );
+      if (preparation.client) void readClientFolder();
     }
   }
 
@@ -905,7 +974,8 @@ function App() {
         meetingBrief?.documentContent,
         excludeSourcePaths,
         staleSourcePaths,
-        ...(funding ? ([funding] as const) : []),
+        funding,
+        meetingObjective.trim(),
       );
       dispatchMeeting({ type: liveCommandResult(), session });
       setReadinessOpen(false);
@@ -966,7 +1036,9 @@ function App() {
       await requestRecommendation(session.id);
     } catch (reason) {
       dispatchMeeting({ type: "recommendationRequestFailed" });
-      setError(reason instanceof Error ? reason.message : String(reason));
+      const message = reason instanceof Error ? reason.message : String(reason);
+      adviceErrors.current.add(message);
+      setError(message);
     }
   }
 
@@ -1009,6 +1081,7 @@ function App() {
           stopped={meeting.stopped}
           busy={meetingBusy}
           error={error}
+          onDismissError={() => setError(null)}
           style={appSettings?.overlayStyle ?? "live"}
           position={appSettings?.overlayPosition ?? "bottom"}
           showTranscript={appSettings?.showLiveTranscript ?? false}
@@ -1018,6 +1091,7 @@ function App() {
             appSettings?.guidanceFolder,
           )}
           thinking={meeting.thinking}
+          minutesLeft={meeting.minutesLeft}
         />
       )
     );
@@ -1143,13 +1217,7 @@ function App() {
                 brief={reviewedBrief}
                 clientName={activeClient?.name ?? "General meeting"}
                 busy={busy}
-                onOpen={() =>
-                  void openBriefDocument(reviewedBrief.id).catch((reason) =>
-                    setError(
-                      reason instanceof Error ? reason.message : String(reason),
-                    ),
-                  )
-                }
+                onOpen={() => openBrief(reviewedBrief.id)}
                 onRefresh={() => void refreshCurrentBrief()}
                 onEdit={() => {
                   setReviewBriefId(null);
@@ -1171,6 +1239,15 @@ function App() {
             <MeetingReadiness
               settings={appSettings}
               clientName={activeClient?.name ?? "General meeting"}
+              folder={
+                preparation?.client
+                  ? {
+                      client: preparation.client,
+                      reading: readingFolder,
+                      onRead: () => void readClientFolder(),
+                    }
+                  : undefined
+              }
               busy={busy || meetingBusy}
               onBack={() => {
                 setReadinessOpen(false);
@@ -1206,11 +1283,16 @@ function App() {
                 onAddClient={addClient}
                 sourcesOpen={sourcesOpen}
                 onToggleSources={() => setSourcesOpen((open) => !open)}
+                onOpenFolder={openFolder}
                 onRemoveClient={(client) => {
                   setError(null);
                   setPendingRemoval({ kind: "client", client });
                 }}
                 onSelectionChange={saveContextSelection}
+                onRetryFolder={() => {
+                  setPreparation(null);
+                  setPreparationRevision((value) => value + 1);
+                }}
                 sourceRefreshes={sourceRefreshes}
                 onClientChange={(updated) => {
                   setDashboard((current) =>
@@ -1248,7 +1330,7 @@ function App() {
                 onPrepareBrief={prepareBrief}
                 onImportBrief={importCurrentBrief}
                 onReplaceBrief={replaceCurrentBrief}
-                onOpenBrief={(briefId) => void openBriefDocument(briefId)}
+                onOpenBrief={openBrief}
                 onReviewBrief={() =>
                   setReviewBriefId(preparation?.brief?.id ?? null)
                 }
@@ -1260,7 +1342,9 @@ function App() {
                 onStartMeeting={startActiveMeeting}
                 busy={busy || Boolean(contextSelection)}
                 shortcut={
-                  appSettings?.startListeningShortcut ?? "Command+Shift+M"
+                  shortcutProblem
+                    ? null
+                    : (appSettings?.startListeningShortcut ?? "Command+Shift+M")
                 }
                 guidanceFolder={appSettings?.guidanceFolder ?? null}
                 settingsBusy={settingsBusy}
@@ -1280,7 +1364,10 @@ function App() {
               version={version}
               saving={settingsBusy}
               fundingBusy={busy || !!briefProgress || !!meeting.session}
+              onOpenFolder={openFolder}
               onSave={saveAppSettings}
+              shortcutProblem={shortcutProblem}
+              onShortcutProblem={setShortcutProblem}
             />
           )}
         </div>
@@ -1380,8 +1467,10 @@ function PrepareView({
   onAddClient,
   sourcesOpen,
   onToggleSources,
+  onOpenFolder,
   onRemoveClient,
   onSelectionChange,
+  onRetryFolder,
   sourceRefreshes,
   onClientChange,
   objective,
@@ -1412,11 +1501,13 @@ function PrepareView({
   onAddClient: () => void;
   sourcesOpen: boolean;
   onToggleSources: () => void;
+  onOpenFolder: (path: string) => void;
   onRemoveClient: (client: ClientWorkspace) => void;
   onSelectionChange: (
     clientId: string,
     excludedPaths: string[],
   ) => Promise<void>;
+  onRetryFolder: () => void;
   sourceRefreshes: SourceRefresh[];
   onClientChange: (client: ClientWorkspace) => void;
   objective: string;
@@ -1435,7 +1526,7 @@ function PrepareView({
   onRemoveBrief: () => void;
   onStartMeeting: () => void;
   busy: boolean;
-  shortcut: string;
+  shortcut: string | null;
   guidanceFolder: string | null;
   settingsBusy: boolean;
   onSaveSettings: (patch: Partial<AppSettings>) => Promise<boolean>;
@@ -1480,7 +1571,8 @@ function PrepareView({
           <div className="prepare-card-header">
             <MeetingContextSelector
               clients={dashboard.clients}
-              selectedClient={activeClient}
+              // The scan's copy leaves out choices for files that are gone.
+              selectedClient={preparation?.client ?? activeClient}
               disabled={busy}
               onSelect={onSelectClient}
               onAddClient={onAddClient}
@@ -1502,10 +1594,18 @@ function PrepareView({
               </Button>
             )}
           </div>
+          {/* The dashboard's copy of the client is older than the scan that just ran. */}
+          {preparation?.client && (
+            <FolderAlert
+              client={preparation.client}
+              disabled={busy || settingsBusy}
+              onRetry={onRetryFolder}
+            />
+          )}
           {activeClient && documentsOpen && (
             <div id="client-documents-panel" className="prepare-card-body">
               <ClientDocumentList
-                key={`${activeClient.id}:${activeClient.lastIndexedAt ?? ""}`}
+                key={activeClient.id}
                 client={activeClient}
                 disabled={busy || settingsBusy}
                 onSelectionChange={onSelectionChange}
@@ -1515,7 +1615,7 @@ function PrepareView({
                   variant="secondary"
 
                   disabled={busy || settingsBusy}
-                  onClick={() => void revealPath(activeClient.folderPath)}
+                  onClick={() => onOpenFolder(activeClient.folderPath)}
                 >
                   <FolderOpen /> Open client folder
                 </Button>
@@ -1616,6 +1716,7 @@ function PrepareView({
               <GuidanceFolderSetting
                 path={guidanceFolder}
                 disabled={busy || settingsBusy}
+                onOpen={onOpenFolder}
                 onSave={onSaveSettings}
               />
             </div>
@@ -1653,7 +1754,11 @@ function PrepareView({
 
           onClick={onStartMeeting}
           disabled={busy || settingsBusy || !preparation}
-          title={`Check readiness (${formatShortcut(shortcut)})`}
+          title={
+            shortcut
+              ? `Check readiness (${formatShortcut(shortcut)})`
+              : undefined
+          }
         >
           Check readiness
         </Button>
@@ -1700,10 +1805,14 @@ function PrepareView({
             <SettingSelect
               title="Conversation language"
               detail={`Used for transcripts and recommendations via ${
-                transcriptionProviders.find(
-                  ({ value }) => value === transcriptionProvider,
-                )?.label ?? transcriptionProvider
-              } ${selectedTranscriptionModel.label}.`}
+                provider === "managed"
+                  ? "Deepgram Nova-3"
+                  : `${
+                      transcriptionProviders.find(
+                        ({ value }) => value === transcriptionProvider,
+                      )?.label ?? transcriptionProvider
+                    } ${selectedTranscriptionModel.label}`
+              }.`}
               value={transcriptionLanguage}
               options={meetingLanguageOptions}
               disabled={busy || settingsBusy}
@@ -1977,9 +2086,11 @@ function ClientDocumentList({
     return () => {
       cancelled = true;
     };
-  }, [client.id, loadAttempt]);
+    // A folder that was indexed again may hold other files.
+  }, [client.id, client.lastIndexedAt, loadAttempt]);
 
   async function applySelection(next: ClientDocument[]) {
+    if (disabled) return;
     const excluded = next
       .filter((document) => document.kind !== null && !document.included)
       .map((document) => document.relativePath);
@@ -2074,7 +2185,9 @@ function ClientDocumentList({
                     type="checkbox"
                     aria-label={`${group.label} folder`}
                     checked={allIncluded}
-                    disabled={disabled || groupSupported.length === 0}
+                    // A choice being saved must not take the keyboard focus away.
+                    aria-disabled={disabled}
+                    disabled={groupSupported.length === 0}
                     ref={(element) => {
                       if (element) {
                         element.indeterminate =
@@ -2124,7 +2237,8 @@ function ClientDocumentList({
                         <Input
                           type="checkbox"
                           checked={document.included}
-                          disabled={disabled || unsupported}
+                          aria-disabled={disabled}
+                          disabled={unsupported}
                           onChange={(event) =>
                             void applySelection(
                               documents.map((item) =>
@@ -2136,7 +2250,7 @@ function ClientDocumentList({
                           }
                         />
                         <span className="document-name">
-                          {document.relativePath.split("/").pop()}
+                          {document.relativePath.split(/[\\/]/).pop()}
                         </span>
                         <span className="document-kind">
                           {document.kind
@@ -2159,7 +2273,7 @@ function ClientDocumentList({
 function groupDocuments(documents: ClientDocument[], rootLabel: string) {
   const groups = new Map<string, ClientDocument[]>();
   for (const document of documents) {
-    const slash = document.relativePath.indexOf("/");
+    const slash = document.relativePath.search(/[\\/]/);
     const key = slash === -1 ? "" : document.relativePath.slice(0, slash);
     groups.set(key, [...(groups.get(key) ?? []), document]);
   }
@@ -2276,7 +2390,7 @@ function BriefEmptyState({
       </div>
       <div className="brief-empty-actions">
         <Button variant="primary" disabled={busy} onClick={onGenerate}>
-          <Sparkles /> {busy ? "Generating…" : `Generate with ${providerName}`}
+          <Sparkles /> Generate with {providerName}
         </Button>
         <Button variant="secondary" disabled={busy} onClick={onImport}>
           Choose Markdown file
@@ -2613,15 +2727,23 @@ function RecommendationPreview({
 }) {
   const createdAt = recommendation?.createdAt;
   const expiresAt = recommendation?.expiresAt;
-  const lifetimeStyle = useMemo(
-    () =>
-      createdAt && expiresAt && autoDismiss
-        ? ({
-            "--recommendation-lifetime": `${Math.min(MAX_RECOMMENDATION_DISPLAY_MS, Math.max(MIN_RECOMMENDATION_DISPLAY_MS, Date.parse(expiresAt) - Date.parse(createdAt)))}ms`,
-          } as CSSProperties)
-        : undefined,
-    [autoDismiss, createdAt, expiresAt],
-  );
+  const lifetime =
+    createdAt && expiresAt && autoDismiss
+      ? Math.min(
+          MAX_RECOMMENDATION_DISPLAY_MS,
+          Math.max(
+            MIN_RECOMMENDATION_DISPLAY_MS,
+            Date.parse(expiresAt) - Date.parse(createdAt),
+          ),
+        )
+      : null;
+  const expire = useEffectEvent(() => onDismiss?.());
+  // CSS only draws the countdown: with reduced motion, every animation ends at once.
+  useEffect(() => {
+    if (lifetime === null) return;
+    const timer = window.setTimeout(() => expire(), lifetime);
+    return () => window.clearTimeout(timer);
+  }, [lifetime]);
   return (
     <section className="recommendation-card">
       <div className="recommendation-top">
@@ -2636,8 +2758,13 @@ function RecommendationPreview({
             className={`recommendation-dismiss ${autoDismiss ? "auto-dismiss" : ""}`}
             type="button"
             onClick={autoDismiss ? onKeep : onDismiss}
-            onAnimationEnd={autoDismiss ? onDismiss : undefined}
-            style={lifetimeStyle}
+            style={
+              lifetime === null
+                ? undefined
+                : ({
+                    "--recommendation-lifetime": `${lifetime}ms`,
+                  } as CSSProperties)
+            }
             aria-label={
               autoDismiss
                 ? "Keep recommendation open"
@@ -2700,11 +2827,13 @@ export function MeetingOverlay({
   onStop,
   busy,
   error,
+  onDismissError,
   style,
   position,
   showTranscript,
   thinking,
   hasNotes,
+  minutesLeft = null,
 }: {
   session: MeetingSession | null;
   stopped?: boolean;
@@ -2715,11 +2844,13 @@ export function MeetingOverlay({
   onStop: () => void;
   busy: boolean;
   error: string | null;
+  onDismissError?: () => void;
   style: AppSettings["overlayStyle"];
   position: AppSettings["overlayPosition"];
   showTranscript: boolean;
   thinking: ThinkingDisplay;
   hasNotes: boolean;
+  minutesLeft?: number | null;
 }) {
   const [elapsed, setElapsed] = useState(0);
   const [audioLevel, setAudioLevel] = useState(0);
@@ -2770,7 +2901,7 @@ export function MeetingOverlay({
   }, [expanded]);
 
   useEffect(() => {
-    if (!session) return;
+    if (!session || stopped) return;
     const update = () => {
       const timestamp = Date.now();
       setElapsed(
@@ -2783,7 +2914,7 @@ export function MeetingOverlay({
     update();
     const timer = window.setInterval(update, 1_000);
     return () => window.clearInterval(timer);
-  }, [session]);
+  }, [session, stopped]);
 
   useEffect(() => {
     if (!sessionId || paused) return;
@@ -2920,7 +3051,19 @@ export function MeetingOverlay({
               </div>
             )}
             {displayedError && (
-              <Alert className="overlay-error">{displayedError}</Alert>
+              <Alert className="overlay-error">
+                <span>{displayedError}</span>
+                {error && (
+                  <Button
+                    variant="plain"
+                    aria-label="Dismiss alert"
+                    title="Dismiss"
+                    onClick={onDismissError}
+                  >
+                    <X />
+                  </Button>
+                )}
+              </Alert>
             )}
           </div>
         </div>
@@ -2943,6 +3086,12 @@ export function MeetingOverlay({
                   : paused
                     ? "Savvy is muted"
                     : "Savvy is listening"}
+              {mascot.state === "listening" && minutesLeft !== null && (
+                <>
+                  <span className="time-left-dot"> · </span>
+                  {minutesLeft} min left
+                </>
+              )}
             </span>
           </span>
           {lastTurn && (
@@ -3446,25 +3595,47 @@ function languageOptions(
   );
 }
 
+/** The listed devices, and the saved one when it is not among them. */
+function deviceOptions(devices: AudioDevice[], saved: string | null) {
+  const options = devices.map((device) => ({
+    value: device.isDefault ? "" : device.name,
+    label: device.name,
+  }));
+  if (!devices.length) options.push({ value: "", label: "System default" });
+  if (saved && !devices.some((device) => device.name === saved))
+    options.push({
+      value: saved,
+      label: devices.length ? `${saved} (disconnected)` : saved,
+    });
+  return options;
+}
+
 function SettingsView({
   section,
   settings,
   version,
   saving,
   fundingBusy,
+  onOpenFolder,
   onSave,
+  shortcutProblem,
+  onShortcutProblem,
 }: {
   section: View;
   settings: AppSettings | null;
   version: string;
   saving: boolean;
   fundingBusy: boolean;
+  onOpenFolder: (path: string) => void;
   onSave: (patch: Partial<AppSettings>) => Promise<boolean>;
+  shortcutProblem: string | null;
+  onShortcutProblem: (problem: string | null) => void;
 }) {
   const [configureProviders, setConfigureProviders] = useState(false);
   const [confirmSwitch, setConfirmSwitch] = useState(false);
   const [inputs, setInputs] = useState<AudioDevice[]>([]);
   const [outputs, setOutputs] = useState<AudioDevice[]>([]);
+  const [devicesError, setDevicesError] = useState<string | null>(null);
   const [paths, setPaths] = useState<AppPaths | null>(null);
   const [keyStatus, setKeyStatus] = useState<TranscriptionKeyStatus | null>(
     null,
@@ -3477,13 +3648,22 @@ function SettingsView({
   useEffect(() => {
     if (section !== "general") return;
     let cancelled = false;
-    Promise.all([getInputDevices(), getOutputDevices()])
-      .then(([nextInputs, nextOutputs]) => {
+    // One list that cannot be read must not empty the other.
+    void Promise.allSettled([getInputDevices(), getOutputDevices()]).then(
+      ([microphones, players]) => {
         if (cancelled) return;
-        setInputs(nextInputs);
-        setOutputs(nextOutputs);
-      })
-      .catch(() => undefined);
+        const failed: string[] = [];
+        if (microphones.status === "fulfilled") setInputs(microphones.value);
+        else failed.push(`microphones (${microphones.reason})`);
+        if (players.status === "fulfilled") setOutputs(players.value);
+        else failed.push(`output devices (${players.reason})`);
+        setDevicesError(
+          failed.length
+            ? `Could not list your ${failed.join(" and ")}. Leave this page and come back to try again.`
+            : null,
+        );
+      },
+    );
     return () => {
       cancelled = true;
     };
@@ -3550,8 +3730,12 @@ function SettingsView({
               value={settings.startListeningShortcut}
               disabled={saving}
               onChange={(value) => onSave({ startListeningShortcut: value })}
+              onProblem={onShortcutProblem}
             />
           </PreferenceRow>
+          {shortcutProblem && (
+            <Alert className="settings-error">{shortcutProblem}</Alert>
+          )}
         </SettingsGroup>
         <AudioCheck
           key={JSON.stringify([
@@ -3568,6 +3752,9 @@ function SettingsView({
           microphoneOnly={settings.microphoneOnly}
         />
         <SettingsGroup title="Sound">
+          {devicesError && (
+            <Alert className="settings-error">{devicesError}</Alert>
+          )}
           <ToggleSetting
             title="Microphone only"
             detail="Hear your microphone without capturing system audio. Change between meetings."
@@ -3580,10 +3767,7 @@ function SettingsView({
             detail="Uses the system default if your preferred microphone is disconnected."
             value={settings.selectedMicrophone ?? ""}
             disabled={saving}
-            options={inputs.map((device) => ({
-              value: device.isDefault ? "" : device.name,
-              label: device.name,
-            }))}
+            options={deviceOptions(inputs, settings.selectedMicrophone)}
             onChange={(value) =>
               onSave({
                 selectedMicrophone: value || null,
@@ -3618,10 +3802,10 @@ function SettingsView({
               detail="Choose the playback device your meeting app uses. Stop the meeting before changing it."
               value={settings.selectedSystemOutputDevice ?? ""}
               disabled={saving}
-              options={outputs.map((device) => ({
-                value: device.isDefault ? "" : device.name,
-                label: device.name,
-              }))}
+              options={deviceOptions(
+                outputs,
+                settings.selectedSystemOutputDevice,
+              )}
               onChange={(value) =>
                 onSave({ selectedSystemOutputDevice: value || null })
               }
@@ -3639,10 +3823,7 @@ function SettingsView({
             detail="Select the output device for listening cues."
             value={settings.selectedOutputDevice ?? ""}
             disabled={saving || !settings.audioFeedback}
-            options={outputs.map((device) => ({
-              value: device.isDefault ? "" : device.name,
-              label: device.name,
-            }))}
+            options={deviceOptions(outputs, settings.selectedOutputDevice)}
             onChange={(value) =>
               onSave({ selectedOutputDevice: value || null })
             }
@@ -3652,22 +3833,12 @@ function SettingsView({
             detail="Adjust the volume of audio feedback sounds."
             disabled={!settings.audioFeedback}
           >
-            <label className="volume-control">
-              <Slider
-                min={0}
-                max={1}
-                step="0.05"
-                value={settings.audioFeedbackVolume}
-                disabled={saving || !settings.audioFeedback}
-                onChange={(event) =>
-                  onSave({
-                    audioFeedbackVolume: Number(event.target.value),
-                  })
-                }
-                aria-label="Volume"
-              />
-              <span>{Math.round(settings.audioFeedbackVolume * 100)}%</span>
-            </label>
+            <VolumeSlider
+              volume={settings.audioFeedbackVolume}
+              disabled={!settings.audioFeedback}
+              saving={saving}
+              onSave={(audioFeedbackVolume) => onSave({ audioFeedbackVolume })}
+            />
           </PreferenceRow>
         </SettingsGroup>
       </div>
@@ -4098,12 +4269,14 @@ function SettingsView({
           detail="Location where Savvy stores its data."
           path={paths?.appDataDirectory ?? "Loading…"}
           disabled={!paths}
+          onOpen={onOpenFolder}
         />
         <DirectorySetting
           title="Log Directory"
           detail="Location where Savvy stores its log files."
           path={paths?.logDirectory ?? "Loading…"}
           disabled={!paths}
+          onOpen={onOpenFolder}
         />
       </SettingsGroup>
     </div>
@@ -4137,11 +4310,13 @@ function DirectorySetting({
   detail,
   path,
   disabled,
+  onOpen,
 }: {
   title: string;
   detail: string;
   path: string;
   disabled: boolean;
+  onOpen: (path: string) => void;
 }) {
   return (
     <div
@@ -4157,7 +4332,7 @@ function DirectorySetting({
           variant="plain"
           type="button"
           disabled={disabled}
-          onClick={() => void revealPath(path)}
+          onClick={() => onOpen(path)}
         >
           Open
         </Button>
@@ -4169,10 +4344,12 @@ function DirectorySetting({
 function GuidanceFolderSetting({
   path,
   disabled,
+  onOpen,
   onSave,
 }: {
   path: string | null;
   disabled: boolean;
+  onOpen: (path: string) => void;
   onSave: (patch: Partial<AppSettings>) => Promise<boolean>;
 }) {
   const name = path?.split(/[\\/]/).pop() ?? null;
@@ -4187,8 +4364,8 @@ function GuidanceFolderSetting({
           type="button"
           className="folder-row-path"
           disabled={disabled}
-          title={`${path} — Reveal in Finder`}
-          onClick={() => void revealPath(path)}
+          title={`${path} — Reveal in ${isWindows() ? "File Explorer" : "Finder"}`}
+          onClick={() => onOpen(path)}
         >
           <strong>{name}</strong>
           <small>{abbreviatePath(path)}</small>
@@ -4386,14 +4563,63 @@ function ToggleSetting({
   );
 }
 
+/**
+ * Moves at once and saves when it rests. Each save writes the settings file, and
+ * switching the slider off for that would end a drag and drop the keyboard focus.
+ */
+function VolumeSlider({
+  volume,
+  disabled,
+  saving,
+  onSave,
+}: {
+  volume: number;
+  disabled: boolean;
+  saving: boolean;
+  onSave: (volume: number) => Promise<boolean>;
+}) {
+  const [moved, setMoved] = useState<number | null>(null);
+  const shown = moved ?? volume;
+  const save = useEffectEvent(() => {
+    // A second save would start from settings that the first one is replacing.
+    if (moved === null || saving) return;
+    void onSave(moved).then(() =>
+      setMoved((current) => (current === moved ? null : current)),
+    );
+  });
+  useEffect(() => {
+    if (moved === null || saving) return;
+    const timer = window.setTimeout(() => save(), 400);
+    return () => window.clearTimeout(timer);
+  }, [moved, saving]);
+  useEffect(() => () => save(), []);
+
+  return (
+    <label className="volume-control">
+      <Slider
+        min={0}
+        max={1}
+        step="0.05"
+        value={shown}
+        disabled={disabled}
+        onChange={(event) => setMoved(Number(event.target.value))}
+        aria-label="Volume"
+      />
+      <span>{Math.round(shown * 100)}%</span>
+    </label>
+  );
+}
+
 function ShortcutEditor({
   value,
   disabled,
   onChange,
+  onProblem,
 }: {
   value: string;
   disabled: boolean;
   onChange: (value: string) => Promise<boolean>;
+  onProblem: (problem: string | null) => void;
 }) {
   const [recording, setRecording] = useState(false);
   const controlRef = useRef<HTMLSpanElement>(null);
@@ -4403,11 +4629,21 @@ function ShortcutEditor({
 
   const mounted = useRef(false);
   const suspended = useRef(false);
+  const reportProblem = useCallback(
+    (reason: unknown) =>
+      onProblem(reason instanceof Error ? reason.message : String(reason)),
+    [onProblem],
+  );
+  const activate = useCallback(
+    () =>
+      setShortcutRecording(false).then(() => onProblem(null), reportProblem),
+    [onProblem, reportProblem],
+  );
   const restore = useCallback(() => {
     if (!suspended.current) return;
     suspended.current = false;
-    void setShortcutRecording(false).catch(() => undefined);
-  }, []);
+    void activate();
+  }, [activate]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -4416,7 +4652,8 @@ function ShortcutEditor({
     };
   }, [restore]);
 
-  useEffect(() => {
+  // Listens before "Press keys…" is on screen, so a quick press is not lost.
+  useLayoutEffect(() => {
     if (!recording) return;
 
     function resetCapture() {
@@ -4444,11 +4681,7 @@ function ShortcutEditor({
         event.ctrlKey ? "Control" : "",
         event.altKey ? (isWindows() ? "Alt" : "Option") : "",
         event.shiftKey ? "Shift" : "",
-        event.key === " "
-          ? "Space"
-          : event.key.length === 1
-            ? event.key.toUpperCase()
-            : event.key,
+        shortcutKey(event),
       ]
         .filter(Boolean)
         .join("+");
@@ -4494,7 +4727,7 @@ function ShortcutEditor({
               if (mounted.current) setRecording(true);
               else restore();
             })
-            .catch(() => undefined);
+            .catch(reportProblem);
         }}
       >
         {recording ? "Press keys…" : formatShortcut(value)}
@@ -4506,7 +4739,7 @@ function ShortcutEditor({
         title="Reset shortcut"
         aria-label="Reset shortcut"
         disabled={disabled || recording}
-        onClick={() => void onChange(defaultListeningShortcut())}
+        onClick={() => void onChange(defaultListeningShortcut()).then(activate)}
       >
         <RotateCcw width={13} height={13} />
       </Button>

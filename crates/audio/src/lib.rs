@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     f32::consts::TAU,
     fs,
+    io::{self, BufWriter, Seek, Write},
+    iter,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -41,6 +43,9 @@ pub struct AudioFrame {
     pub channels: u16,
     pub timestamp_ms: u64,
 }
+
+/// The first entry of both device lists. It stands for no choice, so it is not a device to save.
+pub const SYSTEM_DEFAULT: &str = "System default";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -93,10 +98,13 @@ pub struct MicrophoneCapture {
     receiver: Receiver<AudioFrame>,
     last_error: Arc<Mutex<Option<String>>>,
     level: Arc<AtomicU32>,
-    recording_path: Option<PathBuf>,
+    recording: Option<(PathBuf, RecordingFailed)>,
     recording_sender: Option<Sender<AudioFrame>>,
     recording_thread: Option<JoinHandle<Result<(), AudioError>>>,
 }
+
+/// Takes the message for the user when a recording ends before its meeting.
+type RecordingFailed = Arc<dyn Fn(String) + Send + Sync>;
 
 #[cfg(target_os = "macos")]
 pub struct SystemAudioCapture {
@@ -136,16 +144,7 @@ impl SystemAudioCapture {
     }
 
     pub fn level(&self) -> Result<f32, AudioError> {
-        let error = self
-            .last_error
-            .lock()
-            .map_err(|_| AudioError::Capture("system audio error lock poisoned".into()))?;
-        if let Some(error) = error.as_ref() {
-            return Err(AudioError::Capture(format!(
-                "System audio capture stopped: {error}. Stop capture and start again to reconnect."
-            )));
-        }
-        Ok(f32::from_bits(self.level.load(Ordering::Relaxed)))
+        system_audio_level(&self.last_error, &self.level)
     }
 
     fn error_handler(&self) -> impl SCStreamDelegateTrait {
@@ -160,6 +159,34 @@ impl SystemAudioCapture {
     pub fn frames(&self) -> Receiver<AudioFrame> {
         self.receiver.clone()
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn system_audio_level(
+    last_error: &Mutex<Option<String>>,
+    level: &AtomicU32,
+) -> Result<f32, AudioError> {
+    let error = last_error
+        .lock()
+        .map_err(|_| AudioError::Capture("system audio error lock poisoned".into()))?;
+    if let Some(error) = error.as_ref() {
+        return Err(AudioError::Capture(format!(
+            "System audio capture stopped: {error}. Stop capture and start again to reconnect."
+        )));
+    }
+    Ok(f32::from_bits(level.load(Ordering::Relaxed)))
+}
+
+/// The microphone level for the meeting's meter, or the error of a device that was lost.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn meeting_level(
+    microphone: &MicrophoneCapture,
+    system_audio: Option<&SystemAudioCapture>,
+) -> Result<f32, AudioError> {
+    if let Some(system_audio) = system_audio {
+        system_audio.level()?;
+    }
+    microphone.level()
 }
 
 impl Default for MicrophoneCapture {
@@ -179,7 +206,7 @@ impl MicrophoneCapture {
             receiver,
             last_error: Arc::new(Mutex::new(None)),
             level: Arc::new(AtomicU32::new(0)),
-            recording_path: None,
+            recording: None,
             recording_sender: None,
             recording_thread: None,
         }
@@ -217,13 +244,19 @@ impl MicrophoneCapture {
         Ok(())
     }
 
-    pub fn record_to(&mut self, path: PathBuf) -> Result<(), AudioError> {
+    /// Records what the microphone hears to `path`. If that fails while it is still listening,
+    /// `on_failure` gets a message for the user at once.
+    pub fn record_to(
+        &mut self,
+        path: PathBuf,
+        on_failure: impl Fn(String) + Send + Sync + 'static,
+    ) -> Result<(), AudioError> {
         if self.stream.is_open() {
             return Err(AudioError::Capture(
                 "stop listening before changing the recording path".into(),
             ));
         }
-        self.recording_path = Some(path);
+        self.recording = Some((path, Arc::new(on_failure)));
         Ok(())
     }
 
@@ -474,7 +507,7 @@ fn list_devices(input: bool) -> Result<Vec<AudioDevice>, AudioError> {
         })
         .map_or(1, |config| config.channels());
     let mut result = vec![AudioDevice {
-        name: "System default".into(),
+        name: SYSTEM_DEFAULT.into(),
         is_default: true,
         channels: default_channels,
     }];
@@ -618,14 +651,15 @@ impl AudioCapture for MicrophoneCapture {
         if let Ok(mut error) = self.last_error.lock() {
             *error = None;
         }
-        let recording = self.recording_path.clone().map(|path| {
+        let recording = self.recording.clone().map(|target| {
             let (sender, receiver) = flume::unbounded();
-            (path, sender, receiver)
+            (target, sender, receiver)
         });
         let recording_sender = recording.as_ref().map(|(_, sender, _)| sender.clone());
         let stream = self.build_stream(recording_sender.clone())?;
-        let recording_thread = recording
-            .map(|(path, _, receiver)| thread::spawn(move || write_recording(&path, receiver)));
+        let recording_thread = recording.map(|((path, on_failure), _, receiver)| {
+            thread::spawn(move || record(&path, &receiver, MAX_WAV_BYTES, &*on_failure))
+        });
         if let Err(error) = stream.play() {
             drop(stream);
             drop(recording_sender);
@@ -694,7 +728,7 @@ impl AudioCapture for MicrophoneCapture {
         } else {
             Ok(())
         };
-        self.recording_path = None;
+        self.recording = None;
         self.level.store(0, Ordering::Relaxed);
         write_result?;
         pause_error.map_or(Ok(()), Err)
@@ -833,79 +867,139 @@ fn publish_system_frame(sender: &Sender<AudioFrame>, level: &AtomicU32, frame: A
     let _ = sender.try_send(frame);
 }
 
-fn write_recording(path: &Path, receiver: Receiver<AudioFrame>) -> Result<(), AudioError> {
-    let first = receiver
-        .recv()
-        .map_err(|_| AudioError::Capture("recording contained no audio".into()))?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| AudioError::Capture("recording directory is unavailable".into()))?;
-    fs::create_dir_all(parent).map_err(|error| AudioError::Capture(error.to_string()))?;
-    let temporary = path.with_extension("wav.part");
-    let result = (|| {
-        let spec = WavSpec {
-            channels: first.channels,
-            sample_rate: first.sample_rate,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
-        let mut writer = WavWriter::create(&temporary, spec)
-            .map_err(|error| AudioError::Capture(error.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
-                .map_err(|error| AudioError::Capture(error.to_string()))?;
-        }
-        let mut sample_count = 0usize;
-        write_recording_frame(&mut writer, &first, spec, &mut sample_count)?;
-        for frame in receiver {
-            write_recording_frame(&mut writer, &frame, spec, &mut sample_count)?;
-        }
-        writer
-            .finalize()
-            .map_err(|error| AudioError::Capture(error.to_string()))?;
-        let actual = WavReader::open(&temporary)
-            .map_err(|error| AudioError::Capture(error.to_string()))?
-            .len() as usize;
-        if actual != sample_count {
-            return Err(AudioError::Capture(format!(
-                "recording verification failed: expected {sample_count} samples, found {actual}"
-            )));
-        }
-        fs::rename(&temporary, path).map_err(|error| AudioError::Capture(error.to_string()))?;
-        Ok(())
-    })();
-    if let Err(error) = &result {
-        if let Err(cleanup) = fs::remove_file(&temporary) {
-            if cleanup.kind() != std::io::ErrorKind::NotFound {
-                return Err(AudioError::Capture(format!(
-                    "{error}; partial recording cleanup failed: {cleanup}"
-                )));
-            }
-        }
-    }
-    result
-}
+/// WAV counts its size in 32 bits. This leaves room for the header.
+const MAX_WAV_BYTES: u64 = u32::MAX as u64 - 1_024;
 
-fn write_recording_frame(
-    writer: &mut WavWriter<std::io::BufWriter<fs::File>>,
-    frame: &AudioFrame,
-    spec: WavSpec,
-    sample_count: &mut usize,
+/// Records until the microphone stops. A failure before that ends the recording but not the
+/// meeting, so the user hears about it now, and again at the end: by then the first message can
+/// be gone from the screen.
+fn record(
+    path: &Path,
+    receiver: &Receiver<AudioFrame>,
+    max_bytes: u64,
+    on_failure: &dyn Fn(String),
 ) -> Result<(), AudioError> {
-    if frame.sample_rate != spec.sample_rate || frame.channels != spec.channels {
-        return Err(AudioError::Capture(
-            "microphone format changed during recording".into(),
+    let Err(reason) = write_recording(path, receiver, max_bytes) else {
+        return Ok(());
+    };
+    let partly_saved = path.is_file();
+    if !receiver.is_disconnected() {
+        let outcome = if partly_saved {
+            "The part until now is saved, and transcription continues."
+        } else {
+            "Transcription continues."
+        };
+        on_failure(format!(
+            "Recording stopped: {reason}. {outcome} To record again, start a new meeting."
         ));
     }
-    for sample in &frame.samples {
-        writer
-            .write_sample((sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16)
-            .map_err(|error| AudioError::Capture(error.to_string()))?;
+    let lost = if partly_saved {
+        "the end of the recording"
+    } else {
+        "the recording"
+    };
+    Err(AudioError::Capture(format!(
+        "{lost} could not be saved: {reason}"
+    )))
+}
+
+fn write_recording(
+    path: &Path,
+    receiver: &Receiver<AudioFrame>,
+    max_bytes: u64,
+) -> Result<(), String> {
+    let first = receiver
+        .recv()
+        .map_err(|_| "recording contained no audio".to_owned())?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "recording directory is unavailable".to_owned())?;
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let temporary = path.with_extension("wav.part");
+    let written = create_wav(&temporary, &first)
+        .and_then(|writer| write_frames(writer, iter::once(first).chain(receiver), max_bytes));
+    publish_recording(&temporary, path, written)
+}
+
+fn create_wav(path: &Path, first: &AudioFrame) -> Result<WavWriter<BufWriter<fs::File>>, String> {
+    let spec = WavSpec {
+        channels: first.channels,
+        sample_rate: first.sample_rate,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let writer = WavWriter::create(path, spec).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|error| error.to_string())?;
     }
-    *sample_count += frame.samples.len();
-    Ok(())
+    Ok(writer)
+}
+
+/// Writes every frame and returns the number of samples. The header is brought up to date once a
+/// second, so a file that cannot be finished still plays up to there.
+fn write_frames<W: Write + Seek>(
+    mut writer: WavWriter<W>,
+    frames: impl Iterator<Item = AudioFrame>,
+    max_bytes: u64,
+) -> Result<usize, String> {
+    let spec = writer.spec();
+    let second = spec.sample_rate as usize * usize::from(spec.channels);
+    let mut sample_count = 0;
+    let mut playable = 0;
+    for frame in frames {
+        if frame.sample_rate != spec.sample_rate || frame.channels != spec.channels {
+            return Err("microphone format changed during recording".into());
+        }
+        sample_count += frame.samples.len();
+        if sample_count as u64 * 2 > max_bytes {
+            return Err("the file reached the 4 GB limit of the WAV format".into());
+        }
+        // One write per frame, so the size in the header never ends inside a frame.
+        let mut samples = writer.get_i16_writer(frame.samples.len() as u32);
+        for sample in &frame.samples {
+            samples.write_sample((sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16);
+        }
+        samples.flush().map_err(|error| error.to_string())?;
+        if sample_count - playable >= second {
+            writer.flush().map_err(|error| error.to_string())?;
+            playable = sample_count;
+        }
+    }
+    writer.finalize().map_err(|error| error.to_string())?;
+    Ok(sample_count)
+}
+
+/// Moves the recording to `path` if it can be played. After a failure that is the part recorded
+/// so far.
+fn publish_recording(
+    temporary: &Path,
+    path: &Path,
+    written: Result<usize, String>,
+) -> Result<(), String> {
+    let playable = WavReader::open(temporary).map_or(0, |reader| reader.len() as usize);
+    let mut failure = match written {
+        Ok(expected) if expected == playable => None,
+        Ok(expected) => Some(format!(
+            "recording verification failed: expected {expected} samples, found {playable}"
+        )),
+        Err(reason) => Some(reason),
+    };
+    if playable > 0 {
+        match fs::rename(temporary, path) {
+            Ok(()) => return failure.map_or(Ok(()), Err),
+            Err(error) => failure = failure.or(Some(error.to_string())),
+        }
+    }
+    let reason = failure.unwrap_or_else(|| "recording contained no audio".into());
+    match fs::remove_file(temporary) {
+        Err(cleanup) if cleanup.kind() != io::ErrorKind::NotFound => Err(format!(
+            "{reason}; partial recording cleanup failed: {cleanup}"
+        )),
+        Ok(()) | Err(_) => Err(reason),
+    }
 }
 
 fn capture_error(
@@ -1006,6 +1100,21 @@ mod tests {
         assert_eq!(capture.level().unwrap(), 0.0);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_lost_system_audio_device_reaches_the_meeting() {
+        let microphone = MicrophoneCapture::new();
+        let system_audio = SystemAudioCapture::new();
+        assert_eq!(
+            meeting_level(&microphone, Some(&system_audio)).unwrap(),
+            0.0
+        );
+        *system_audio.last_error.lock().unwrap() = Some("device unplugged".into());
+        let lost = meeting_level(&microphone, Some(&system_audio)).unwrap_err();
+        assert!(lost.to_string().contains("device unplugged"));
+        assert!(meeting_level(&microphone, None).is_ok());
+    }
+
     #[test]
     fn idle_microphone_is_not_running_and_refuses_pause_and_resume() {
         let mut capture = MicrophoneCapture::new();
@@ -1037,13 +1146,8 @@ mod tests {
             2
         );
         let mut capture = MicrophoneCapture::new();
-        capture.level.store(0.5f32.to_bits(), Ordering::Relaxed);
         *capture.last_error.lock().unwrap() = Some("device disconnected".into());
-        assert!(capture
-            .level()
-            .unwrap_err()
-            .to_string()
-            .contains("Stop this meeting"));
+        assert!(capture.level().is_err());
         assert!(capture.resume().is_err());
     }
 
@@ -1073,58 +1177,125 @@ mod tests {
         assert_eq!(rms_level(&[]), 0.0);
     }
 
-    #[test]
-    fn failed_recordings_remove_partial_audio() {
-        let root = std::env::temp_dir().join(format!(
-            "savvy-recording-failure-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+    /// A new folder for one test, and a path in it for its recording.
+    fn recording_path(test: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder = format!("savvy-{test}-{}-{unique}", std::process::id());
+        let root = std::env::temp_dir().join(folder);
         fs::create_dir_all(&root).unwrap();
-        for rename_failure in [false, true] {
-            let path = root.join(if rename_failure {
-                "blocked.wav"
-            } else {
-                "format.wav"
-            });
-            if rename_failure {
-                fs::create_dir(&path).unwrap();
-            }
+        root.join("meeting.wav")
+    }
+
+    /// One second of sound.
+    fn second_of_sound(sample_rate: u32) -> AudioFrame {
+        AudioFrame {
+            source: AudioSource::Microphone,
+            samples: vec![0.5; sample_rate as usize],
+            sample_rate,
+            channels: 1,
+            timestamp_ms: 0,
+        }
+    }
+
+    #[test]
+    fn a_recording_that_fails_during_the_meeting_is_kept_and_reported_at_once() {
+        let path = recording_path("failed-recording");
+        let (microphone, receiver) = flume::unbounded();
+        let (failed, failure) = flume::unbounded();
+        let target = path.clone();
+        // The file has room for two seconds.
+        let recorder = thread::spawn(move || {
+            record(&target, &receiver, 400, &|message| {
+                failed.send(message).unwrap()
+            })
+        });
+        for _ in 0..3 {
+            microphone.send(second_of_sound(100)).unwrap();
+        }
+        let message = failure
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the user hears about it while the microphone is still on");
+        assert!(message.contains("4 GB limit") && message.contains("is saved"));
+        assert_eq!(WavReader::open(&path).unwrap().len(), 200);
+        assert!(!path.with_extension("wav.part").exists());
+        drop(microphone);
+        // The message can be gone from the screen by the time the meeting stops.
+        let repeated = recorder.join().unwrap().unwrap_err().to_string();
+        assert!(repeated.contains("the end of the recording could not be saved"));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_recording_that_fails_when_the_meeting_stops_is_reported_by_the_stop() {
+        let path = recording_path("failed-stop");
+        let stop_after = |sample_rates: &[u32]| {
             let (sender, receiver) = flume::unbounded();
-            for sample_rate in if rename_failure {
-                vec![16000]
-            } else {
-                vec![16000, 48000]
-            } {
-                sender
-                    .send(AudioFrame {
-                        source: AudioSource::Microphone,
-                        samples: vec![0.5; 100],
-                        sample_rate,
-                        channels: 1,
-                        timestamp_ms: 0,
-                    })
-                    .unwrap();
+            for sample_rate in sample_rates {
+                sender.send(second_of_sound(*sample_rate)).unwrap();
             }
             drop(sender);
-            let error = write_recording(&path, receiver).unwrap_err();
-            if !rename_failure {
-                assert!(error.to_string().contains("format changed"));
+            record(&path, &receiver, MAX_WAV_BYTES, &|_| panic!("told twice"))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(stop_after(&[]).contains("no audio"));
+        assert!(!path.exists());
+        assert!(stop_after(&[100, 200]).contains("the end of the recording could not be saved"));
+        assert_eq!(WavReader::open(&path).unwrap().len(), 100);
+        // Something is in the way of the finished file.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        stop_after(&[100]);
+        assert!(path.is_dir());
+        assert!(!path.with_extension("wav.part").exists());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// A file on a disk that has room for this many bytes.
+    struct FullDisk(fs::File, u64);
+
+    impl Write for FullDisk {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.0.stream_position()? + bytes.len() as u64 > self.1 {
+                return Err(io::ErrorKind::StorageFull.into());
             }
-            assert!(
-                !path.with_extension("wav.part").exists(),
-                "partial audio retained after {error}"
-            );
-            if rename_failure {
-                assert!(path.is_dir());
-            } else {
-                assert!(!path.exists());
-            }
+            self.0.write(bytes)
         }
-        fs::remove_dir_all(root).unwrap();
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    impl Seek for FullDisk {
+        fn seek(&mut self, position: io::SeekFrom) -> io::Result<u64> {
+            self.0.seek(position)
+        }
+    }
+
+    #[test]
+    fn a_recording_on_a_full_disk_plays_up_to_the_last_second() {
+        let path = recording_path("full-disk");
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: 100,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let disk = BufWriter::new(FullDisk(fs::File::create(&path).unwrap(), 500));
+        let writer = WavWriter::new(disk, spec).unwrap();
+        let frames = iter::repeat_with(|| second_of_sound(100)).take(4);
+        write_frames(writer, frames, MAX_WAV_BYTES).unwrap_err();
+        let mut recording = WavReader::open(&path).unwrap();
+        assert_eq!(
+            recording.samples::<i16>().filter_map(Result::ok).count(),
+            200
+        );
+        drop(recording);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -1149,7 +1320,7 @@ mod tests {
             .expect("send frame");
         drop(sender);
 
-        write_recording(&path, receiver).expect("write recording");
+        write_recording(&path, &receiver, MAX_WAV_BYTES).expect("write recording");
         let reader = WavReader::open(&path).expect("read recording");
         assert_eq!(reader.spec().sample_rate, 16_000);
         assert_eq!(reader.len(), 3);

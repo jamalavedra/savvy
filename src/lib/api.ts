@@ -146,8 +146,7 @@ export function resetBrowserDemoState({
   demoManagedLastAudio = null;
   demoManagedOffline = false;
   browserDemo.activeSession = null;
-  browserSettings.serviceMode = "byok";
-  browserSettings.startListeningShortcut = "Command+Shift+M";
+  Object.assign(browserSettings, defaultBrowserSettings);
   removedDemoClientIds.clear();
   removedDemoBriefScopes.clear();
   demoExcludedPaths.clear();
@@ -192,7 +191,7 @@ const browserDemo: DashboardSnapshot = {
   },
 };
 
-const browserSettings: AppSettings = {
+const defaultBrowserSettings: AppSettings = {
   serviceMode: "byok",
   startListeningShortcut: "Command+Shift+M",
   selectedMicrophone: null,
@@ -222,6 +221,7 @@ const browserSettings: AppSettings = {
   theme: "system",
   onboardingCompleted: true,
 };
+const browserSettings = { ...defaultBrowserSettings };
 
 export async function getAppStatus(): Promise<AppStatus> {
   if (!window.__TAURI_INTERNALS__) {
@@ -344,7 +344,10 @@ export async function deleteTranscriptionApiKey(
 
 export async function getInputDevices(): Promise<AudioDevice[]> {
   if (!window.__TAURI_INTERNALS__) {
-    return [{ name: "System default", isDefault: true, channels: 1 }];
+    return [
+      { name: "System default", isDefault: true, channels: 1 },
+      { name: "Built-in microphone", isDefault: false, channels: 1 },
+    ];
   }
   return invoke<AudioDevice[]>("get_input_devices");
 }
@@ -396,14 +399,12 @@ export async function getPreparationSnapshot(
 ): Promise<PreparationSnapshot> {
   if (!window.__TAURI_INTERNALS__) {
     return {
-      guidelines: {
-        indexStatus: "ready",
-        documentCount: 8,
-        checkedAt: new Date().toISOString(),
-      },
       client:
         clientId === demoClient.id && !removedDemoClientIds.has(demoClient.id)
-          ? demoClient
+          ? {
+              ...demoClient,
+              excludedPaths: demoExcludedPaths.get(demoClient.id) ?? [],
+            }
           : null,
       brief:
         clientId === demoClient.id &&
@@ -762,6 +763,7 @@ export async function startMeeting(
   excludeSourcePaths: string[] = [],
   staleSourcePaths: string[] = [],
   funding?: FundingChoice,
+  objective = "",
 ): Promise<MeetingSession> {
   if (!window.__TAURI_INTERNALS__) {
     if (browserSettings.serviceMode === "managed") {
@@ -805,6 +807,7 @@ export async function startMeeting(
     clientId,
     briefId,
     expectedBriefHash,
+    objective,
     excludeSourcePaths,
     staleSourcePaths,
     ...(funding ? { funding } : {}),
@@ -994,7 +997,8 @@ export async function managedAccount(): Promise<
   import("../types").ManagedAccount | null
 > {
   if (!window.__TAURI_INTERNALS__) {
-    if (demoManagedOffline) throw new Error("provider_unavailable: offline");
+    if (demoManagedOffline)
+      throw new Error("could not reach the Savvy service: offline");
     settleDemoManaged();
     return demoManagedAccount
       ? structuredClone({
@@ -1097,7 +1101,8 @@ export async function managedBilling(
 let demoManagedLastAudio: number | null = null;
 let demoManagedOffline = false;
 function requireDemoManaged() {
-  if (demoManagedOffline) throw new Error("provider_unavailable: offline");
+  if (demoManagedOffline)
+    throw new Error("could not reach the Savvy service: offline");
   if (!demoManagedAccount)
     throw new Error("sign_in_required: Sign in to Savvy.");
   return demoManagedAccount;

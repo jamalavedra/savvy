@@ -76,22 +76,26 @@ class TeamError extends Error {
   }
 }
 async function api<T>(path: string, body?: unknown): Promise<T> {
-  const response = await fetch(path, {
-    credentials: "same-origin",
-    ...(body === undefined
-      ? {}
-      : {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(body),
-        }),
-  });
-  const data = await response.json();
+  const failed = `Could not ${body === undefined ? "load" : "update"} your team. Try again.`;
+  let response: Response, data;
+  try {
+    response = await fetch(path, {
+      credentials: "same-origin",
+      ...(body === undefined
+        ? {}
+        : {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          }),
+    });
+    data = await response.json();
+  } catch {
+    // Offline, or a proxy's error page, whose status says nothing about the request.
+    throw new TeamError(failed, 0);
+  }
   if (!response.ok)
-    throw new TeamError(
-      data.message ?? "Could not update your team. Try again.",
-      response.status,
-    );
+    throw new TeamError(data.message ?? failed, response.status);
   return data as T;
 }
 const inviteKey = "savvy.invite";
@@ -376,6 +380,9 @@ export function Team({ onSignOut }: { onSignOut: () => Promise<void> }) {
           ? caught.message
           : "Could not update your team.",
       );
+      // Only the server knows whether a purchase is still pending. If it is not,
+      // this drops its key, so that the next try starts a new one.
+      await refresh().catch(() => {});
     } finally {
       pending.current = false;
       setBusy(false);
@@ -414,6 +421,17 @@ export function Team({ onSignOut }: { onSignOut: () => Promise<void> }) {
     0,
     seats.filter((s) => s.status !== "retired").length - quantityValue,
   );
+  // A seat ticked here can be assigned before the change is sent.
+  const vacantRetiring = retiring.filter((id) =>
+    seats.some(
+      (seat) => seat.id === id && !seat.accountId && seat.status !== "retired",
+    ),
+  );
+  function reportDelivery({ deliveryState }: { deliveryState: string }) {
+    if (deliveryState !== "sent")
+      throw new Error("Email delivery failed. Use Resend below to try again.");
+    setMessage("Invitation sent. It expires in 7 days.");
+  }
   const signIn = `/sign-in?returnTo=${encodeURIComponent(join ? "/team/join" : "/team")}`;
   return (
     <main className="team-page">
@@ -742,7 +760,7 @@ export function Team({ onSignOut }: { onSignOut: () => Promise<void> }) {
                             event.preventDefault();
                             void run(async () => {
                               const ids = retireCount
-                                ? retiring
+                                ? vacantRetiring
                                     .slice()
                                     .sort((a, b) =>
                                       BigInt(a) < BigInt(b)
@@ -810,7 +828,7 @@ export function Team({ onSignOut }: { onSignOut: () => Promise<void> }) {
                                   >
                                     <Input
                                       type="checkbox"
-                                      checked={retiring.includes(seat.id)}
+                                      checked={vacantRetiring.includes(seat.id)}
                                       disabled={busy || seat.accountId !== null}
                                       onChange={(event) =>
                                         setRetiring((current) =>
@@ -853,11 +871,7 @@ export function Team({ onSignOut }: { onSignOut: () => Promise<void> }) {
                               { email, assignSeat: autoAssign },
                             );
                             setEmail("");
-                            setMessage(
-                              result.deliveryState === "sent"
-                                ? "Invitation sent. It expires in 7 days."
-                                : "Email delivery failed. Use Resend below to try again.",
-                            );
+                            reportDelivery(result);
                           });
                         }}
                       >
@@ -901,10 +915,12 @@ export function Team({ onSignOut }: { onSignOut: () => Promise<void> }) {
                           <Button
                             disabled={busy || !summary.teamPurchaseEnabled}
                             onClick={() =>
-                              void run(() =>
-                                api(
-                                  `/v1/org/invitations/${invitation.id}/resend`,
-                                  {},
+                              void run(async () =>
+                                reportDelivery(
+                                  await api(
+                                    `/v1/org/invitations/${invitation.id}/resend`,
+                                    {},
+                                  ),
                                 ),
                               )
                             }

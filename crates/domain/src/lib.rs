@@ -12,6 +12,9 @@ pub struct ClientWorkspace {
     pub name: String,
     pub folder_path: PathBuf,
     pub index_status: IndexStatus,
+    /// Why the last scan failed, in words for the user.
+    #[serde(default)]
+    pub index_problem: Option<String>,
     pub document_count: usize,
     pub last_indexed_at: Option<DateTime<Utc>>,
     pub active_brief_id: Option<EntityId>,
@@ -55,6 +58,7 @@ impl ClientWorkspace {
             name: name.into(),
             folder_path,
             index_status: IndexStatus::Pending,
+            index_problem: None,
             document_count: 0,
             last_indexed_at: None,
             active_brief_id: None,
@@ -225,6 +229,8 @@ pub struct NegotiationBrief {
 #[serde(rename_all = "camelCase")]
 pub struct SourceReadiness {
     pub index_status: IndexStatus,
+    /// Why the scan failed, in words for the user.
+    pub index_problem: Option<String>,
     pub document_count: usize,
     pub checked_at: Option<DateTime<Utc>>,
 }
@@ -232,7 +238,6 @@ pub struct SourceReadiness {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparationSnapshot {
-    pub guidelines: SourceReadiness,
     pub client: Option<ClientWorkspace>,
     pub brief: Option<NegotiationBrief>,
 }
@@ -270,7 +275,8 @@ impl LanguagePolicy {
     pub fn response_language(&self) -> &str {
         match self {
             Self::Fixed { language } => language,
-            Self::Auto { preferred } => preferred,
+            // Follows the conversation. `preferred` is only there for the stored shape.
+            Self::Auto { .. } => "multi",
         }
     }
 }
@@ -441,6 +447,8 @@ pub struct ProviderHealth {
 pub struct AppStatus {
     pub version: String,
     pub platform: String,
+    /// Why the listening shortcut does not work, in words for the user.
+    pub shortcut_problem: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -460,7 +468,11 @@ pub struct TranscriptUpdate {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum MeetingEvent {
     Transcript {
         session_id: EntityId,
@@ -513,24 +525,141 @@ pub enum MeetingEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn opportunity_trigger_and_started_event_serialize() {
+    fn meeting_events_carry_the_field_names_the_window_reads() {
         let session_id = Uuid::new_v4();
-        let event = MeetingEvent::RecommendationStarted {
+        let sequence = 3;
+        let generation_id = 2;
+        let transcript_revision = 7;
+        let turn = TranscriptTurn {
+            id: Uuid::new_v4(),
             session_id,
-            sequence: 3,
-            generation_id: 2,
-            transcript_revision: 7,
-            trigger: Trigger::Opportunity,
-            local: None,
+            channel: SpeakerChannel::Other,
+            text: "We need a discount".into(),
+            language: "en".into(),
+            start_ms: 0,
+            end_ms: 1000,
+            is_final: true,
+            confidence: 0.5,
         };
-        let value = serde_json::to_value(&event).expect("serialize meeting event");
-        assert_eq!(value["type"], "recommendationStarted");
-        assert_eq!(value["trigger"], "opportunity");
-        assert_eq!(
-            serde_json::from_value::<MeetingEvent>(value).expect("deserialize meeting event"),
-            event
-        );
+        let recommendation = Recommendation {
+            id: Uuid::new_v4(),
+            session_id,
+            outline_section_id: None,
+            trigger: Trigger::Opportunity,
+            say: "Ask what the discount buys.".into(),
+            avoid: None,
+            rationale: String::new(),
+            grounding: Grounding::Inference,
+            grounding_score: 0.5,
+            language: "English".into(),
+            sources: vec![],
+            source_turn_ids: vec![turn.id],
+            created_at: DateTime::UNIX_EPOCH,
+            expires_at: DateTime::UNIX_EPOCH,
+            generation_id,
+            transcript_revision,
+            context_pack_hash: "pack".into(),
+            provider: None,
+            model: None,
+            lifecycle: RecommendationLifecycle::Completed,
+        };
+        let generation = |kind: &str| {
+            json!({
+                "type": kind,
+                "sessionId": session_id,
+                "sequence": 3,
+                "generationId": 2,
+                "transcriptRevision": 7,
+            })
+        };
+        let mut started = generation("recommendationStarted");
+        started["trigger"] = json!("opportunity");
+        started["local"] = json!(recommendation);
+        let mut completed = generation("recommendationCompleted");
+        completed["recommendation"] = json!(recommendation);
+        let mut failed = generation("recommendationFailed");
+        failed["message"] = json!("The model did not answer.");
+
+        // src/types.ts declares these names by hand, and the window drops an event without them.
+        for (event, expected) in [
+            (
+                MeetingEvent::Transcript {
+                    session_id,
+                    sequence,
+                    turn: turn.clone(),
+                    interim: true,
+                },
+                json!({
+                    "type": "transcript",
+                    "sessionId": session_id,
+                    "sequence": 3,
+                    "turn": turn,
+                    "interim": true,
+                }),
+            ),
+            (
+                MeetingEvent::RecommendationStarted {
+                    session_id,
+                    sequence,
+                    generation_id,
+                    transcript_revision,
+                    trigger: Trigger::Opportunity,
+                    local: Some(recommendation.clone()),
+                },
+                started,
+            ),
+            (
+                MeetingEvent::RecommendationThinking {
+                    session_id,
+                    sequence,
+                    generation_id,
+                    transcript_revision,
+                },
+                generation("recommendationThinking"),
+            ),
+            (
+                MeetingEvent::RecommendationCompleted {
+                    session_id,
+                    sequence,
+                    generation_id,
+                    transcript_revision,
+                    recommendation,
+                },
+                completed,
+            ),
+            (
+                MeetingEvent::RecommendationSkipped {
+                    session_id,
+                    sequence,
+                    generation_id,
+                    transcript_revision,
+                },
+                generation("recommendationSkipped"),
+            ),
+            (
+                MeetingEvent::RecommendationFailed {
+                    session_id,
+                    sequence,
+                    generation_id,
+                    transcript_revision,
+                    message: "The model did not answer.".into(),
+                },
+                failed,
+            ),
+            (
+                MeetingEvent::RecommendationCancelled {
+                    session_id,
+                    sequence,
+                    generation_id,
+                    transcript_revision,
+                },
+                generation("recommendationCancelled"),
+            ),
+        ] {
+            assert_eq!(json!(event), expected);
+        }
     }
 }
