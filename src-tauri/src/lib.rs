@@ -5324,7 +5324,7 @@ fn transcript_turn(
     is_final: bool,
 ) -> TranscriptTurn {
     let channel = speaker_channel(transcript.source);
-    let elapsed = app
+    let started = app
         .state::<AppState>()
         .live_meeting
         .lock()
@@ -5333,21 +5333,32 @@ fn transcript_turn(
             meeting
                 .as_ref()
                 .filter(|live| live.session.id == session_id)
-                .map(|live| live.started_monotonic.elapsed().as_millis() as u64)
+                .map(|live| live.started_monotonic)
         })
-        .unwrap_or(transcript.end_ms);
-    let duration = transcript.end_ms.saturating_sub(transcript.start_ms);
+        .unwrap_or(transcript.arrived_at);
+    let (start_ms, end_ms) = turn_times(&transcript, started);
     TranscriptTurn {
         id: Uuid::new_v4(),
         session_id,
         channel,
         text: transcript.text,
         language: transcript.language,
-        start_ms: elapsed.saturating_sub(duration),
-        end_ms: elapsed,
+        start_ms,
+        end_ms,
         is_final,
         confidence: transcript.confidence.clamp(0.0, 1.0),
     }
+}
+
+/// A turn ends when it arrived, not when it was released. It starts no earlier than its first
+/// words, because a supplier's result can begin in the silence before them.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn turn_times(transcript: &LiveTranscript, started: std::time::Instant) -> (u64, u64) {
+    let since_start = |at: std::time::Instant| at.duration_since(started).as_millis() as u64;
+    let end_ms = since_start(transcript.arrived_at);
+    let duration = transcript.end_ms.saturating_sub(transcript.start_ms);
+    let start_ms = end_ms.saturating_sub(duration);
+    (start_ms.max(since_start(transcript.heard_at)), end_ms)
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -8262,6 +8273,32 @@ mod tests {
         assert_eq!(phase.resume(refused).unwrap_err(), "meeting is stopping");
         assert!(*stopped.borrow());
         assert_eq!(phase.meeting_state(), MeetingState::Completed);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn a_reply_is_saved_after_the_sentence_it_answers() {
+        let started = std::time::Instant::now();
+        let at = |ms| started + std::time::Duration::from_millis(ms);
+        let turn = |source, start_ms, end_ms, heard_ms, arrived_ms| LiveTranscript {
+            kind: savvy_transcription::TranscriptEventKind::TurnFinal,
+            source,
+            text: "text".into(),
+            language: "en".into(),
+            start_ms,
+            end_ms,
+            confidence: 0.9,
+            heard_at: at(heard_ms),
+            arrived_at: at(arrived_ms),
+        };
+        // The microphone's result starts 0.5 s before the words, the reply's 3 s before them.
+        let sentence = turn(AudioSource::Microphone, 7_500, 10_300, 8_900, 10_700);
+        let reply = turn(AudioSource::System, 7_600, 11_900, 11_500, 12_300);
+        assert_eq!(turn_times(&sentence, started), (8_900, 10_700));
+        assert_eq!(turn_times(&reply, started), (11_500, 12_300));
+        // Words heard at once keep the length the supplier gives them.
+        let long = turn(AudioSource::System, 20_000, 22_000, 20_100, 23_000);
+        assert_eq!(turn_times(&long, started), (21_000, 23_000));
     }
 
     #[test]

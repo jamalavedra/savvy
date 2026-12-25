@@ -1468,6 +1468,32 @@ describe("App", () => {
     expect(mergeTranscriptTurn([local], system)).toHaveLength(2);
   });
 
+  it("keeps a reply that repeats the other side's words, but not a late echo", () => {
+    const turn = (
+      channel: "selfSpeaker" | "other",
+      text: string,
+      startMs: number,
+      endMs: number,
+    ) =>
+      ({
+        id: channel,
+        sessionId: "meeting",
+        channel,
+        text,
+        startMs,
+        endMs,
+        isFinal: true,
+      }) as never;
+    const theirs = turn("other", "Two weeks is fine.", 9_000, 10_700);
+    const reply = "Two weeks is fine, but only if the board agrees first.";
+    expect(
+      mergeTranscriptTurn([theirs], turn("selfSpeaker", reply, 12_300, 16_000)),
+    ).toHaveLength(2);
+    expect(
+      mergeTranscriptTurn([theirs], turn("selfSpeaker", reply, 12_100, 16_000)),
+    ).toEqual([theirs]);
+  });
+
   it("does not repeat a finalized prefix in cumulative interim speech", () => {
     const final: TranscriptTurn = {
       id: "final",

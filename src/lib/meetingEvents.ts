@@ -400,7 +400,9 @@ function echoCandidates(
     (turn) =>
       turn.channel === channel &&
       turn.sessionId === incoming.sessionId &&
-      intervalGap(incoming, turn) <= 4_500,
+      // Finished turns carry their arrival time, so an echo lies close to its source.
+      intervalGap(incoming, turn) <=
+        (incoming.isFinal && channel === "other" ? 1_500 : 4_500),
   );
   const direct = candidates.filter((turn) =>
     transcriptTurnsMatch(incoming, turn, comparisonBudget),

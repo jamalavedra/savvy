@@ -108,6 +108,11 @@ pub struct LiveTranscript {
     pub start_ms: u64,
     pub end_ms: u64,
     pub confidence: f32,
+    /// When the turn's first words reached this computer. `start_ms` is the supplier's and can lie
+    /// seconds earlier, in the silence before them.
+    pub heard_at: Instant,
+    /// When the whole turn had reached this computer, before any wait for its echo.
+    pub arrived_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,6 +347,8 @@ struct PendingTurn {
 pub struct TurnAssembler {
     microphone: Option<PendingTurn>,
     system: Option<PendingTurn>,
+    microphone_heard_at: Option<Instant>,
+    system_heard_at: Option<Instant>,
 }
 
 /// Drain accepted final segments before a paused/stopped consumer writes history.
@@ -368,7 +375,8 @@ pub async fn assemble_transcripts(
         }
         let (completed, flush_reconciler) = tokio::select! {
             event = transcript_receiver.recv() => {
-                let Some(event) = event else { break };
+                let Some(mut event) = event else { break };
+                event.heard_at = assembler.first_heard(&event);
                 if event.kind == TranscriptEventKind::Interim {
                     on_interim(event);
                     (Vec::new(), false)
@@ -410,6 +418,21 @@ pub async fn assemble_transcripts(
 }
 
 impl TurnAssembler {
+    /// When the turn now being spoken was first heard, counting its interim words.
+    fn first_heard(&mut self, event: &LiveTranscript) -> Instant {
+        if event.text.is_empty() {
+            return event.heard_at;
+        }
+        *self.heard_at(event.source).get_or_insert(event.heard_at)
+    }
+
+    fn heard_at(&mut self, source: AudioSource) -> &mut Option<Instant> {
+        match source {
+            AudioSource::Microphone => &mut self.microphone_heard_at,
+            AudioSource::System => &mut self.system_heard_at,
+        }
+    }
+
     pub fn push(&mut self, event: LiveTranscript) -> Option<LiveTranscript> {
         match event.kind {
             TranscriptEventKind::Interim => None,
@@ -486,6 +509,7 @@ impl TurnAssembler {
 
     fn finish(&mut self, source: AudioSource) -> Option<LiveTranscript> {
         let pending = self.pending_mut(source).take()?;
+        let heard_at = self.heard_at(source).take().unwrap_or(pending.updated_at);
         let text = pending.parts.join(" ");
         (!text.trim().is_empty()).then(|| LiveTranscript {
             kind: TranscriptEventKind::TurnFinal,
@@ -495,6 +519,8 @@ impl TurnAssembler {
             start_ms: pending.start_ms,
             end_ms: pending.end_ms,
             confidence: pending.confidence_sum / pending.confidence_count.max(1) as f32,
+            heard_at,
+            arrived_at: Instant::now(),
         })
     }
 }
@@ -950,6 +976,7 @@ fn parse_deepgram(
     configured_language: &str,
     source: AudioSource,
 ) -> Option<LiveTranscript> {
+    let now = Instant::now();
     let message_type = value.get("type")?.as_str()?;
     if message_type == "UtteranceEnd" {
         return Some(LiveTranscript {
@@ -960,6 +987,8 @@ fn parse_deepgram(
             start_ms: 0,
             end_ms: 0,
             confidence: 0.0,
+            heard_at: now,
+            arrived_at: now,
         });
     }
     if message_type != "Results" {
@@ -1003,6 +1032,8 @@ fn parse_deepgram(
             .get("confidence")
             .and_then(Value::as_f64)
             .unwrap_or(0.0) as f32,
+        heard_at: now,
+        arrived_at: now,
     })
 }
 
@@ -1047,6 +1078,7 @@ fn parse_assembly_ai(
             }
         })
         .unwrap_or(ASSUMED_CONFIDENCE);
+    let now = Instant::now();
     Some(LiveTranscript {
         kind: if value
             .get("end_of_turn")
@@ -1066,6 +1098,8 @@ fn parse_assembly_ai(
         start_ms,
         end_ms,
         confidence,
+        heard_at: now,
+        arrived_at: now,
     })
 }
 
@@ -1919,6 +1953,8 @@ mod tests {
             start_ms: 0,
             end_ms: 100,
             confidence: 0.9,
+            heard_at: Instant::now(),
+            arrived_at: Instant::now(),
         };
         assert!(assembler
             .push(event("bon dia", TranscriptEventKind::SegmentFinal))
@@ -1939,6 +1975,8 @@ mod tests {
             start_ms,
             end_ms,
             confidence: 0.9,
+            heard_at: Instant::now(),
+            arrived_at: Instant::now(),
         }
     }
 
@@ -2005,6 +2043,19 @@ mod tests {
         let source = transcript(AudioSource::System, "send the contract", 1_000, 2_300);
         let output = reconciler.push(source, at(4_700));
         assert!(matches!(output[1], ReconciledTranscript::Suppressed { .. }));
+    }
+
+    #[test]
+    fn a_turn_is_heard_from_its_first_interim_words() {
+        let now = Instant::now();
+        let mut assembler = TurnAssembler::default();
+        let mut event = transcript(AudioSource::System, "and what", 0, 1_000);
+        event.heard_at = now;
+        assert_eq!(assembler.first_heard(&event), now);
+        event.heard_at = now + Duration::from_secs(1);
+        assert_eq!(assembler.push(event.clone()).unwrap().heard_at, now);
+        // The next turn starts over.
+        assert_eq!(assembler.first_heard(&event), event.heard_at);
     }
 
     #[test]
