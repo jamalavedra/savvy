@@ -5210,6 +5210,7 @@ fn is_terminal_managed_failure(message: &str) -> bool {
         "session_conflict",
         "session_ended",
         "payment_pending",
+        "no_seat",
         "assistance_paused",
         "capture_unavailable",
     ]
@@ -5227,6 +5228,8 @@ fn managed_stream_message(message: &str, label: &str) -> String {
         format!("Savvy assistance paused: {label} capture stopped supplying audio. {recovery}")
     } else if message.contains("quota_exhausted") {
         "Savvy assistance paused: your included time ran out. Add time, then explicitly resume the meeting.".to_owned()
+    } else if message.contains("no_seat") {
+        "Savvy assistance paused: your organization seat is no longer available. Ask the owner for a seat and resume, or stop this meeting and start a new one with personal funding.".to_owned()
     } else if message.contains("sign_in_required") {
         "Savvy assistance paused: sign in to your Savvy account again in Settings.".to_owned()
     } else if message.contains("assistance_paused") {
@@ -8199,6 +8202,17 @@ mod tests {
         assert!(message.contains("start a new meeting"));
         assert!(!message.contains("Resume"));
         assert!(!message.contains("already has"));
+    }
+
+    #[test]
+    fn a_lost_organization_seat_pauses_the_meeting_and_says_what_to_do() {
+        let refusal = "no_seat: your organization seat is no longer available";
+        assert!(super::is_terminal_managed_failure(refusal));
+        let message = super::managed_stream_message(refusal, "meeting");
+        assert!(message.contains("Ask the owner for a seat"), "{message}");
+        // The meeting keeps its payer, so personal funding needs a new one.
+        assert!(message.contains("start a new one"), "{message}");
+        assert!(!message.contains("no_seat"), "{message}");
     }
     use super::*;
 
