@@ -21,6 +21,7 @@ export function MeetingDetails({
   }>({ offset: 0, turns: [], more: false });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [openError, setOpenError] = useState<string | null>(null);
   const request = useRef({ generation: 0 });
   const heading = useRef<HTMLHeadingElement>(null);
   const sessionId = meeting.session.id;
@@ -69,14 +70,15 @@ export function MeetingDetails({
   const changePage = (offset: number) => {
     setLoading(true);
     setError(null);
+    setOpenError(null);
     void load(offset);
   };
   const open = async (action: (id: string) => Promise<void>) => {
-    setError(null);
+    setOpenError(null);
     try {
       await action(sessionId);
     } catch (reason) {
-      setError(String(reason));
+      setOpenError(String(reason));
     }
   };
   const started = new Date(meeting.session.startedAt);
@@ -105,6 +107,11 @@ export function MeetingDetails({
           <Button disabled={loading} onClick={() => changePage(page.offset)}>
             Retry transcript
           </Button>
+        </Alert>
+      )}
+      {openError && (
+        <Alert className="settings-error">
+          <p>{openError}</p>
         </Alert>
       )}
       <section

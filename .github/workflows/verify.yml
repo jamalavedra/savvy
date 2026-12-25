@@ -4,10 +4,16 @@ on:
   push:
     branches: [main]
   pull_request:
+  # GitHub deletes a cache that nothing reads for 7 days, and a pull request can read
+  # only main's caches and its own. This keeps main's alive when nobody pushes. At this
+  # hour GitHub usually has a macOS machine free.
+  schedule:
+    - cron: "23 10 * * 1,4"
   workflow_dispatch:
 
 concurrency:
-  group: verify-${{ github.ref }}
+  # The event name keeps a scheduled run from cancelling a push that will deploy.
+  group: verify-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -60,10 +66,13 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      # Only main saves. Other pull requests cannot read a pull request's copy, and it
+      # uses up to 3 GB of the 10 GB that all caches share.
       - name: Rust cache
         uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: verify
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -138,6 +147,7 @@ jobs:
         uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The frontend must exist before tauri-build runs, and `cargo check` does not
       # invoke the beforeBuildCommand.

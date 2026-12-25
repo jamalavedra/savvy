@@ -25,7 +25,12 @@ function callbackURL(raw: string) {
 }
 function initialCompletion() {
   if (location.pathname !== "/complete" || !location.hash)
-    return { callback: "", error: "" };
+    return {
+      callback: "",
+      error: new URLSearchParams(location.search).has("error")
+        ? "Google sign-in was not completed. Try again, or use your email."
+        : "",
+    };
   try {
     return {
       callback: callbackURL(decodeURIComponent(location.hash.slice(1))),
@@ -150,6 +155,12 @@ function SignIn() {
     if (location.pathname === "/complete" && location.hash) {
       history.replaceState(null, "", "/complete");
     }
+    const url = new URL(location.href);
+    if (url.searchParams.has("error")) {
+      url.searchParams.delete("error");
+      url.searchParams.delete("error_description");
+      history.replaceState(null, "", url);
+    }
   }, []);
   useEffect(() => {
     if (!registrationFlow || returnTo) return;
@@ -255,8 +266,11 @@ function SignIn() {
               Open Savvy
             </a>
             <p>
-              If nothing opens, select Savvy in your Dock or Applications
-              folder. Your meeting stays paused.
+              If nothing opens, select Savvy in your{" "}
+              {navigator.userAgent.includes("Windows")
+                ? "Start menu"
+                : "Dock or Applications folder"}
+              . Your meeting stays paused.
             </p>
           </>
         ) : (
@@ -288,13 +302,14 @@ function SignIn() {
                     disabled={busy}
                     onClick={() =>
                       void run(async () => {
+                        const page = location.pathname + location.search;
                         const result = await client.signIn.social({
                           provider: "google",
                           callbackURL:
-                            returnTo ??
-                            (registrationFlow
-                              ? location.pathname + location.search
-                              : "/complete"),
+                            returnTo ?? (registrationFlow ? page : "/complete"),
+                          // This address holds the app's request, which a sign-in
+                          // that fails at Google must not lose.
+                          errorCallbackURL: page,
                         });
                         if (result.error) throw new Error(result.error.message);
                         if (result.data?.url) location.assign(result.data.url);

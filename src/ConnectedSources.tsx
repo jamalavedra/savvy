@@ -43,25 +43,44 @@ export default function ConnectedSources({
   const [searching, setSearching] = useState(false);
   const [searched, setSearched] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [connectUrl, setConnectUrl] = useState("");
   const connection = connections.find((item) => item.provider === provider);
+  const accountId = connection?.accountId ?? null;
   const availableKinds = SOURCE_PROVIDERS.find((item) => item.id === provider)
     ?.kinds ?? ["account"];
 
+  function clearResults() {
+    setRecords([]);
+    setSearched(false);
+    setCursor(null);
+    setError(null);
+  }
+  // Results and their next page belong to the account that was searched.
+  const [resultsAccount, setResultsAccount] = useState(accountId);
+  if (resultsAccount !== accountId) {
+    setResultsAccount(accountId);
+    clearResults();
+  }
+
   useEffect(() => {
-    let mounted = true;
-    const reload = () =>
+    let latest = 0;
+    const reload = () => {
+      const request = ++latest;
       void sourceConnections()
         .then((items) => {
-          if (mounted) setConnections(items);
+          if (request !== latest) return;
+          setConnections(items);
+          setLoadError(null);
         })
         .catch((reason) => {
-          if (mounted) setError(String(reason));
+          if (request === latest) setLoadError(String(reason));
         });
+    };
     reload();
     window.addEventListener("focus", reload);
     return () => {
-      mounted = false;
+      latest += 1;
       window.removeEventListener("focus", reload);
     };
   }, []);
@@ -71,6 +90,7 @@ export default function ConnectedSources({
     operationPending.current = true;
     setWorking(true);
     setError(null);
+    setLoadError(null);
     try {
       await action();
     } catch (reason) {
@@ -97,9 +117,14 @@ export default function ConnectedSources({
         query.trim(),
         next,
       );
-      setRecords(
-        next ? (current) => [...current, ...result.records] : result.records,
-      );
+      setRecords((current) => {
+        const shown = next ? current : [];
+        // Outlook pages by message, so a later page can repeat a thread.
+        const added = result.records.filter(
+          ({ recordId }) => !shown.some((item) => item.recordId === recordId),
+        );
+        return [...shown, ...added];
+      });
       setCursor(result.nextCursor);
       setSearched(true);
     });
@@ -138,9 +163,7 @@ export default function ConnectedSources({
                 SOURCE_PROVIDERS.find((item) => item.id === next)?.kinds[0] ??
                   "account",
               );
-              setRecords([]);
-              setSearched(false);
-              setCursor(null);
+              clearResults();
               setConnectUrl("");
             }}
           />
@@ -157,9 +180,7 @@ export default function ConnectedSources({
             disabled={disabled || working}
             onSelect={(value) => {
               setKind(value);
-              setRecords([]);
-              setSearched(false);
-              setCursor(null);
+              clearResults();
             }}
           />
         </label>
@@ -170,7 +191,6 @@ export default function ConnectedSources({
               void run(async () => {
                 await sourceDisconnect(provider);
                 setConnections(await sourceConnections());
-                setRecords([]);
                 setConnectUrl("");
               })
             }
@@ -341,7 +361,7 @@ export default function ConnectedSources({
           </ul>
         </>
       )}
-      {error && <Alert role="alert">{error}</Alert>}
+      {(error ?? loadError) && <Alert role="alert">{error ?? loadError}</Alert>}
     </section>
   );
 }

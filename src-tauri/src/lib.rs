@@ -141,6 +141,9 @@ struct AppState {
 enum CodexFailure {
     Superseded,
     TimedOut,
+    /// Codex can take the next request at once.
+    Interrupted,
+    /// Codex could not answer, is gone or makes no sense, so the next request starts it again.
     Fatal(String),
 }
 
@@ -164,6 +167,7 @@ impl std::fmt::Display for CodexFailure {
         match self {
             Self::Superseded => formatter.write_str("recommendation was superseded"),
             Self::TimedOut => formatter.write_str("Codex app-server timed out"),
+            Self::Interrupted => formatter.write_str("the answer was interrupted"),
             Self::Fatal(message) => formatter.write_str(message),
         }
     }
@@ -199,8 +203,10 @@ struct CodexAppServer {
     stdin: Mutex<std::process::ChildStdin>,
     lines: flume::Receiver<String>,
     next_request_id: std::sync::atomic::AtomicU64,
-    threads: Mutex<HashMap<Uuid, String>>,
+    /// One for each meeting and model, because a thread keeps the model it started with.
+    threads: Mutex<HashMap<(Uuid, String), String>>,
     active_turn: Mutex<Option<(String, String)>>,
+    /// Held by whoever reads `lines`. What Codex writes in between is dropped.
     run_lock: Mutex<()>,
     temp_dir: PathBuf,
 }
@@ -246,6 +252,21 @@ struct AudioSources {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+impl AudioSources {
+    /// What to tell the user if only the microphone can be heard.
+    fn warning(&self) -> Option<String> {
+        let SystemSource::Unavailable(error) = &self.system else {
+            return None;
+        };
+        log::warn!("system audio capture unavailable: {error}");
+        Some(format!(
+            "System audio unavailable; your microphone still works: {error}. {}",
+            system_audio_help()
+        ))
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 enum SystemSource {
     Frames(flume::Receiver<AudioFrame>),
     Off,
@@ -263,8 +284,13 @@ trait CaptureControl {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 impl Capture {
-    /// Opens the configured devices and starts recording the microphone to `path`.
-    fn start(settings: &AppSettings, path: PathBuf) -> Result<Self, String> {
+    /// Opens the configured devices and starts recording the microphone to `path`. A recording
+    /// that ends before its meeting is reported through `on_recording_failure`.
+    fn start(
+        settings: &AppSettings,
+        path: PathBuf,
+        on_recording_failure: impl Fn(String) + Send + Sync + 'static,
+    ) -> Result<Self, String> {
         let system_audio = if settings.microphone_only {
             None
         } else {
@@ -284,7 +310,7 @@ impl Capture {
             )
             .map_err(|error| error.to_string())?;
         microphone
-            .record_to(path)
+            .record_to(path, on_recording_failure)
             .map_err(|error| error.to_string())?;
         microphone.start().map_err(|error| {
             if cfg!(target_os = "windows") {
@@ -312,11 +338,8 @@ impl Capture {
     }
 
     fn level(&self) -> Result<f32, String> {
-        #[cfg(target_os = "macos")]
-        if let Some(system_audio) = &self.system_audio {
-            system_audio.level().map_err(|error| error.to_string())?;
-        }
-        self.microphone.level().map_err(|error| error.to_string())
+        savvy_audio::meeting_level(&self.microphone, self.system_audio.as_ref())
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -555,18 +578,20 @@ struct RecommendationWork {
     running: bool,
     active: Option<GenerationToken>,
     latest: Option<(PendingGeneration, String)>,
+    /// Wakes the worker when `latest` changes.
+    queued: std::sync::Arc<tokio::sync::Notify>,
     cancellation: Option<tauri::async_runtime::JoinHandle<()>>,
     managed_not_before: Option<tokio::time::Instant>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 impl RecommendationWork {
+    /// Only a managed background scan waits out the gap after the last answer. Someone is
+    /// waiting on every other request.
     fn next_start(&self, earliest: tokio::time::Instant) -> tokio::time::Instant {
-        if self
-            .latest
-            .as_ref()
-            .is_some_and(|(_, provider)| provider == "managed")
-        {
+        if self.latest.as_ref().is_some_and(|(pending, provider)| {
+            provider == "managed" && pending.request.trigger == Trigger::Opportunity
+        }) {
             earliest.max(self.managed_not_before.unwrap_or(earliest))
         } else {
             earliest
@@ -575,6 +600,7 @@ impl RecommendationWork {
 
     fn enqueue(&mut self, pending: PendingGeneration, provider: String) -> bool {
         self.latest = Some((pending, provider));
+        self.queued.notify_one();
         let start_worker = !self.running;
         self.running = true;
         start_worker
@@ -643,7 +669,7 @@ struct GenerationSeed {
     cancelled: Option<(GenerationToken, u64)>,
 }
 
-fn emit_meeting_event(app: &AppHandle, event: savvy_domain::MeetingEvent) {
+fn emit_meeting_event(app: &AppHandle<impl tauri::Runtime>, event: savvy_domain::MeetingEvent) {
     if let Err(error) = app.emit("meeting://event", event) {
         log::warn!("could not emit meeting event: {error}");
     }
@@ -687,10 +713,11 @@ const SCAN_TURNS: usize = 2;
 const MAX_SCAN_TURNS: usize = 8;
 
 #[tauri::command]
-fn get_app_status() -> AppStatus {
+fn get_app_status(app: AppHandle, state: State<'_, AppState>) -> AppStatus {
     AppStatus {
         version: env!("CARGO_PKG_VERSION").into(),
         platform: std::env::consts::OS.into(),
+        shortcut_problem: shortcut_problem(&app, &state),
     }
 }
 
@@ -714,23 +741,40 @@ async fn get_recommendation_provider_status(
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn recommendation_provider_status() -> Vec<ProviderHealth> {
+    provider_status(provider_process::find, |binary| {
+        provider_process::command(binary)
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn provider_status(
+    find: impl Fn(&str) -> Result<PathBuf, String>,
+    command: impl Fn(&Path) -> Result<std::process::Command, String>,
+) -> Vec<ProviderHealth> {
     [
         ("codex", "Codex CLI", &["login", "status"][..]),
         ("claude", "Claude Code", &["auth", "status", "--json"][..]),
     ]
     .into_iter()
     .map(|(provider, display_name, auth_args)| {
-        let Ok(binary) = provider_process::find(provider) else {
-            return ProviderHealth {
-                provider: provider.into(),
-                available: false,
-                credential_present: false,
-                message: format!("{display_name} is not installed or not on PATH"),
-            };
+        let unavailable = |message| ProviderHealth {
+            provider: provider.into(),
+            available: false,
+            credential_present: false,
+            message,
         };
-        let version = provider_process::command(&binary)
+        let Ok(binary) = find(provider) else {
+            return unavailable(format!("{display_name} is not installed or not on PATH"));
+        };
+        let mut version = match command(&binary) {
+            Ok(command) => command,
+            // Signing in does not help a CLI that cannot start.
+            Err(error) => return unavailable(format!("{display_name} · {error}")),
+        };
+        let version = version
+            .arg("--version")
+            .output()
             .ok()
-            .and_then(|mut command| command.arg("--version").output().ok())
             .filter(|output| output.status.success())
             .and_then(|output| {
                 String::from_utf8_lossy(&output.stdout)
@@ -738,7 +782,7 @@ fn recommendation_provider_status() -> Vec<ProviderHealth> {
                     .find(|part| part.chars().next().is_some_and(char::is_numeric))
                     .map(str::to_owned)
             });
-        let auth = provider_process::command(binary)
+        let auth = command(&binary)
             .ok()
             .and_then(|mut command| command.args(auth_args).output().ok());
         let authenticated = auth.as_ref().is_some_and(|output| {
@@ -786,6 +830,18 @@ fn choose_healthy_provider(
         })
         .map(|health| health.provider.clone())
         .ok_or_else(|| "no installed recommendation provider is authenticated".into())
+}
+
+/// The provider to save at startup in place of the chosen one: another that is signed in, if the
+/// chosen one is not installed. A provider that is only signed out stays the user's choice.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn replacement_provider(
+    chosen: &str,
+    providers: &[ProviderHealth],
+    is_installed: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let provider = choose_healthy_provider(chosen, providers).ok()?;
+    (provider != chosen && !is_installed(chosen)).then_some(provider)
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1073,7 +1129,7 @@ async fn managed_sign_in_cancel() -> Result<(), String> {
 /// Signing out removes the account credential only; billing, keys, documents,
 /// and history are untouched, and cancellation happens in the billing portal.
 #[tauri::command]
-fn managed_sign_out(state: State<'_, AppState>) -> Result<(), String> {
+async fn managed_sign_out(state: State<'_, AppState>) -> Result<(), String> {
     let _operation = state.app_gate.try_begin()?;
     if state
         .live_meeting
@@ -1083,7 +1139,10 @@ fn managed_sign_out(state: State<'_, AppState>) -> Result<(), String> {
     {
         return Err("End the meeting before signing out.".into());
     }
-    managed::sign_out()
+    // Keep the UI responsive while sign-out waits for a token refresh on a slow network.
+    tauri::async_runtime::spawn_blocking(managed::sign_out)
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 /// Current account summary from the service, or null when signed out.
@@ -1238,7 +1297,7 @@ fn update_settings(
     {
         return Err("Stop the meeting before changing audio or assistance settings.".into());
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let (ServiceMode::Managed, ServiceMode::Byok) =
         (previous.service_mode, settings.service_mode)
     {
@@ -1339,19 +1398,23 @@ fn set_shortcut_recording(
             .map_err(|_| "settings lock poisoned")?
             .start_listening_shortcut
             .clone();
-        let shortcut = raw
-            .parse::<Shortcut>()
-            .map_err(|error| format!("invalid shortcut: {error}"))?;
+        let registered = app.global_shortcut().is_registered(raw.as_str());
         if active {
-            return app
-                .global_shortcut()
-                .unregister(shortcut)
-                .map_err(|error| error.to_string());
+            // Windows refuses to release a shortcut that it gave to another program.
+            if registered {
+                app.global_shortcut()
+                    .unregister(raw.as_str())
+                    .map_err(|error| error.to_string())?;
+            }
+            return Ok(());
         }
-        if !app.global_shortcut().is_registered(shortcut) {
-            return register_start_shortcut(&app, &raw);
-        }
-        Ok(())
+        let result = if registered {
+            Ok(())
+        } else {
+            register_start_shortcut(&app, &raw)
+        };
+        tray::update_shortcut_label(&app, &raw);
+        result
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -1477,10 +1540,30 @@ fn validate_shortcut(raw: &str) -> Result<(), String> {
         return Err("shortcut must contain a modifier and a main key".into());
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    raw.parse::<Shortcut>()
-        .map(|_| ())
-        .map_err(|error| format!("invalid shortcut: {error}"))?;
+    raw.parse::<Shortcut>().map(|_| ()).map_err(|error| {
+        log::warn!("rejected the shortcut {raw}: {error}");
+        "Savvy cannot use this key in a shortcut. Choose a different one.".to_owned()
+    })?;
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const SHORTCUT_PROBLEM: &str =
+    "This shortcut does not work. Another program may be using it. Choose a different one.";
+
+/// Why the saved shortcut does not start Savvy, if it does not.
+fn shortcut_problem(app: &AppHandle, state: &AppState) -> Option<String> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let settings = state.settings.lock().ok()?;
+        let shortcut = settings.start_listening_shortcut.as_str();
+        (!app.global_shortcut().is_registered(shortcut)).then(|| SHORTCUT_PROBLEM.to_owned())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, state);
+        None
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1498,7 +1581,10 @@ fn register_start_shortcut(app: &AppHandle, raw: &str) -> Result<(), String> {
                 let _ = app.emit("savvy://start-listening", ());
             }
         })
-        .map_err(|error| format!("could not register shortcut: {error}"))
+        .map_err(|error| {
+            log::warn!("the system refused the shortcut {raw}: {error}");
+            SHORTCUT_PROBLEM.to_owned()
+        })
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1556,6 +1642,9 @@ async fn get_preparation_snapshot(
     let client_id = client_id
         .map(|id| Uuid::parse_str(&id).map_err(|error| error.to_string()))
         .transpose()?;
+    if let Err(error) = finish_idle_interrupted_brief(&state, client_id) {
+        log::warn!("an interrupted brief could not be saved: {error}");
+    }
     let (client, brief) = {
         let mut storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
         // Retire the legacy shared guideline cache; meetings use a fresh snapshot.
@@ -1577,69 +1666,86 @@ async fn get_preparation_snapshot(
             .map_err(|error| error.to_string())?;
         (client, brief)
     };
-    let client = match client {
+    let mut client = match client {
         Some(client) => Some(rescan_client(&state, client).await?),
         None => None,
     };
+    if let Some(client) = &mut client {
+        // A deleted file stays switched off in case it returns, but the window must not count it.
+        if client.index_status == IndexStatus::Ready {
+            let folder = client.folder_path.clone();
+            client
+                .excluded_paths
+                .retain(|path| folder.join(path).is_file());
+        }
+    }
     Ok(PreparationSnapshot { client, brief })
 }
 
-/// Scans a client's folder and saves the result. Every scan lists and hashes the documents, but
-/// reads them only if they are not the ones that this launch already stored rows from.
+/// Scans a client's folder and saves the result. Every scan lists and hashes the documents that
+/// are switched on, but reads them only if they are not the ones that this launch already stored
+/// rows from.
 async fn rescan_client(
     state: &AppState,
     client: ClientWorkspace,
 ) -> Result<ClientWorkspace, String> {
-    let root = client.folder_path.clone();
-    let listing = tauri::async_runtime::spawn_blocking(move || list_source_scope(&root, client.id))
-        .await
-        .map_err(|error| error.to_string())?;
-    if let Some(saved) = commit_unchanged_documents(state, client.id, &listing)? {
-        return Ok(saved);
-    }
-    let documents = listing.document_ids();
-    let (readiness, chunks) = tauri::async_runtime::spawn_blocking(move || {
-        read_source_scope(
-            &client.folder_path,
-            ContextSourceKind::Client,
-            client.id,
-            listing,
-        )
+    let scanned = client.clone();
+    let listing = tauri::async_runtime::spawn_blocking(move || {
+        list_source_scope(&scanned.folder_path, scanned.id, &scanned.excluded_paths)
     })
     .await
     .map_err(|error| error.to_string())?;
-    commit_read_documents(state, client.id, documents, &readiness, &chunks)
+    if let Some(saved) = commit_unchanged_documents(state, &client, &listing)? {
+        return Ok(saved);
+    }
+    let documents = listing.documents.clone();
+    let (root, client_id) = (client.folder_path.clone(), client.id);
+    let (readiness, chunks) = tauri::async_runtime::spawn_blocking(move || {
+        read_source_scope(&root, ContextSourceKind::Client, client_id, listing)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    commit_read_documents(state, &client, documents, &readiness, &chunks)
 }
 
 /// Saves a scan that listed the documents this launch already stored rows from. Returns `None`
-/// if they have to be read.
+/// if they have to be read. Rows of a document that is switched off now may stay, because a
+/// meeting leaves them out.
 fn commit_unchanged_documents(
     state: &AppState,
-    client_id: Uuid,
+    scanned: &ClientWorkspace,
     listing: &SourceListing,
 ) -> Result<Option<ClientWorkspace>, String> {
     // Compare and save under one lock, so nothing can replace the rows in between.
     let mut storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
-    if listing.readiness.index_status != IndexStatus::Ready
-        || storage.indexed_documents(client_id) != Some(listing.document_ids().as_slice())
-    {
+    let unchanged = storage
+        .indexed_documents(scanned.id)
+        .is_some_and(|indexed| {
+            indexed
+                .iter()
+                .filter(|document| !scanned.excluded_paths.contains(&document.relative_path))
+                .eq(&listing.documents)
+        });
+    if listing.readiness.index_status != IndexStatus::Ready || !unchanged {
         return Ok(None);
     }
-    commit_client_scan(&mut storage, client_id, &listing.readiness, None).map(Some)
+    commit_client_scan(&mut storage, scanned, &listing.readiness, None).map(Some)
 }
 
 /// Saves a scan that read the documents, and records which ones its rows came from.
 fn commit_read_documents(
     state: &AppState,
-    client_id: Uuid,
-    documents: Vec<Uuid>,
+    scanned: &ClientWorkspace,
+    documents: Vec<SourceDocument>,
     readiness: &SourceReadiness,
     chunks: &[IndexedSourceChunk],
 ) -> Result<ClientWorkspace, String> {
     let mut storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
-    let saved = commit_client_scan(&mut storage, client_id, readiness, Some(chunks))?;
-    let indexed = (readiness.index_status == IndexStatus::Ready).then_some(documents);
-    storage.set_indexed_documents(client_id, indexed);
+    let saved = commit_client_scan(&mut storage, scanned, readiness, Some(chunks))?;
+    if saved.excluded_paths == scanned.excluded_paths {
+        let indexed = (readiness.index_status == IndexStatus::Ready).then_some(documents);
+        storage.set_indexed_documents(scanned.id, indexed);
+    }
     Ok(saved)
 }
 
@@ -1648,7 +1754,7 @@ fn commit_read_documents(
 // Without chunks the stored rows stay, because they already match this scan.
 fn commit_client_scan(
     storage: &mut Storage,
-    client_id: Uuid,
+    scanned: &ClientWorkspace,
     readiness: &SourceReadiness,
     chunks: Option<&[IndexedSourceChunk]>,
 ) -> Result<ClientWorkspace, String> {
@@ -1656,8 +1762,13 @@ fn commit_client_scan(
         .list_clients()
         .map_err(|error| error.to_string())?
         .into_iter()
-        .find(|client| client.id == client_id)
+        .find(|client| client.id == scanned.id)
         .ok_or_else(|| "client was removed while its documents were being scanned".to_owned())?;
+    // Switching documents on or off starts a scan of its own. Leave the rows to that one,
+    // because this scan may not have read a document that counts now.
+    if client.excluded_paths != scanned.excluded_paths {
+        return Ok(client);
+    }
     client.index_status = readiness.index_status;
     client.index_problem = readiness.index_problem.clone();
     let succeeded = readiness.index_status == IndexStatus::Ready;
@@ -1675,7 +1786,7 @@ fn commit_client_scan(
 
 #[cfg(test)]
 fn scan_readiness(root: &Path, client_id: Uuid) -> SourceReadiness {
-    scan_source_scope(root, ContextSourceKind::Client, client_id).0
+    scan_source_scope(root, ContextSourceKind::Client, client_id, &[]).0
 }
 
 /// A folder's documents, listed and hashed but not read yet.
@@ -1686,32 +1797,35 @@ struct SourceListing {
     time_left: std::time::Duration,
 }
 
-impl SourceListing {
-    fn document_ids(&self) -> Vec<Uuid> {
-        self.documents.iter().map(|document| document.id).collect()
-    }
-}
-
-fn list_source_scope(root: &Path, scope_id: Uuid) -> SourceListing {
+/// Lists the documents in a folder. Those in `excluded` count, but are not opened.
+fn list_source_scope(root: &Path, scope_id: Uuid, excluded: &[PathBuf]) -> SourceListing {
     let checked_at = Some(Utc::now());
     let started = std::time::Instant::now();
-    let (index_status, index_problem, documents) = match scan_folder(scope_id, root) {
+    let excluded = excluded
+        .iter()
+        .map(PathBuf::as_path)
+        .collect::<HashSet<_>>();
+    let scan = scan_folder(scope_id, root, |path| excluded.contains(path));
+    let (index_status, index_problem, documents, document_count) = match scan {
         Ok(mut report) => {
             report
                 .documents
                 .retain(|document| !is_generated_brief(&document.relative_path));
-            (IndexStatus::Ready, None, report.documents)
+            report.skipped.retain(|path| !is_generated_brief(path));
+            let count = report.documents.len() + report.skipped.len();
+            (IndexStatus::Ready, None, report.documents, count)
         }
         Err(error) => {
             log::warn!("source scan failed for {}: {error}", root.display());
-            (IndexStatus::Failed, Some(error.explain(root)), Vec::new())
+            let problem = Some(error.explain(root));
+            (IndexStatus::Failed, problem, Vec::new(), 0)
         }
     };
     SourceListing {
         readiness: SourceReadiness {
             index_status,
             index_problem,
-            document_count: documents.len(),
+            document_count,
             checked_at,
         },
         documents,
@@ -1723,8 +1837,10 @@ fn scan_source_scope(
     root: &Path,
     kind: ContextSourceKind,
     scope_id: Uuid,
+    excluded: &[PathBuf],
 ) -> (SourceReadiness, Vec<IndexedSourceChunk>) {
-    read_source_scope(root, kind, scope_id, list_source_scope(root, scope_id))
+    let listing = list_source_scope(root, scope_id, excluded);
+    read_source_scope(root, kind, scope_id, listing)
 }
 
 /// Extracts and chunks the listed documents. If one cannot be read, there are no chunks at all.
@@ -2008,14 +2124,14 @@ fn remove_meeting_files(
     ) {
         return Err("stop the meeting before deleting it".into());
     }
-    if let Some(path) = &session.audio_path {
-        if path.parent() != Some(recordings_directory)
-            || path.extension().and_then(|value| value.to_str()) != Some("wav")
-        {
-            return Err("recording path is outside Savvy's recordings directory".into());
+    // The stored path names the folder of the computer that recorded the meeting, so look for
+    // the file in today's folder. Nothing outside it is ever deleted.
+    if let Some(name) = session.audio_path.as_deref().and_then(Path::file_name) {
+        let path = recordings_directory.join(name);
+        if path.extension().is_some_and(|extension| extension == "wav") {
+            remove_file_if_present(&path)?;
+            remove_file_if_present(&path.with_extension("wav.part"))?;
         }
-        remove_file_if_present(path)?;
-        remove_file_if_present(&path.with_extension("wav.part"))?;
     }
     remove_file_if_present(&recordings_directory.join(format!("{}-transcript.txt", session.id)))
 }
@@ -2056,16 +2172,20 @@ fn cleanup_expired_meetings(
             }
         })
         .collect::<Vec<_>>();
+    let mut removed = 0;
     for session in &expired {
-        remove_meeting_files(session, recordings_directory)?;
-        if !storage
-            .delete_session(session.id)
-            .map_err(|error| error.to_string())?
-        {
-            return Err("meeting disappeared during retention cleanup".into());
+        let id = session.id;
+        let result = remove_meeting_files(session, recordings_directory).and_then(|()| {
+            let deleted = storage.delete_session(id);
+            deleted.map_err(|error| error.to_string())
+        });
+        // The next start tries again. The other meetings must not wait for this one.
+        match result {
+            Ok(_) => removed += 1,
+            Err(error) => log::warn!("expired meeting {id} could not be removed: {error}"),
         }
     }
-    Ok(expired.len())
+    Ok(removed)
 }
 
 fn cleanup_orphaned_meeting_files(
@@ -2093,8 +2213,10 @@ fn cleanup_orphaned_meeting_files(
             .or_else(|| name.strip_suffix("-transcript.txt"))
             .and_then(|id| Uuid::parse_str(id).ok());
         if id.is_some_and(|id| !sessions.contains(&id)) {
-            remove_file_if_present(&path)?;
-            removed += 1;
+            match remove_file_if_present(&path) {
+                Ok(()) => removed += 1,
+                Err(error) => log::warn!("orphaned file {name} could not be removed: {error}"),
+            }
         }
     }
     Ok(removed)
@@ -2135,7 +2257,8 @@ async fn add_client_folder(
     let mut client = ClientWorkspace::new(name, canonical.clone());
     client.index_status = IndexStatus::Indexing;
 
-    let (readiness, chunks) = scan_source_scope(&canonical, ContextSourceKind::Client, client.id);
+    let (readiness, chunks) =
+        scan_source_scope(&canonical, ContextSourceKind::Client, client.id, &[]);
     if readiness.index_status != IndexStatus::Ready {
         let problem = readiness.index_problem.unwrap_or_default();
         return Err(format!(
@@ -2163,29 +2286,25 @@ async fn list_client_documents(
 ) -> Result<Vec<savvy_domain::ClientDocument>, String> {
     let client = find_client(&state, &client_id)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let report = scan_folder(client.id, &client.folder_path)
+        // The list only needs names. It opens nothing, so that a document which Savvy cannot
+        // open is still there to be switched off.
+        let report = scan_folder(client.id, &client.folder_path, |_| true)
             .map_err(|error| error.explain(&client.folder_path))?;
         let excluded = client.excluded_paths.iter().collect::<HashSet<_>>();
+        let unsupported = report.ignored.into_iter().filter(|path| path.is_relative());
         let mut documents = report
-            .documents
+            .skipped
             .into_iter()
-            .filter(|document| !is_generated_brief(&document.relative_path))
-            .map(|document| savvy_domain::ClientDocument {
-                included: !excluded.contains(&document.relative_path),
-                kind: Some(document.kind),
-                relative_path: document.relative_path,
+            .filter(|path| !is_generated_brief(path))
+            .chain(unsupported)
+            .map(|relative_path| {
+                let kind = savvy_dossier::document_kind(&relative_path);
+                savvy_domain::ClientDocument {
+                    included: kind.is_some() && !excluded.contains(&relative_path),
+                    kind,
+                    relative_path,
+                }
             })
-            .chain(
-                report
-                    .ignored
-                    .into_iter()
-                    .filter(|path| path.is_relative())
-                    .map(|relative_path| savvy_domain::ClientDocument {
-                        relative_path,
-                        kind: None,
-                        included: false,
-                    }),
-            )
             .collect::<Vec<_>>();
         documents.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
         Ok(documents)
@@ -2285,10 +2404,8 @@ struct SourceProviderEntry {
 
 static SOURCE_PROVIDERS: std::sync::LazyLock<Vec<SourceProviderEntry>> =
     std::sync::LazyLock::new(|| {
-        serde_json::from_str(include_str!(
-            "../../backend/src/source-providers.json"
-        ))
-        .expect("valid source provider catalog")
+        serde_json::from_str(include_str!("../../backend/src/source-providers.json"))
+            .expect("valid source provider catalog")
     });
 
 fn source_filename(source: &SourceRecord) -> Result<PathBuf, String> {
@@ -2386,25 +2503,22 @@ fn fetched(source: &SourceRecord) -> Result<FetchedSource, String> {
 }
 
 /// Does what `rescan_client` does, but blocks, and saves nothing if the scan fails.
-fn reindex_client(
-    state: &AppState,
-    client_id: Uuid,
-    root: &Path,
-) -> Result<ClientWorkspace, String> {
-    let listing = list_source_scope(root, client_id);
-    if let Some(saved) = commit_unchanged_documents(state, client_id, &listing)? {
+fn reindex_client(state: &AppState, client: &ClientWorkspace) -> Result<ClientWorkspace, String> {
+    let root = &client.folder_path;
+    let listing = list_source_scope(root, client.id, &client.excluded_paths);
+    if let Some(saved) = commit_unchanged_documents(state, client, &listing)? {
         return Ok(saved);
     }
-    let documents = listing.document_ids();
+    let documents = listing.documents.clone();
     let (readiness, chunks) =
-        read_source_scope(root, ContextSourceKind::Client, client_id, listing);
+        read_source_scope(root, ContextSourceKind::Client, client.id, listing);
     if readiness.index_status != IndexStatus::Ready {
         let problem = readiness.index_problem.unwrap_or_default();
         return Err(format!(
             "The client folder could not be indexed after source refresh. {problem}"
         ));
     }
-    commit_read_documents(state, client_id, documents, &readiness, &chunks)
+    commit_read_documents(state, client, documents, &readiness, &chunks)
 }
 
 #[tauri::command]
@@ -2512,8 +2626,12 @@ fn save_connected_source(
         });
     }
     let mut result = (|| {
-        let (readiness, chunks) =
-            scan_source_scope(&client.folder_path, ContextSourceKind::Client, client.id);
+        let (readiness, chunks) = scan_source_scope(
+            &client.folder_path,
+            ContextSourceKind::Client,
+            client.id,
+            &client.excluded_paths,
+        );
         if readiness.index_status != IndexStatus::Ready {
             let problem = readiness.index_problem.unwrap_or_default();
             return Err(format!(
@@ -2672,7 +2790,7 @@ fn refresh_connected_sources_inner(
             .save_client(&client)
             .map_err(|error| error.to_string())?;
     }
-    reindex_client(state, client.id, &client.folder_path)?;
+    reindex_client(state, &client)?;
     Ok(results)
 }
 
@@ -2827,8 +2945,20 @@ async fn generate_brief_draft(
     }
     let scope_guard = BriefScope(client_id);
     validate_brief_prompt(&instructions)?;
+    let payer = brief_payer(managed_work.is_some())?;
+    let standalone_directory = briefs_directory(&state)?;
     let (client, next_version) = {
         let storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
+        let directory = brief_scope_directory(&standalone_directory, client_id);
+        let interrupted = finish_interrupted_brief(&storage, &directory).map_err(|error| {
+            format!("Savvy could not finish saving your previous brief. Fix this, then try again: {error}")
+        })?;
+        // The same request again gets the brief that was already generated and paid for.
+        if let Some((brief, paid_by)) = interrupted {
+            if paid_by == payer && brief.custom_instructions == instructions.trim() {
+                return Ok(brief);
+            }
+        }
         let client = client_id
             .map(|id| {
                 storage
@@ -2850,7 +2980,6 @@ async fn generate_brief_draft(
         .lock()
         .map_err(|_| "settings lock poisoned")?
         .clone();
-    let standalone_directory = briefs_directory(&state)?;
     let (brief, _scope_guard) = tauri::async_runtime::spawn_blocking(move || {
         let result = generate_brief_from_sources(
             client,
@@ -2875,9 +3004,84 @@ async fn generate_brief_draft(
         ));
     }
     if let Some(parent) = brief.document_path.as_ref().and_then(|p| p.parent()) {
-        let _ = fs::remove_file(parent.join(".pending-brief.json"));
+        let _ = fs::remove_file(parent.join(PENDING_BRIEF));
     }
     Ok(brief)
+}
+
+/// Holds a generated brief until its document and history are saved.
+const PENDING_BRIEF: &str = ".pending-brief.json";
+
+/// Who pays for a brief that is requested now. With your own providers, nobody.
+fn brief_payer(managed: bool) -> Result<serde_json::Value, String> {
+    if managed {
+        managed::brief_recovery_binding()
+    } else {
+        Ok(serde_json::Value::Null)
+    }
+}
+
+/// Finishes an interrupted save, unless a brief for this client is being generated right now.
+fn finish_idle_interrupted_brief(state: &AppState, client_id: Option<Uuid>) -> Result<(), String> {
+    // Held until the end, so that no generation can start in between.
+    let scopes = BRIEF_SCOPES.lock().map_err(|_| "brief scope lock")?;
+    if scopes.contains_key(&client_id) {
+        return Ok(());
+    }
+    let directory = brief_scope_directory(&briefs_directory(state)?, client_id);
+    let storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
+    finish_interrupted_brief(&storage, &directory).map(|_| ())
+}
+
+/// Finishes the save that a crash or a full disk interrupted, so that a brief which was paid for
+/// is neither lost nor in the way of the next one. Returns it with its payer, unless the user has
+/// chosen another brief since. Then it only becomes a file next to that one.
+fn finish_interrupted_brief(
+    storage: &Storage,
+    directory: &Path,
+) -> Result<Option<(NegotiationBrief, serde_json::Value)>, String> {
+    let pending_path = directory.join(PENDING_BRIEF);
+    if !pending_path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&pending_path).map_err(|error| error.to_string())?;
+    let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).and_then(|value| {
+        let payer = value.get("_savvyFunding").cloned().unwrap_or_default();
+        serde_json::from_value::<NegotiationBrief>(value).map(|brief| (brief, payer))
+    });
+    let (mut brief, payer) = match parsed {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            // There is no brief in it to save. Keep the file, but out of the way.
+            let kept = directory.join(format!(".damaged-brief-{}.json", Uuid::new_v4()));
+            fs::rename(&pending_path, &kept).map_err(|error| error.to_string())?;
+            log::error!("kept an unreadable brief as {}: {error}", kept.display());
+            return Ok(None);
+        }
+    };
+    let saved = storage
+        .get_brief(brief.id)
+        .map_err(|error| error.to_string())?;
+    if let Some(saved) = saved {
+        brief = saved;
+    } else {
+        save_generated_document(&mut brief, directory)?;
+        let latest = storage
+            .latest_brief_for_client(brief.client_id)
+            .map_err(|error| error.to_string())?;
+        if let Some(latest) = latest {
+            if latest.created_at > brief.created_at {
+                remove_file_if_present(&pending_path)?;
+                return Ok(None);
+            }
+            brief.version = brief.version.max(latest.version + 1);
+        }
+        storage
+            .save_brief(&brief)
+            .map_err(|error| error.to_string())?;
+    }
+    remove_file_if_present(&pending_path)?;
+    Ok(Some((brief, payer)))
 }
 
 fn find_brief_job(
@@ -2940,28 +3144,8 @@ fn generate_brief_from_sources(
     job.check()?;
     let directory = brief_scope_directory(&standalone_directory, client.as_ref().map(|c| c.id));
     create_private_directory(&directory).map_err(|e| e.to_string())?;
-    let pending_path = directory.join(".pending-brief.json");
-    let pending_owner = if settings.service_mode.is_managed() {
-        managed::brief_recovery_binding()?
-    } else {
-        serde_json::Value::Null
-    };
-    if pending_path.exists() {
-        let value: serde_json::Value =
-            serde_json::from_slice(&fs::read(&pending_path).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-        validate_pending_brief_funding(&value, &pending_owner)?;
-        let mut saved: NegotiationBrief =
-            serde_json::from_value(value).map_err(|e| e.to_string())?;
-        if saved.custom_instructions != instructions.trim() {
-            return Err(
-                "Retry the previous brief to finish saving it before generating another.".into(),
-            );
-        }
-        job.commit(true)?;
-        save_generated_document(&mut saved, &directory)?;
-        return Ok(saved);
-    }
+    let pending_path = directory.join(PENDING_BRIEF);
+    let pending_owner = brief_payer(settings.service_mode.is_managed())?;
     let client_evidence = client
         .as_ref()
         .map(|client| {
@@ -3052,21 +3236,6 @@ fn generate_brief_from_sources(
     Ok(brief)
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
-fn validate_pending_brief_funding(
-    value: &serde_json::Value,
-    expected: &serde_json::Value,
-) -> Result<(), String> {
-    if value
-        .get("_savvyFunding")
-        .unwrap_or(&serde_json::Value::Null)
-        != expected
-    {
-        return Err("Saved brief funding differs from the current identity or payer. The pending file is preserved; finish saving it with its original account and payer. Older managed drafts without funding metadata must be recovered from their local pending file.".into());
-    }
-    Ok(())
-}
-
 fn checked_brief_markdown(brief: &NegotiationBrief) -> Result<String, String> {
     let markdown = render_brief_markdown(brief);
     if markdown.len() as u64 > MAX_BRIEF_DOCUMENT_BYTES {
@@ -3079,17 +3248,16 @@ fn checked_brief_markdown(brief: &NegotiationBrief) -> Result<String, String> {
 
 fn save_generated_document(brief: &mut NegotiationBrief, directory: &Path) -> Result<(), String> {
     let path = directory.join(format!("savvy-brief-v{}-{}.md", brief.version, brief.id));
-    let markdown = checked_brief_markdown(brief)?;
+    let mut markdown = checked_brief_markdown(brief)?;
     if path.exists() {
-        if read_brief_document(&path)? != markdown {
-            return Err("Saved brief document changed; recovery will not overwrite it.".into());
-        }
+        // An interrupted save got this far. If the document was edited since, the edit counts.
+        markdown = read_brief_document(&path)?;
     } else {
         write_new_file_atomically(&path, &markdown)?;
     }
     brief.document_path = Some(path);
     brief.document_content = markdown;
-    Ok(())
+    brief_document::synchronize(brief)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -3131,16 +3299,14 @@ fn collect_brief_evidence_for_job(
         let folder = root.file_name().unwrap_or_default().to_string_lossy();
         format!("The folder {folder} could not be read. {problem}")
     };
-    let report = scan_folder(client_id, root).map_err(|error| unreadable(error.explain(root)))?;
-    let excluded = excluded_paths.iter().collect::<HashSet<_>>();
-    let is_skipped =
-        |path: &Path| is_generated_brief(path) || excluded.contains(&path.to_path_buf());
-    let document_count = report
-        .documents
+    let excluded = excluded_paths
         .iter()
-        .filter(|document| !is_skipped(&document.relative_path))
-        .count()
-        .max(1);
+        .map(PathBuf::as_path)
+        .collect::<HashSet<_>>();
+    let is_skipped = |path: &Path| is_generated_brief(path) || excluded.contains(path);
+    let report = scan_folder(client_id, root, is_skipped)
+        .map_err(|error| unreadable(error.explain(root)))?;
+    let document_count = report.documents.len().max(1);
     let per_document = (max_chars / document_count).clamp(1_000, MAX_DOCUMENT_CHARS);
     let mut evidence = Vec::new();
     let mut total_chars = 0;
@@ -3149,7 +3315,7 @@ fn collect_brief_evidence_for_job(
         if let Some(job) = job {
             job.check()?;
         }
-        if total_chars >= max_chars || is_skipped(&document.relative_path) {
+        if total_chars >= max_chars {
             continue;
         }
         if std::time::Instant::now() >= deadline {
@@ -3565,6 +3731,10 @@ fn import_brief_document(
     take_path_grant(&state, Path::new(&path))?;
     let path = selected_brief_path(path)?;
     let document_content = read_brief_document(&path)?;
+    // One that still waits to be saved is older, so it must not become the current brief later.
+    if let Err(error) = finish_idle_interrupted_brief(&state, client_id) {
+        log::warn!("an interrupted brief could not be saved: {error}");
+    }
     let response_language = state
         .settings
         .lock()
@@ -3656,10 +3826,12 @@ fn refresh_brief_from_document(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn start_meeting(
     client_id: Option<String>,
     brief_id: Option<String>,
     expected_brief_hash: Option<String>,
+    objective: String,
     exclude_source_paths: Vec<String>,
     stale_source_paths: Vec<String>,
     funding: Option<managed::FundingChoice>,
@@ -3687,6 +3859,7 @@ async fn start_meeting(
             client_id,
             brief_id,
             expected_brief_hash,
+            &objective,
             (exclude_source_paths, stale_source_paths),
             session_id,
             app,
@@ -3744,10 +3917,12 @@ async fn run_meeting_command<T: Send + 'static>(
         .map_err(|error| error.to_string())?
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_meeting_inner(
     client_id: Option<String>,
     brief_id: Option<String>,
     expected_brief_hash: Option<String>,
+    objective: &str,
     source_choices: (Vec<String>, Vec<String>),
     session_id: Uuid,
     app: &AppHandle,
@@ -3792,6 +3967,7 @@ fn start_meeting_inner(
         general_guidelines_brief(&settings)
     };
     brief.response_language = recommendation_language(&meeting_language);
+    add_objective(&mut brief, objective);
     let (exclude_source_paths, stale_source_paths) = source_choices;
     let call_excluded = exclude_source_paths
         .into_iter()
@@ -3845,7 +4021,11 @@ fn start_meeting_inner(
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         let path = recordings_directory(state)?.join(format!("{}.wav", session.id));
-        let capture = Capture::start(&settings, path.clone())?;
+        let (failed, failures) = tokio::sync::mpsc::unbounded_channel();
+        let capture = Capture::start(&settings, path.clone(), move |message| {
+            log::error!("{message}");
+            let _ = failed.send(message);
+        })?;
         log::info!("microphone capture started");
         play_configured_feedback(state, true);
         let session = MeetingSession {
@@ -3888,6 +4068,7 @@ fn start_meeting_inner(
             return Err("another meeting is already active".into());
         }
         let live = guard.insert(live);
+        let mut warning = None;
         let outcome = {
             let storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
             resume_live_phase(
@@ -3901,6 +4082,7 @@ fn start_meeting_inner(
                 },
                 |sources| {
                     claim?;
+                    warning = sources.warning();
                     TranscriptionStream::start(app, &settings, service_mode, sources, session_id)
                 },
             )
@@ -3919,17 +4101,40 @@ fn start_meeting_inner(
         let session = live.session.clone();
         drop(guard);
         prepare_providers(app, state, session.id);
+        overlay::show(app, &settings);
+        announce_meeting(app, &session, warning, Some(failures));
         if let ResumeOutcome::StreamUnavailable(error) = outcome {
             log::error!("live transcription unavailable: {error}");
             report_stream_unavailable(app, service_mode, session_id, &error);
         }
-        overlay::show(app, &settings);
-        // The transition is committed; notification failure must not undo its result.
-        if let Err(error) = app.emit("meeting://session", &session) {
-            log::warn!("could not emit committed meeting state: {error}");
-        }
         time_left::watch(app, session_id);
         Ok(session)
+    }
+}
+
+/// Tells the windows about a meeting that records now, and then what it cannot hear or save. In
+/// the other order the message is lost, because a window that opens a meeting clears older ones.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn announce_meeting(
+    app: &AppHandle<impl tauri::Runtime>,
+    session: &MeetingSession,
+    warning: Option<String>,
+    recording_failures: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
+) {
+    // The transition is committed; notification failure must not undo its result.
+    if let Err(error) = app.emit("meeting://session", session) {
+        log::warn!("could not emit committed meeting state: {error}");
+    }
+    if let Some(warning) = warning {
+        let _ = app.emit("meeting://provider-error", warning);
+    }
+    if let Some(mut failures) = recording_failures {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            while let Some(message) = failures.recv().await {
+                let _ = app.emit("meeting://capture-error", message);
+            }
+        });
     }
 }
 
@@ -3962,7 +4167,8 @@ fn current_guideline_sources(root: Option<&Path>) -> Result<Vec<SourceReference>
         return Ok(Vec::new());
     };
     let root = root.canonicalize().map_err(|_| "The guidance folder is unavailable. Choose an accessible folder or remove it in settings.".to_owned())?;
-    let (readiness, chunks) = scan_source_scope(&root, ContextSourceKind::Guideline, Uuid::nil());
+    let (readiness, chunks) =
+        scan_source_scope(&root, ContextSourceKind::Guideline, Uuid::nil(), &[]);
     if readiness.index_status != IndexStatus::Ready {
         let problem = readiness.index_problem.unwrap_or_default();
         return Err(format!("The guidance folder could not be read. {problem} Fix this or remove the folder in settings before starting."));
@@ -4179,6 +4385,19 @@ fn general_guidelines_brief(settings: &AppSettings) -> NegotiationBrief {
         document_path: None,
         document_content,
         created_at: Utc::now(),
+    }
+}
+
+/// Puts the objective typed on Prepare in front of the brief's text, because the model never sees
+/// `NegotiationBrief::objective` itself. Without a brief, that text is the general guidelines.
+/// The heading ranks it: next to a brief's own objective, the model otherwise follows that one.
+fn add_objective(brief: &mut NegotiationBrief, objective: &str) {
+    let objective = objective.trim();
+    if !objective.is_empty() {
+        let text = &brief.document_content;
+        brief.document_content = format!(
+            "## Objective for this meeting, before any objective below\n\n{objective}\n\n{text}"
+        );
     }
 }
 
@@ -4624,6 +4843,7 @@ fn skip_generation_without_provider(
     let message = if managed_mode {
         format!("Advice is unavailable: {error}")
     } else {
+        let error = error.trim_end_matches('.');
         format!("Advice is unavailable: {error}. Sign in to Codex or Claude Code in Settings.")
     };
     if trigger == Trigger::Manual {
@@ -4711,7 +4931,7 @@ fn cancel_active_generation(app: &AppHandle, live: &mut LiveMeeting) {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn fail_generation(
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
     state: &AppState,
     token: GenerationToken,
     trigger: Trigger,
@@ -4726,7 +4946,7 @@ fn fail_generation(
     if let Some(sequence) = sequence {
         let event_message = if trigger == Trigger::Opportunity {
             log::warn!(
-                "opportunity generation failed session={} generation={} revision={}",
+                "opportunity generation failed session={} generation={} revision={}: {message}",
                 token.session_id,
                 token.generation_id,
                 token.transcript_revision
@@ -4835,17 +5055,7 @@ impl TranscriptionStream {
         let mut frames = vec![(AudioSource::Microphone, sources.microphone)];
         match sources.system {
             SystemSource::Frames(system) => frames.push((AudioSource::System, system)),
-            SystemSource::Off => {}
-            SystemSource::Unavailable(error) => {
-                log::warn!("system audio capture unavailable: {error}");
-                let _ = app.emit(
-                    "meeting://provider-error",
-                    format!(
-                        "System audio unavailable; your microphone still works: {error}. {}",
-                        system_audio_help()
-                    ),
-                );
-            }
+            SystemSource::Off | SystemSource::Unavailable(_) => {}
         }
         let system_available = frames.len() > 1;
         let (stop, stop_receiver) = tokio::sync::watch::channel(false);
@@ -5176,6 +5386,7 @@ fn is_terminal_managed_failure(message: &str) -> bool {
         "session_conflict",
         "session_ended",
         "payment_pending",
+        "no_seat",
         "assistance_paused",
         "capture_unavailable",
     ]
@@ -5193,6 +5404,8 @@ fn managed_stream_message(message: &str, label: &str) -> String {
         format!("Savvy assistance paused: {label} capture stopped supplying audio. {recovery}")
     } else if message.contains("quota_exhausted") {
         "Savvy assistance paused: your included time ran out. Add time, then explicitly resume the meeting.".to_owned()
+    } else if message.contains("no_seat") {
+        "Savvy assistance paused: your organization seat is no longer available. Ask the owner for a seat and resume, or stop this meeting and start a new one with personal funding.".to_owned()
     } else if message.contains("sign_in_required") {
         "Savvy assistance paused: sign in to your Savvy account again in Settings.".to_owned()
     } else if message.contains("assistance_paused") {
@@ -5252,8 +5465,12 @@ fn spawn_transcription_stream(
     source: AudioSource,
 ) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
-        loop {
-            let result = stream_transcription(
+        let label = match source {
+            AudioSource::Microphone => "microphone",
+            AudioSource::System => "system audio",
+        };
+        let connect = || {
+            stream_transcription(
                 stream.provider,
                 &stream.model,
                 &stream.language,
@@ -5263,47 +5480,71 @@ fn spawn_transcription_stream(
                 transcripts.clone(),
                 source,
             )
-            .await;
-            let Err(error) = result else {
-                break;
-            };
-            if *stop.borrow() {
-                break;
-            }
-            let label = match source {
-                AudioSource::Microphone => "microphone",
-                AudioSource::System => "system audio",
-            };
-            let error = match error {
-                TranscriptionError::Rejected(reason) => {
-                    log::error!("{label} transcription stopped: {reason}");
-                    let _ = app.emit(
-                        "meeting://provider-error",
-                        format!(
-                            "Live {label} transcription stopped: {reason}. Check the transcription API key in Settings."
-                        ),
-                    );
-                    pause_without_transcription(app.clone(), stream.session_id);
-                    break;
-                }
-                TranscriptionError::Failed(reason) => reason,
-            };
-            log::warn!("{label} transcription disconnected: {error}");
+        };
+        let streamed = stream_until_stopped(&app, stream.session_id, label, stop.clone(), connect);
+        if let Err(reason) = streamed.await {
+            log::error!("{label} transcription stopped: {reason}");
             let _ = app.emit(
                 "meeting://provider-error",
-                format!("Live {label} transcription interrupted; reconnecting: {error}"),
+                format!(
+                    "Live {label} transcription stopped: {reason}. Check the transcription API key in Settings."
+                ),
             );
-            let mut retry_stop = stop.clone();
-            tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
-                changed = retry_stop.changed() => {
-                    if changed.is_err() || *retry_stop.borrow() {
-                        break;
-                    }
+            pause_without_transcription(app, stream.session_id);
+        }
+    })
+}
+
+/// Connects again 15 seconds after each dropped connection, with a warning on screen until the
+/// new one holds. Ends when the meeting stops, or with the reason if the key is refused.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+async fn stream_until_stopped<F>(
+    app: &AppHandle<impl tauri::Runtime>,
+    session_id: Uuid,
+    label: &str,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    connect: impl Fn() -> F,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), TranscriptionError>>,
+{
+    let mut warning = None;
+    loop {
+        let clear_warning = async {
+            if let Some(message) = warning.take() {
+                // Connected by then, and for two seconds: a provider can accept a connection
+                // and refuse it right after.
+                let holds =
+                    savvy_transcription::CONNECT_TIMEOUT + std::time::Duration::from_secs(2);
+                tokio::time::sleep(holds).await;
+                let recovered = serde_json::json!({"sessionId": session_id, "message": message});
+                let _ = app.emit("meeting://stream-recovered", recovered);
+            }
+            std::future::pending().await
+        };
+        let result = tokio::select! {
+            result = connect() => result,
+            never = clear_warning => never,
+        };
+        let reason = match result {
+            Ok(()) => return Ok(()),
+            Err(_) if *stop.borrow() => return Ok(()),
+            Err(TranscriptionError::Rejected(reason)) => return Err(reason),
+            Err(TranscriptionError::Failed(reason)) => reason,
+        };
+        log::warn!("{label} transcription disconnected: {reason}");
+        let message = format!("Live {label} transcription interrupted; reconnecting: {reason}");
+        let _ = app.emit("meeting://provider-error", &message);
+        warning = Some(message);
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return Ok(());
                 }
             }
         }
-    })
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -5453,6 +5694,7 @@ fn resume_live_meeting(
         .as_mut()
         .filter(|live| live.session.id == session_id)
         .ok_or_else(not_active)?;
+    let mut warning = None;
     let outcome = {
         let storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
         resume_live_phase(
@@ -5466,15 +5708,14 @@ fn resume_live_meeting(
             },
             |sources| {
                 claim?;
+                warning = sources.warning();
                 TranscriptionStream::start(app, &settings, mode, sources, session_id)
             },
         )
     };
     let session = live.session.clone();
     drop(guard);
-    if let Err(error) = app.emit("meeting://session", &session) {
-        log::warn!("could not emit listening state: {error}");
-    }
+    announce_meeting(app, &session, warning, None);
     match outcome? {
         ResumeOutcome::Recording => time_left::watch(app, session_id),
         ResumeOutcome::StreamUnavailable(error) => {
@@ -5536,6 +5777,15 @@ fn run_resume_operation<T>(operation: impl FnOnce() -> Result<T, String>) -> Res
     operation()
 }
 
+/// Whether this meeting is still here and paused.
+fn waits_for_resume(live: &Mutex<Option<LiveMeeting>>, session_id: Uuid) -> bool {
+    live.lock().is_ok_and(|live| {
+        live.as_ref().is_some_and(|live| {
+            live.session.id == session_id && matches!(live.phase, LivePhase::Paused)
+        })
+    })
+}
+
 #[tauri::command]
 async fn resume_meeting(session_id: String, app: AppHandle) -> Result<MeetingSession, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -5571,10 +5821,6 @@ async fn resume_meeting(session_id: String, app: AppHandle) -> Result<MeetingSes
                     }
                     return Err(error);
                 }
-                if let Err(error) = managed::prepare_session(&session_id) {
-                    let _ = managed::stop_session(&session_id);
-                    return Err(error);
-                }
             }
             // The stream is installed before either the meeting-control or resume lock
             // is released, so a deferred restart cannot attach after a later pause.
@@ -5590,7 +5836,9 @@ async fn resume_meeting(session_id: String, app: AppHandle) -> Result<MeetingSes
             if managed && result.is_err() {
                 // Finish cleanup while owning the resume slot. A later retry cannot
                 // succeed only to be stopped by cleanup from this failed attempt.
-                if let Err(error) = managed::stop_session(&session_id) {
+                let state = app.state::<AppState>();
+                let can_resume_again = waits_for_resume(&state.live_meeting, parsed);
+                if let Err(error) = managed::undo_resume(&session_id, can_resume_again) {
                     log::warn!("failed resume cleanup will reconcile later: {error}");
                 }
             }
@@ -5818,13 +6066,16 @@ fn get_audio_level(state: State<'_, AppState>) -> Result<f32, String> {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 impl CodexAppServer {
     fn start() -> Result<std::sync::Arc<Self>, String> {
+        // On Windows, `command` also starts the script of an npm installation.
+        Self::start_with(provider_process::command(provider_process::find("codex")?)?)
+    }
+
+    fn start_with(mut command: std::process::Command) -> Result<std::sync::Arc<Self>, String> {
         use std::process::Stdio;
 
-        let binary = provider_process::find("codex")?;
         let temp_dir =
             std::env::temp_dir().join(format!("savvy-codex-app-server-{}", Uuid::new_v4()));
         fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
-        let mut command = std::process::Command::new(binary);
         // Bound IPC below; a process-wide file limit also blocks Codex's existing runtime databases.
         let mut child = command
             .args([
@@ -5873,18 +6124,27 @@ impl CodexAppServer {
         });
         let weak = std::sync::Arc::downgrade(&server);
         std::thread::spawn(move || {
-            if let Err(error) =
-                provider_output::forward_lines(std::io::BufReader::new(stdout), line_sender)
-            {
+            let nobody_reads = || {
+                weak.upgrade()
+                    .is_none_or(|server| server.run_lock.try_lock().is_ok())
+            };
+            if let Err(error) = provider_output::forward_lines(
+                std::io::BufReader::new(stdout),
+                line_sender,
+                nobody_reads,
+            ) {
                 log::warn!("{error}");
                 if let Some(server) = weak.upgrade() {
                     if let Ok(mut child) = server.child.lock() {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        provider_process::terminate(&mut child);
                     }
                 }
             }
         });
+        let starting = server
+            .run_lock
+            .lock()
+            .map_err(|_| "Codex app-server run lock poisoned")?;
         let response = server.request(
             "initialize",
             serde_json::json!({
@@ -5897,6 +6157,7 @@ impl CodexAppServer {
             return Err(format!("Codex initialization failed: {response}"));
         }
         server.notify("initialized", serde_json::json!({}))?;
+        drop(starting);
         Ok(server)
     }
 
@@ -6010,9 +6271,11 @@ impl CodexAppServer {
                     .lock()
                     .map_err(|_| "Codex active-turn lock poisoned")? = None;
                 return serde_json::from_str(&output).map_err(|error| {
-                    CodexFailure::Fatal(format!(
-                        "Codex returned invalid structured output: {error}"
-                    ))
+                    turn_failure(&message).unwrap_or_else(|| {
+                        CodexFailure::Fatal(format!(
+                            "Codex returned invalid structured output: {error}"
+                        ))
+                    })
                 });
             }
         }
@@ -6037,11 +6300,12 @@ impl CodexAppServer {
         model: &str,
         service_tier: &str,
     ) -> Result<String, String> {
+        let key = (session_id, model.to_owned());
         if let Some(thread_id) = self
             .threads
             .lock()
             .map_err(|_| "Codex thread lock poisoned")?
-            .get(&session_id)
+            .get(&key)
             .cloned()
         {
             return Ok(thread_id);
@@ -6070,16 +6334,17 @@ impl CodexAppServer {
         self.threads
             .lock()
             .map_err(|_| "Codex thread lock poisoned")?
-            .insert(session_id, thread_id.clone());
+            .insert(key, thread_id.clone());
         Ok(thread_id)
     }
 
     fn interrupt_active(&self) -> Result<(), String> {
+        // Taken, because Codex answers every further interrupt of a turn with an error.
         let active = self
             .active_turn
             .lock()
             .map_err(|_| "Codex active-turn lock poisoned")?
-            .clone();
+            .take();
         if let Some((thread_id, turn_id)) = active {
             self.send(serde_json::json!({
                 "jsonrpc": "2.0",
@@ -6142,24 +6407,50 @@ impl CodexAppServer {
 impl Drop for CodexAppServer {
     fn drop(&mut self) {
         if let Ok(child) = self.child.get_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
+            provider_process::terminate(child);
         }
         let _ = fs::remove_dir_all(&self.temp_dir);
     }
 }
 
+/// Why Codex ended a turn without an answer, from its `turn/completed`.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn codex_server(app: &AppHandle) -> Result<std::sync::Arc<CodexAppServer>, String> {
-    let state = app.state::<AppState>();
-    let mut server = state
-        .codex_server
-        .lock()
-        .map_err(|_| "Codex server lock poisoned")?;
-    if let Some(server) = server.as_ref() {
-        return Ok(server.clone());
+fn turn_failure(message: &serde_json::Value) -> Option<CodexFailure> {
+    let turn = message.pointer("/params/turn")?;
+    match turn["status"].as_str()? {
+        "interrupted" => Some(CodexFailure::Interrupted),
+        // Codex reads its sign-in only when it starts. Without a new start it would go on
+        // refusing after the user has signed in or changed the account.
+        "failed" => {
+            let reason = turn["error"]["message"].as_str()?;
+            let sentence = provider_output::supplier_sentence(reason);
+            Some(CodexFailure::Fatal(
+                sentence.unwrap_or_else(|| reason.to_owned()),
+            ))
+        }
+        _ => None,
     }
-    let started = CodexAppServer::start()?;
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn codex_server(
+    app: &AppHandle<impl tauri::Runtime>,
+) -> Result<std::sync::Arc<CodexAppServer>, String> {
+    running_codex(&app.state::<AppState>().codex_server, CodexAppServer::start)
+}
+
+/// The Codex of the last request, or a new one if that has exited.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn running_codex(
+    slot: &Mutex<Option<std::sync::Arc<CodexAppServer>>>,
+    start: impl FnOnce() -> Result<std::sync::Arc<CodexAppServer>, String>,
+) -> Result<std::sync::Arc<CodexAppServer>, String> {
+    let mut server = slot.lock().map_err(|_| "Codex server lock poisoned")?;
+    // The reader thread ends with Codex, and with it the sending side of the queue.
+    if let Some(running) = server.as_ref().filter(|it| !it.lines.is_disconnected()) {
+        return Ok(running.clone());
+    }
+    let started = start()?;
     *server = Some(started.clone());
     Ok(started)
 }
@@ -6201,6 +6492,22 @@ fn prepare_providers(app: &AppHandle, state: &AppState, session_id: Uuid) {
     });
 }
 
+/// Waits until the queued request may be sent. Each arrival restarts the wait, because a
+/// question can go sooner than the scan it replaced.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+async fn wait_for_start(work: &Mutex<RecommendationWork>, earliest: tokio::time::Instant) {
+    loop {
+        let (start, queued) = {
+            let work = work.lock().unwrap_or_else(|error| error.into_inner());
+            (work.next_start(earliest), work.queued.clone())
+        };
+        tokio::select! {
+            () = tokio::time::sleep_until(start) => return,
+            () = queued.notified() => {}
+        }
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn spawn_provider_enhancement(app: AppHandle, pending: PendingGeneration, provider: String) {
     {
@@ -6227,11 +6534,7 @@ fn spawn_provider_enhancement(app: AppHandle, pending: PendingGeneration, provid
         let mut next_start = tokio::time::Instant::now();
         loop {
             // Coalesce bursts during the gap instead of allocating a task per turn.
-            next_start = RECOMMENDATION_WORK
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .next_start(next_start);
-            tokio::time::sleep_until(next_start).await;
+            wait_for_start(&RECOMMENDATION_WORK, next_start).await;
             let next = {
                 let mut work = RECOMMENDATION_WORK
                     .lock()
@@ -6258,7 +6561,8 @@ fn spawn_provider_enhancement(app: AppHandle, pending: PendingGeneration, provid
                     .unwrap_or_else(|error| error.into_inner());
                 work.active = None;
                 if managed {
-                    // The service requires five seconds between advice requests; retain the gap across worker restarts.
+                    // The service refuses a scan within five seconds of the last request.
+                    // Retain the gap across worker restarts.
                     work.managed_not_before =
                         Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
                 }
@@ -6272,7 +6576,11 @@ fn spawn_provider_enhancement(app: AppHandle, pending: PendingGeneration, provid
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-async fn run_provider_enhancement(app: AppHandle, pending: PendingGeneration, provider: String) {
+async fn run_provider_enhancement(
+    app: AppHandle<impl tauri::Runtime>,
+    pending: PendingGeneration,
+    provider: String,
+) {
     let settings = app
         .state::<AppState>()
         .settings
@@ -6281,6 +6589,7 @@ async fn run_provider_enhancement(app: AppHandle, pending: PendingGeneration, pr
         .unwrap_or_else(|_| AppSettings::default());
     let token = pending.token;
     let trigger = pending.request.trigger;
+    let has_local_guidance = pending.local.is_some();
     let started_at = std::time::Instant::now();
     let provider_app = app.clone();
     let preferred = provider;
@@ -6320,38 +6629,8 @@ async fn run_provider_enhancement(app: AppHandle, pending: PendingGeneration, pr
     match attempt {
         Ok((_, generated)) => {
             let state = app.state::<AppState>();
-            let GeneratedRecommendation {
-                recommendation,
-                memory_updates,
-            } = generated;
             let terminal = state.live_meeting.lock().ok().and_then(|mut guard| {
-                let live = guard.as_mut()?;
-                if !live.coordinator.accepts(token) {
-                    return None;
-                }
-                if let Some(recommendation) = recommendation.as_ref() {
-                    if let Err(error) = state
-                        .storage
-                        .lock()
-                        .map_err(|_| "storage lock poisoned".to_owned())
-                        .and_then(|storage| {
-                            storage
-                                .save_recommendation(recommendation)
-                                .map_err(|error| error.to_string())
-                        })
-                    {
-                        return Some(Err(error));
-                    }
-                    let allowed_turns = live
-                        .context
-                        .turns()
-                        .iter()
-                        .map(|turn| turn.id)
-                        .collect::<HashSet<_>>();
-                    apply_ledger_updates(&mut live.ledger, memory_updates, &allowed_turns);
-                }
-                live.coordinator.finish_generation(token);
-                Some(Ok((live.coordinator.next_sequence(), recommendation)))
+                accept_generated(guard.as_mut()?, &state.storage, token, generated)
             });
             let Some(terminal) = terminal else {
                 log::debug!(
@@ -6425,7 +6704,7 @@ async fn run_provider_enhancement(app: AppHandle, pending: PendingGeneration, pr
             if let Some(sequence) = terminal_sequence {
                 if trigger == Trigger::Opportunity {
                     log::warn!(
-                            "recommendation terminal=failed session={} generation={} revision={} provider={provider_label} elapsed_ms={elapsed_ms}",
+                            "recommendation terminal=failed session={} generation={} revision={} provider={provider_label} elapsed_ms={elapsed_ms}: {error}",
                             token.session_id,
                             token.generation_id,
                             token.transcript_revision
@@ -6433,8 +6712,12 @@ async fn run_provider_enhancement(app: AppHandle, pending: PendingGeneration, pr
                 } else {
                     log::warn!("reasoning enhancement failed provider={provider_label}: {error}");
                 }
-                let message =
-                    format!("{provider_label} unavailable; local guidance remains active: {error}");
+                let guidance = if has_local_guidance {
+                    "; local guidance remains active"
+                } else {
+                    ""
+                };
+                let message = format!("{provider_label} unavailable{guidance}: {error}");
                 if trigger != Trigger::Opportunity {
                     let _ = app.emit("meeting://provider-error", &message);
                 }
@@ -6448,13 +6731,53 @@ async fn run_provider_enhancement(app: AppHandle, pending: PendingGeneration, pr
     log::debug!("reasoning enhancement finished provider={provider_label}");
 }
 
+/// Saves advice that is shown and keeps the notes for later requests; an answer that skips the
+/// advice brings notes too. `None` if another request has taken over.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn accept_generated(
+    live: &mut LiveMeeting,
+    storage: &Mutex<Storage>,
+    token: GenerationToken,
+    generated: GeneratedRecommendation,
+) -> Option<Result<(u64, Option<Recommendation>), String>> {
+    if !live.coordinator.accepts(token) {
+        return None;
+    }
+    let GeneratedRecommendation {
+        recommendation,
+        memory_updates,
+    } = generated;
+    if let Some(recommendation) = recommendation.as_ref() {
+        if let Err(error) = storage
+            .lock()
+            .map_err(|_| "storage lock poisoned".to_owned())
+            .and_then(|storage| {
+                storage
+                    .save_recommendation(recommendation)
+                    .map_err(|error| error.to_string())
+            })
+        {
+            return Some(Err(error));
+        }
+    }
+    let allowed_turns = live
+        .context
+        .turns()
+        .iter()
+        .map(|turn| turn.id)
+        .collect::<HashSet<_>>();
+    apply_ledger_updates(&mut live.ledger, memory_updates, &allowed_turns);
+    live.coordinator.finish_generation(token);
+    Some(Ok((live.coordinator.next_sequence(), recommendation)))
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn generate_provider_recommendation(
     pending: PendingGeneration,
     provider: &str,
     model: &str,
     option: &str,
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
 ) -> Result<GeneratedRecommendation, String> {
     let token = pending.token;
     if !app
@@ -6535,7 +6858,7 @@ fn generate_provider_recommendation(
 
 /// The model has started answering: reading the notes is over, composing has begun.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn emit_thinking_phase(app: &AppHandle, token: GenerationToken) {
+fn emit_thinking_phase(app: &AppHandle<impl tauri::Runtime>, token: GenerationToken) {
     let sequence = app
         .state::<AppState>()
         .live_meeting
@@ -6584,12 +6907,17 @@ fn resolve_provider_advice(
     {
         return Err(format!("{provider} returned empty advice"));
     }
-    if !advice.language.eq_ignore_ascii_case(&request.language) {
+    // Auto Detect leaves the language to the provider, which may answer with its name.
+    let language = if request.language == recommendation_language("multi") {
+        advice.language
+    } else if advice.language.eq_ignore_ascii_case(&request.language) {
+        request.language
+    } else {
         return Err(format!(
             "provider returned {} instead of {}",
             advice.language, request.language
         ));
-    }
+    };
     let allowed_sources = request
         .evidence
         .iter()
@@ -6658,7 +6986,7 @@ fn resolve_provider_advice(
         rationale: advice.rationale.trim().to_owned(),
         grounding,
         grounding_score,
-        language: request.language,
+        language,
         sources,
         source_turn_ids: advice.turn_ids,
         created_at: now,
@@ -6756,7 +7084,7 @@ fn run_codex_json<T: DeserializeOwned>(
             .current_dir(&temp_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         let output = run_provider_process(
             command,
             prompt,
@@ -6799,7 +7127,7 @@ fn run_claude_json<T: DeserializeOwned>(
             model.to_owned()
         };
         let output = fs::File::create(&output_path).map_err(|error| error.to_string())?;
-        let mut command = std::process::Command::new(binary);
+        let mut command = provider_process::command(binary)?;
         command
             .args([
                 "-p",
@@ -6818,27 +7146,45 @@ fn run_claude_json<T: DeserializeOwned>(
             .current_dir(std::env::temp_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::from(output))
-            .stderr(Stdio::null());
-        run_provider_process(
+            .stderr(Stdio::piped());
+        let finished = run_provider_process(
             command,
             prompt,
             "Claude",
             std::time::Duration::from_secs(timeout_seconds),
             cancellation,
-        )?;
-        let envelope: serde_json::Value =
-            serde_json::from_slice(&provider_output::read_file(&output_path)?)
-                .map_err(|error| format!("Claude returned invalid output: {error}"))?;
-        serde_json::from_value(
-            envelope
-                .get("structured_output")
-                .cloned()
-                .ok_or_else(|| format!("Claude did not return structured {result_name}"))?,
-        )
-        .map_err(|error| format!("Claude returned invalid {result_name}: {error}"))
+        );
+        read_claude_answer(finished.map(drop), &output_path, result_name)
     })();
     let _ = fs::remove_file(output_path);
     run
+}
+
+/// Reads what Claude Code printed to `path`: its answer, or its own reason for failing.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn read_claude_answer<T: DeserializeOwned>(
+    finished: Result<(), String>,
+    path: &Path,
+    result_name: &str,
+) -> Result<T, String> {
+    let envelope = provider_output::read_file(path).and_then(|output| {
+        serde_json::from_slice::<serde_json::Value>(&output)
+            .map_err(|error| format!("Claude returned invalid output: {error}"))
+    });
+    if let Err(error) = finished {
+        // It prints this last, so a request that was stopped has none and keeps its own error.
+        let reason = envelope.ok().and_then(|envelope| {
+            let reason = envelope["result"].as_str()?;
+            Some(format!("Claude: {reason}"))
+        });
+        return Err(reason.unwrap_or(error));
+    }
+    let answer = envelope?
+        .get("structured_output")
+        .cloned()
+        .ok_or_else(|| format!("Claude did not return structured {result_name}"))?;
+    serde_json::from_value(answer)
+        .map_err(|error| format!("Claude returned invalid {result_name}: {error}"))
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -6958,7 +7304,7 @@ fn run_claude_live_json<T: DeserializeOwned>(
     context_window: &str,
     schema: &str,
     timeout_seconds: u64,
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
     token: GenerationToken,
 ) -> Result<T, String> {
     use std::process::Stdio;
@@ -6985,7 +7331,7 @@ fn run_claude_live_json<T: DeserializeOwned>(
             model.to_owned()
         };
         let output = fs::File::create(&output_path).map_err(|error| error.to_string())?;
-        let mut command = tokio::process::Command::new(binary);
+        let mut command = tokio::process::Command::from(provider_process::command(binary)?);
         command
             .args([
                 "-p",
@@ -7005,23 +7351,14 @@ fn run_claude_live_json<T: DeserializeOwned>(
             .stdin(Stdio::piped())
             .stdout(Stdio::from(output))
             .stderr(Stdio::null());
-        run_claude_child(
+        let finished = run_claude_child(
             command,
             prompt,
             &state.claude_child,
             is_current,
             std::time::Duration::from_secs(timeout_seconds),
-        )?;
-        let envelope: serde_json::Value =
-            serde_json::from_slice(&provider_output::read_file(&output_path)?)
-                .map_err(|error| format!("Claude returned invalid output: {error}"))?;
-        serde_json::from_value(
-            envelope
-                .get("structured_output")
-                .cloned()
-                .ok_or("Claude did not return structured advice")?,
-        )
-        .map_err(|error| format!("Claude returned invalid advice: {error}"))
+        );
+        read_claude_answer(finished, &output_path, "advice")
     })();
     let _ = fs::remove_dir_all(directory);
     run
@@ -7052,10 +7389,12 @@ fn run_provider_process(
         let operation = async {
             let mut stdin = child.stdin.take().ok_or("provider stdin is unavailable")?;
             let stdout = child.stdout.take();
-            stdin
-                .write_all(prompt.as_bytes())
-                .await
-                .map_err(|error| error.to_string())?;
+            let last_error = child
+                .stderr
+                .take()
+                .map(|stderr| tokio::spawn(provider_output::last_error(stderr)));
+            // A tool that stops before it has read the prompt still says why, so look at that first.
+            let written = stdin.write_all(prompt.as_bytes()).await;
             drop(stdin);
             let read_output = async {
                 let mut output = Vec::new();
@@ -7073,10 +7412,15 @@ fn run_provider_process(
             };
             let wait = async { child.wait().await.map_err(|error| error.to_string()) };
             let (status, output) = tokio::try_join!(wait, read_output)?;
-            status
-                .success()
-                .then_some(output)
-                .ok_or_else(|| format!("{provider} exited with {status}"))
+            if status.success() {
+                return written.map(|()| output).map_err(|error| error.to_string());
+            }
+            // A helper that the tool left running can keep its error output open.
+            let reason = async { last_error?.await.ok()? };
+            match tokio::time::timeout(std::time::Duration::from_secs(1), reason).await {
+                Ok(Some(reason)) => Err(format!("{provider}: {reason}")),
+                _ => Err(format!("{provider} exited with {status}")),
+            }
         };
         let cancelled = async {
             match cancellation.as_mut() {
@@ -7128,8 +7472,8 @@ pub(crate) fn spawn_update_check(app: tauri::AppHandle) {
     });
 }
 
-async fn find_update(
-    app: &tauri::AppHandle,
+async fn find_update<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
 ) -> Result<Option<tauri_plugin_updater::Update>, String> {
     if cfg!(feature = "local-integration") {
         return Err("Updates are disabled in local integration builds.".into());
@@ -7137,19 +7481,12 @@ async fn find_update(
     let updater = app
         .updater()
         .map_err(|error| format!("updater is unavailable: {error}"))?;
-    update_check_outcome(updater.check().await)
-}
-
-/// No published manifest means nothing newer exists, which is "up to date" from the
-/// user's point of view rather than a failure.
-fn update_check_outcome(
-    result: tauri_plugin_updater::Result<Option<tauri_plugin_updater::Update>>,
-) -> Result<Option<tauri_plugin_updater::Update>, String> {
-    match result {
-        Ok(update) => Ok(update),
-        Err(tauri_plugin_updater::Error::ReleaseNotFound) => Ok(None),
-        Err(error) => Err(format!("could not check for updates: {error}")),
-    }
+    // The updater reports a missing manifest and every server error as the same
+    // `ReleaseNotFound`. Every release has a manifest, so neither means "up to date".
+    updater
+        .check()
+        .await
+        .map_err(|error| format!("could not check for updates: {error}"))
 }
 
 fn prepare_to_relaunch(app: &AppHandle) -> Result<(), String> {
@@ -7243,7 +7580,10 @@ fn offer_update(app: tauri::AppHandle, update: tauri_plugin_updater::Update) {
 pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(target_os = "windows")]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|_, _, _| {}));
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        // Starting Savvy again is how people open it when they do not see its window.
+        tray::show_main_window(app);
+    }));
     let builder = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
@@ -7322,17 +7662,15 @@ pub fn run() {
                 ServiceMode::Byok => recommendation_provider_status(),
             };
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            if let Ok(provider) =
-                choose_healthy_provider(&settings.recommendation_provider, &provider_health)
-            {
-                if provider != settings.recommendation_provider {
-                    log::info!(
-                        "selected authenticated recommendation provider provider={provider}"
-                    );
-                    settings.recommendation_provider = provider;
-                    if let Err(error) = settings::save(&settings_path, &settings) {
-                        log::warn!("could not persist recommendation provider selection: {error}");
-                    }
+            if let Some(provider) = replacement_provider(
+                &settings.recommendation_provider,
+                &provider_health,
+                |provider| provider_process::find(provider).is_ok(),
+            ) {
+                log::info!("selected authenticated recommendation provider provider={provider}");
+                settings.recommendation_provider = provider;
+                if let Err(error) = settings::save(&settings_path, &settings) {
+                    log::warn!("could not persist recommendation provider selection: {error}");
                 }
             }
             let storage = Storage::open(&app_data.join("savvy-v2.sqlite"))?;
@@ -7469,23 +7807,6 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn pending_brief_recovery_keeps_the_original_identity_and_payer() {
-        let owner = serde_json::json!({"identity":["https://issuer.example","person-a"],"funding":{"kind":"organization","organizationId":"7"}});
-        let pending = serde_json::json!({"_savvyFunding":owner,"title":"Already paid"});
-        assert!(super::validate_pending_brief_funding(&pending, &owner).is_ok());
-        for other in [
-            serde_json::Value::Null,
-            serde_json::json!({"identity":["https://issuer.example","person-b"],"funding":{"kind":"organization","organizationId":"7"}}),
-            serde_json::json!({"identity":["https://issuer.example","person-a"],"funding":{"kind":"personal"}}),
-            serde_json::json!({"identity":["https://other.example","person-a"],"funding":{"kind":"organization","organizationId":"7"}}),
-        ] {
-            assert!(super::validate_pending_brief_funding(&pending, &other).is_err());
-        }
-        let legacy = serde_json::json!({"title":"Local legacy brief"});
-        assert!(super::validate_pending_brief_funding(&legacy, &serde_json::Value::Null).is_ok());
-        assert!(super::validate_pending_brief_funding(&legacy, &owner).is_err());
-    }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     #[ignore = "driven by the backend connected-source E2E fixture"]
@@ -7979,7 +8300,7 @@ mod tests {
         )
         .unwrap();
         let (readiness, chunks) =
-            scan_source_scope(&root, ContextSourceKind::Client, Uuid::new_v4());
+            scan_source_scope(&root, ContextSourceKind::Client, Uuid::new_v4(), &[]);
         assert_eq!(readiness.index_status, IndexStatus::Ready);
         assert!(chunks
             .iter()
@@ -8072,6 +8393,17 @@ mod tests {
         assert!(message.contains("start a new meeting"));
         assert!(!message.contains("Resume"));
         assert!(!message.contains("already has"));
+    }
+
+    #[test]
+    fn a_lost_organization_seat_pauses_the_meeting_and_says_what_to_do() {
+        let refusal = "no_seat: your organization seat is no longer available";
+        assert!(super::is_terminal_managed_failure(refusal));
+        let message = super::managed_stream_message(refusal, "meeting");
+        assert!(message.contains("Ask the owner for a seat"), "{message}");
+        // The meeting keeps its payer, so personal funding needs a new one.
+        assert!(message.contains("start a new one"), "{message}");
+        assert!(!message.contains("no_seat"), "{message}");
     }
     use super::*;
 
@@ -8208,6 +8540,84 @@ mod tests {
 
     fn idle_stream() -> TranscriptionStream {
         stopped_stream().0
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn the_window_hears_of_a_meeting_before_it_hears_what_is_missing() {
+        use tauri::Listener;
+        let app = tauri::test::mock_app();
+        let (sender, heard) = std::sync::mpsc::channel();
+        let expected = [
+            "meeting://session",
+            "meeting://provider-error",
+            "meeting://capture-error",
+        ];
+        for event in expected {
+            let sender = sender.clone();
+            app.listen_any(event, move |_| sender.send(event).unwrap());
+        }
+        let (_frames, microphone) = flume::bounded(1);
+        let sources = AudioSources {
+            microphone,
+            system: SystemSource::Unavailable("permission denied".into()),
+        };
+        let warning = sources.warning();
+        assert!(warning.as_deref().unwrap().contains("permission denied"));
+        let (failed, failures) = tokio::sync::mpsc::unbounded_channel();
+        failed.send("Recording stopped".to_owned()).unwrap();
+        let session = scan_meeting(&[]).session;
+        announce_meeting(app.handle(), &session, warning, Some(failures));
+        for event in expected {
+            assert_eq!(
+                heard.recv_timeout(std::time::Duration::from_secs(5)),
+                Ok(event)
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnected_stream_takes_back_its_own_warning() {
+        use std::time::Duration;
+        use tauri::Listener;
+        let app = tauri::test::mock_app();
+        let began = tokio::time::Instant::now();
+        let (sender, shown) = std::sync::mpsc::channel();
+        for event in ["meeting://provider-error", "meeting://stream-recovered"] {
+            let sender = sender.clone();
+            app.listen_any(event, move |event| {
+                let payload = serde_json::from_str::<serde_json::Value>(event.payload());
+                let _ = sender.send((began.elapsed().as_secs(), payload.unwrap()));
+            });
+        }
+        // The first connection drops, a slow second one is refused, and the third one holds.
+        let tries = std::cell::Cell::new(0);
+        let connect = || {
+            let (seconds, failure) =
+                [(1, "socket closed"), (11, "too many sessions"), (60, "")][tries.get()];
+            tries.set(tries.get() + 1);
+            async move {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                if failure.is_empty() {
+                    return Ok(());
+                }
+                Err(TranscriptionError::Failed(failure.into()))
+            }
+        };
+        let session_id = Uuid::new_v4();
+        let (_stop, stop) = tokio::sync::watch::channel(false);
+        stream_until_stopped(app.handle(), session_id, "microphone", stop, connect)
+            .await
+            .unwrap();
+        let [dropped, refused] = ["socket closed", "too many sessions"].map(|reason| {
+            format!("Live microphone transcription interrupted; reconnecting: {reason}")
+        });
+        let recovered = serde_json::json!({"sessionId": session_id, "message": refused});
+        assert_eq!(
+            shown.try_iter().collect::<Vec<_>>(),
+            [(1, dropped.into()), (27, refused.into()), (54, recovered)]
+        );
     }
 
     #[test]
@@ -8422,11 +8832,60 @@ mod tests {
             work.next_start(managed_deadline + std::time::Duration::from_secs(1)),
             managed_deadline + std::time::Duration::from_secs(1)
         );
+        for trigger in [Trigger::Question, Trigger::Risk, Trigger::Manual] {
+            let mut asked = pending(10_002);
+            asked.request.trigger = trigger;
+            assert!(!work.enqueue(asked, "managed".into()));
+            assert_eq!(work.next_start(now), now, "{trigger:?}");
+        }
         work.next();
         assert!(work.next().is_none());
         assert!(work.enqueue(pending(10_001), "codex".into()));
         assert_eq!(work.next_start(now), now);
         assert_eq!(work.next().unwrap().0.token.generation_id, 10_001);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[tokio::test(start_paused = true)]
+    async fn question_does_not_sit_out_the_gap_of_the_scan_it_replaces() {
+        let pending = |trigger| {
+            let mut request = synthetic_opportunity_request(&["What is the price?"]);
+            request.trigger = trigger;
+            PendingGeneration {
+                token: GenerationToken {
+                    session_id: request.session_id,
+                    generation_id: 1,
+                    transcript_revision: 1,
+                },
+                recommendation_id: Uuid::new_v4(),
+                request,
+                local: None,
+            }
+        };
+        // The scan may start after 5 s. Any request still waits for 1 s after the last one.
+        for (asked_ms, sent_ms) in [(500, 1_000), (2_000, 2_000)] {
+            let start = tokio::time::Instant::now();
+            let at = |ms| start + std::time::Duration::from_millis(ms);
+            let work = Mutex::new(RecommendationWork {
+                managed_not_before: Some(at(5_000)),
+                ..RecommendationWork::default()
+            });
+            let enqueue = |trigger| {
+                work.lock()
+                    .unwrap()
+                    .enqueue(pending(trigger), "managed".into())
+            };
+            enqueue(Trigger::Opportunity);
+            tokio::join!(wait_for_start(&work, at(1_000)), async {
+                tokio::time::sleep_until(at(asked_ms)).await;
+                enqueue(Trigger::Question);
+            });
+            assert_eq!(
+                tokio::time::Instant::now(),
+                at(sent_ms),
+                "asked at {asked_ms} ms"
+            );
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -8509,6 +8968,162 @@ mod tests {
             focal_turn_ids: recent_turns.iter().map(|turn| turn.id).collect(),
             deterministic_avoid: None,
         }
+    }
+
+    /// Asks for advice on what was said in `live`, which goes on in the returned app.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn asked_during(
+        mut live: LiveMeeting,
+        trigger: Trigger,
+    ) -> (tauri::App<tauri::test::MockRuntime>, PendingGeneration) {
+        let turns = live.scan_turn_ids.clone();
+        let seed = generation_seed(&mut live, turns, trigger, None, 30_000);
+        let app = app_with(Storage::in_memory().unwrap(), Path::new("unused"));
+        let state = app.state::<AppState>();
+        *state.live_meeting.lock().unwrap() = Some(live);
+        let pending = prepare_generation(&state, seed).unwrap();
+        (app, pending)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn auto_detect_gives_advice_in_the_language_of_the_conversation() {
+        let mut live = scan_meeting(&[10_000]);
+        live.context_pack.language_policy = LanguagePolicy::Auto {
+            preferred: "en".into(),
+        };
+        let (_app, pending) = asked_during(live, Trigger::Question);
+        let request = pending.request;
+        // The service admits only this phrase as the language of its answer.
+        let phrase = "the dominant language used in the recent transcript";
+        assert_eq!(request.to_wire().language, phrase);
+        let prompt = build_recommendation_prompt(&request).unwrap();
+        assert!(prompt.contains(&format!("thing to say entirely in {phrase}")));
+
+        let resolve = |request: &RecommendationRequest, language: &str| {
+            let advice = serde_json::from_value(serde_json::json!({
+                "action": "show", "say": "Podemos empezar en marzo.", "avoid": "",
+                "rationale": "Han preguntado por la fecha.", "language": language,
+                "evidenceIds": [], "turnIds": request.focal_turn_ids, "memoryUpdates": [],
+                "validForMs": 30_000,
+            }))
+            .unwrap();
+            resolve_provider_advice(Uuid::new_v4(), request.clone(), advice, "codex", None)
+                .map(|generated| generated.recommendation.unwrap().language)
+        };
+        // A CLI may name the language it chose instead.
+        for language in [phrase, "Spanish"] {
+            assert_eq!(resolve(&request, language).unwrap(), language);
+        }
+        let mut fixed = request;
+        fixed.language = "English".into();
+        assert_eq!(resolve(&fixed, "english").unwrap(), "English");
+        assert!(resolve(&fixed, "Spanish").is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn the_next_request_knows_the_notes_of_a_skipped_answer() {
+        let live = scan_meeting(&[10_000, 12_000]);
+        let (said, unknown) = (live.scan_turn_ids[0], Uuid::new_v4());
+        let (app, scan) = asked_during(live, Trigger::Opportunity);
+        let note = |text: &str, turn_id: Uuid| serde_json::json!({"kind": "constraint", "text": text, "sourceTurnIds": [turn_id]});
+        let skipped = serde_json::from_value(serde_json::json!({
+            "action": "skip", "say": "", "avoid": "", "rationale": "", "language": "English",
+            "evidenceIds": [], "turnIds": [], "validForMs": 1_000, "memoryUpdates": [
+                note("Needs legal sign-off before April", said),
+                note("Cites a turn of another meeting", unknown),
+            ],
+        }))
+        .unwrap();
+        let generated =
+            resolve_provider_advice(scan.recommendation_id, scan.request, skipped, "codex", None)
+                .unwrap();
+        let state = app.state::<AppState>();
+        let mut meeting = state.live_meeting.lock().unwrap();
+        let live = meeting.as_mut().unwrap();
+        let (_, shown) = accept_generated(live, &state.storage, scan.token, generated)
+            .unwrap()
+            .unwrap();
+        assert!(shown.is_none());
+        let next = generation_seed(live, vec![said], Trigger::Question, None, 13_000);
+        let notes = next.ledger.items.iter().map(|item| item.text.as_str());
+        assert_eq!(
+            notes.collect::<Vec<_>>(),
+            ["Needs legal sign-off before April"]
+        );
+    }
+
+    /// Runs a request that fails because there is no hosted session. Returns the warning that
+    /// the user sees, if any.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn warning_after_failed_advice(live: LiveMeeting, trigger: Trigger) -> Option<String> {
+        use tauri::Listener;
+        let (app, pending) = asked_during(live, trigger);
+        let (sender, shown) = std::sync::mpsc::channel();
+        app.listen_any("meeting://provider-error", move |event| {
+            let _ = sender.send(serde_json::from_str(event.payload()).unwrap());
+        });
+        let request = run_provider_enhancement(app.handle().clone(), pending, "managed".into());
+        tauri::async_runtime::block_on(request);
+        shown.try_recv().ok()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn failed_advice_mentions_local_guidance_only_if_there_is_some() {
+        let mut live = scan_meeting(&[10_000]);
+        assert_eq!(
+            warning_after_failed_advice(scan_meeting(&[10_000]), Trigger::Manual).unwrap(),
+            "Savvy managed unavailable: managed session is unavailable"
+        );
+        live.context_pack.hard_constraints = vec!["Synthetic remote point".into()];
+        assert_eq!(
+            warning_after_failed_advice(live, Trigger::Manual).unwrap(),
+            "Savvy managed unavailable; local guidance remains active: managed session is unavailable"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn a_failed_scan_says_why_in_the_log_and_nowhere_else() {
+        logged_warnings();
+        let live = scan_meeting(&[10_000]);
+        let unsent = live.session.id;
+        let warning = warning_after_failed_advice(live, Trigger::Opportunity);
+        assert_eq!(warning, None);
+        let (app, scan) = asked_during(scan_meeting(&[10_000]), Trigger::Opportunity);
+        let (state, unsaved) = (app.state::<AppState>(), scan.token.session_id);
+        fail_generation(
+            app.handle(),
+            &state,
+            scan.token,
+            scan.request.trigger,
+            "disk full",
+        );
+        for (session, reason) in [
+            (unsent, "managed session is unavailable"),
+            (unsaved, "disk full"),
+        ] {
+            let logged = logged_warnings()
+                .into_iter()
+                .any(|warning| warning.contains(&session.to_string()) && warning.contains(reason));
+            assert!(logged, "{reason}");
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn the_typed_objective_reaches_the_model_in_front_of_the_brief() {
+        let mut request = synthetic_opportunity_request(&["When can we start?"]);
+        add_objective(&mut request.brief, "  ");
+        assert_eq!(request.to_wire().brief_markdown, "");
+        request.brief.document_content = "# Renewal brief".into();
+        add_objective(&mut request.brief, " Agree on a start date ");
+        assert_eq!(
+            request.to_wire().brief_markdown,
+            "## Objective for this meeting, before any objective below\n\nAgree on a start date\n\n# Renewal brief"
+        );
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -8657,6 +9272,17 @@ mod tests {
     fn default_listening_shortcut_is_valid() {
         assert!(validate_shortcut(&AppSettings::default().start_listening_shortcut).is_ok());
         assert!(validate_shortcut("M").is_err());
+        // The names that the shortcut field in the window gives to these keys.
+        for key in [
+            "K", "1", "`", "\\", "[", "]", ",", "=", "-", ".", "'", ";", "/", "F5", "Space",
+            "ArrowUp", "Numpad1",
+        ] {
+            assert!(validate_shortcut(&format!("Shift+{key}")).is_ok(), "{key}");
+        }
+        assert_eq!(
+            validate_shortcut("Option+˚").unwrap_err(),
+            "Savvy cannot use this key in a shortcut. Choose a different one."
+        );
 
         let settings = AppSettings {
             overlay_position: "middle".into(),
@@ -9009,6 +9635,20 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_meeting_can_be_resumed_again_but_not_one_that_stops() {
+        let mut live = scan_meeting(&[]);
+        let id = live.session.id;
+        live.phase = LivePhase::Paused;
+        let meeting = Mutex::new(Some(live));
+        assert!(waits_for_resume(&meeting, id));
+        assert!(!waits_for_resume(&meeting, Uuid::new_v4()));
+        meeting.lock().unwrap().as_mut().unwrap().phase = LivePhase::Stopping;
+        assert!(!waits_for_resume(&meeting, id));
+        meeting.lock().unwrap().take();
+        assert!(!waits_for_resume(&meeting, id));
+    }
+
+    #[test]
     fn retention_does_not_restart_when_a_crash_is_recovered() {
         let directory = std::env::temp_dir().join(format!("savvy-retention-{}", Uuid::new_v4()));
         fs::create_dir_all(&directory).unwrap();
@@ -9082,6 +9722,56 @@ mod tests {
         assert!(!orphan.exists());
         assert!(unrelated.exists());
         fs::remove_dir_all(directory).expect("remove recordings directory");
+    }
+
+    #[test]
+    fn a_meeting_that_cannot_be_removed_does_not_keep_the_others() {
+        let root = std::env::temp_dir().join(format!("savvy-stuck-{}", Uuid::new_v4()));
+        let (directory, old_home) = (root.join("recordings"), root.join("old home"));
+        fs::create_dir_all(&directory).unwrap();
+        fs::create_dir(&old_home).unwrap();
+        let storage = Storage::in_memory().unwrap();
+        let now = Utc::now();
+        let expired = |days: i64, folder: &Path| {
+            let mut session = scan_meeting(&[]).session;
+            session.state = MeetingState::Completed;
+            session.started_at = now - chrono::Duration::days(days);
+            session.audio_path = Some(folder.join(format!("{}.wav", session.id)));
+            storage.save_session(&session).unwrap();
+            session
+        };
+        let recording = |session: &MeetingSession| directory.join(format!("{}.wav", session.id));
+        // The newest comes first. Like a file in use, a folder cannot be deleted as a file.
+        let stuck = expired(31, &directory);
+        fs::create_dir(recording(&stuck)).unwrap();
+        // Recorded on a computer with another home folder, then moved here.
+        let moved = expired(32, &old_home);
+        let foreign = moved.audio_path.as_ref().unwrap();
+        fs::write(foreign, b"audio").unwrap();
+        fs::write(recording(&moved), b"audio").unwrap();
+        let oldest = expired(33, &directory);
+        fs::write(recording(&oldest), b"audio").unwrap();
+
+        assert_eq!(
+            cleanup_expired_meetings(&storage, &directory, now).unwrap(),
+            2
+        );
+        let left = storage.list_sessions().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, stuck.id);
+        assert!(!recording(&moved).exists());
+        assert!(!recording(&oldest).exists());
+        assert!(foreign.exists(), "files outside the folder stay");
+
+        fs::create_dir(directory.join(format!("{}.wav", Uuid::new_v4()))).unwrap();
+        for _ in 0..8 {
+            fs::write(directory.join(format!("{}.wav", Uuid::new_v4())), b"audio").unwrap();
+        }
+        assert_eq!(
+            cleanup_orphaned_meeting_files(&storage, &directory).unwrap(),
+            8
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -9198,7 +9888,8 @@ mod tests {
         let mut storage = Storage::in_memory().unwrap();
         let client = ClientWorkspace::new("Client", root.clone());
         storage.save_client(&client).unwrap();
-        let (readiness, chunks) = scan_source_scope(&root, ContextSourceKind::Client, client.id);
+        let (readiness, chunks) =
+            scan_source_scope(&root, ContextSourceKind::Client, client.id, &[]);
         assert_eq!(readiness.index_status, IndexStatus::Ready);
         assert!(!chunks.is_empty());
         // Deterministic interleaving: scan starts, selection changes, scan commits.
@@ -9206,12 +9897,15 @@ mod tests {
         selected.excluded_paths = vec!["notes.md".into()];
         storage.save_client(&selected).unwrap();
         let committed =
-            commit_client_scan(&mut storage, client.id, &readiness, Some(&chunks)).unwrap();
+            commit_client_scan(&mut storage, &client, &readiness, Some(&chunks)).unwrap();
+        assert_eq!(committed, selected, "the scan of the new selection saves");
+        let committed =
+            commit_client_scan(&mut storage, &selected, &readiness, Some(&chunks)).unwrap();
         assert_eq!(committed.excluded_paths, selected.excluded_paths);
         assert_eq!(committed.document_count, readiness.document_count);
         // A second in-flight scan completes after removal has already succeeded.
         assert!(storage.delete_client(client.id).unwrap());
-        assert!(commit_client_scan(&mut storage, client.id, &readiness, Some(&chunks)).is_err());
+        assert!(commit_client_scan(&mut storage, &client, &readiness, Some(&chunks)).is_err());
         assert!(storage.list_clients().unwrap().is_empty());
         assert!(storage
             .source_references_for_scope(ContextSourceKind::Client, client.id, 100)
@@ -9220,7 +9914,10 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    fn app_with(storage: Storage, directory: &Path) -> tauri::App<tauri::test::MockRuntime> {
+    pub(crate) fn app_with(
+        storage: Storage,
+        directory: &Path,
+    ) -> tauri::App<tauri::test::MockRuntime> {
         let app = tauri::test::mock_app();
         app.manage(AppState {
             storage: Mutex::new(storage),
@@ -9239,8 +9936,8 @@ mod tests {
         app
     }
 
-    #[test]
-    fn preparation_scan_reads_only_the_client_folder() {
+    /// The warnings that this test run has logged so far.
+    fn logged_warnings() -> Vec<String> {
         struct Warnings(Mutex<Vec<String>>);
         impl log::Log for Warnings {
             fn enabled(&self, _: &log::Metadata<'_>) -> bool {
@@ -9252,9 +9949,17 @@ mod tests {
             fn flush(&self) {}
         }
         static WARNINGS: Warnings = Warnings(Mutex::new(Vec::new()));
-        log::set_logger(&WARNINGS).unwrap();
-        log::set_max_level(log::LevelFilter::Warn);
+        static INSTALLED: std::sync::Once = std::sync::Once::new();
+        INSTALLED.call_once(|| {
+            log::set_logger(&WARNINGS).unwrap();
+            log::set_max_level(log::LevelFilter::Warn);
+        });
+        WARNINGS.0.lock().unwrap().clone()
+    }
 
+    #[test]
+    fn preparation_scan_reads_only_the_client_folder() {
+        logged_warnings();
         let root = std::env::temp_dir().join(format!("savvy-client-scan-{}", Uuid::new_v4()));
         let client = ClientWorkspace::new("Client", root.join("client"));
         fs::create_dir_all(&client.folder_path).unwrap();
@@ -9268,6 +9973,7 @@ mod tests {
             &client.folder_path,
             ContextSourceKind::Guideline,
             Uuid::nil(),
+            &[],
         );
         assert!(!old_rows.is_empty());
         storage
@@ -9297,12 +10003,13 @@ mod tests {
         assert!(rows(ContextSourceKind::Guideline, Uuid::nil()).is_empty());
         let guidance_opened = || {
             let path = guidance.to_string_lossy();
-            let warnings = WARNINGS.0.lock().unwrap();
-            warnings.iter().any(|warning| warning.contains(&*path))
+            logged_warnings()
+                .iter()
+                .any(|warning| warning.contains(&*path))
         };
         assert!(!guidance_opened());
         // Scanning the folder directly proves that the check above would have noticed.
-        scan_source_scope(&guidance, ContextSourceKind::Guideline, Uuid::nil());
+        scan_source_scope(&guidance, ContextSourceKind::Guideline, Uuid::nil(), &[]);
         assert!(guidance_opened());
         fs::remove_dir_all(root).unwrap();
     }
@@ -9387,6 +10094,15 @@ mod tests {
             self.client.folder_path.join("Notes").join("empty.txt")
         }
 
+        /// Switches off these documents, and every other one on.
+        fn switch_off(&self, documents: &[&Path]) {
+            let id = self.client.id.to_string();
+            let paths = documents
+                .iter()
+                .map(|path| path.to_str().unwrap().to_owned());
+            set_client_document_selection(id, paths.collect(), self.app.state()).unwrap();
+        }
+
         /// A message has to name the file and the reason, but not where the folder is.
         fn assert_names_unreadable_file(&self, message: &str) {
             let file = Path::new("Notes").join("empty.txt");
@@ -9417,7 +10133,7 @@ mod tests {
 
         fn assert_rows_match_a_full_scan(&self) {
             let (kind, id) = (ContextSourceKind::Client, self.client.id);
-            let (_, chunks) = scan_source_scope(&self.client.folder_path, kind, id);
+            let (_, chunks) = scan_source_scope(&self.client.folder_path, kind, id, &[]);
             let mut full = Storage::in_memory().unwrap();
             full.replace_source_scope(kind, id, &chunks).unwrap();
             assert_eq!(self.rows(&self.storage()), self.rows(&full));
@@ -9583,6 +10299,186 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_document_can_be_switched_off() {
+        let scanned = ScannedClient::new();
+        scanned.connect(1);
+        scanned.add_unreadable_file();
+        let unreadable = Path::new("Notes").join("empty.txt");
+        let refresh = || scanned.refresh(|record| Ok(page(record, "Changed")));
+        assert_eq!(scanned.scan().index_status, IndexStatus::Failed);
+        assert!(refresh().is_err());
+
+        scanned.switch_off(&[&unreadable]);
+        let ready = scanned.scan();
+        assert_eq!(ready.index_status, IndexStatus::Ready);
+        assert_eq!(ready.index_problem, None);
+        assert_eq!(
+            ready.document_count, 4,
+            "a switched-off document still counts"
+        );
+        assert!(refresh().is_ok());
+        let folder = &scanned.client.folder_path;
+        let excluded = [unreadable.clone()];
+        assert!(collect_brief_evidence(folder, scanned.client.id, 10_000, &excluded).is_ok());
+
+        scanned.switch_off(&[]);
+        scanned.assert_names_unreadable_file(&scanned.scan().index_problem.unwrap());
+        fs::write(scanned.unreadable_file(), "Now it has text.").unwrap();
+        assert_eq!(scanned.scan().index_status, IndexStatus::Ready);
+        let (rows, _) = scanned.rows(&scanned.storage());
+        assert!(rows.iter().any(|row| row.relative_path == unreadable));
+        scanned.remove();
+    }
+
+    #[test]
+    fn a_document_too_large_to_open_can_be_switched_off() {
+        let scanned = ScannedClient::new();
+        let recording = Path::new("recording.pdf");
+        let file = fs::File::create(scanned.client.folder_path.join(recording)).unwrap();
+        file.set_len(101 * 1024 * 1024).unwrap();
+        assert_eq!(scanned.scan().index_status, IndexStatus::Failed);
+        let listed = || {
+            let id = scanned.client.id.to_string();
+            let listed = list_client_documents(id, scanned.app.state());
+            let documents = tauri::async_runtime::block_on(listed).unwrap();
+            let named = |document: savvy_domain::ClientDocument| {
+                assert!(document.kind.is_some());
+                (document.relative_path, document.included)
+            };
+            documents.into_iter().map(named).collect::<Vec<_>>()
+        };
+        let on = |name: &str| (PathBuf::from(name), true);
+        let others = [on("notes.md"), on("prices.csv")];
+        assert_eq!(listed(), [&others[..], &[on("recording.pdf")]].concat());
+
+        scanned.switch_off(&[recording]);
+        assert_eq!(scanned.scan().index_status, IndexStatus::Ready);
+        let off = [(recording.to_path_buf(), false)];
+        assert_eq!(listed(), [&others[..], &off].concat());
+        scanned.remove();
+    }
+
+    /// Leaves a brief behind as a crash does, before its document or its history are saved.
+    fn interrupt_brief(scanned: &ScannedClient, instructions: &str, payer: &str) -> Uuid {
+        let state = scanned.app.state::<AppState>();
+        let root = briefs_directory(&state).unwrap();
+        let directory = brief_scope_directory(&root, Some(scanned.client.id));
+        create_private_directory(&directory).unwrap();
+        let mut brief = map_generated_brief(
+            GeneratedBrief {
+                facts_to_use: vec![],
+                ..generated_brief(Uuid::new_v4())
+            },
+            Some(scanned.client.id),
+            1,
+            instructions.into(),
+            &[],
+        )
+        .unwrap();
+        brief.title = format!("Paid for {instructions}");
+        let mut pending = serde_json::to_value(&brief).unwrap();
+        pending["_savvyFunding"] = serde_json::from_str(payer).unwrap();
+        fs::write(directory.join(PENDING_BRIEF), pending.to_string()).unwrap();
+        brief.id
+    }
+
+    #[test]
+    fn an_interrupted_brief_is_saved_when_prepare_opens() {
+        let scanned = ScannedClient::new();
+        let prepare = || {
+            let id = Some(scanned.client.id.to_string());
+            let snapshot = get_preparation_snapshot(id, scanned.app.state());
+            tauri::async_runtime::block_on(snapshot)
+                .unwrap()
+                .brief
+                .unwrap()
+        };
+        let interrupted = interrupt_brief(&scanned, "Renewal", "null");
+        let first = prepare();
+        assert_eq!((first.id, first.version), (interrupted, 1));
+        let document = first.document_path.unwrap();
+        let markdown = fs::read_to_string(&document).unwrap();
+        assert_eq!(markdown, first.document_content);
+        let pending = document.with_file_name(PENDING_BRIEF);
+        assert!(!pending.exists());
+
+        // The document was written, and then edited. The version is taken by the first brief.
+        let second = interrupt_brief(&scanned, "Pilot", "null");
+        let written = document.with_file_name(format!("savvy-brief-v1-{second}.md"));
+        fs::write(&written, "# Pilot\n\n## Risks\n\n- Edited risk\n").unwrap();
+        let brief = prepare();
+        assert_eq!((brief.id, brief.version), (second, 2));
+        assert_eq!(brief.risks, ["Edited risk"]);
+        assert_eq!(brief.document_path, Some(written));
+
+        // A brief that the user imports after the interruption stays the current one.
+        let third = interrupt_brief(&scanned, "Terms", "null");
+        let own = scanned.root.canonicalize().unwrap().join("own.md");
+        fs::write(&own, "# My plan").unwrap();
+        let state = scanned.app.state::<AppState>();
+        state.granted_paths.lock().unwrap().insert(own.clone());
+        let (id, own) = (scanned.client.id.to_string(), own.to_string_lossy());
+        let imported = import_brief_document(Some(id), own.into_owned(), state).unwrap();
+        assert_eq!(prepare().id, imported.id);
+        assert!(scanned.storage().get_brief(third).unwrap().is_some());
+
+        // Up to 0.1.5 an import left the interrupted brief waiting. It becomes a file only.
+        let fourth = interrupt_brief(&scanned, "Exit", "null");
+        let mut chosen = imported.clone();
+        chosen.id = Uuid::new_v4();
+        chosen.version += 1;
+        chosen.created_at = Utc::now();
+        scanned.storage().save_brief(&chosen).unwrap();
+        assert_eq!(prepare().id, chosen.id);
+        assert!(!pending.exists());
+        let folder = fs::read_dir(document.parent().unwrap()).unwrap();
+        let file = |name: String| name.ends_with(&format!("{fourth}.md"));
+        assert!(folder
+            .flatten()
+            .any(|entry| file(entry.file_name().into_string().unwrap())));
+
+        // Nothing can be saved from a cut-off file, so it only has to get out of the way.
+        fs::write(&pending, "{").unwrap();
+        assert_eq!(prepare().id, chosen.id);
+        assert!(!pending.exists());
+        scanned.remove();
+    }
+
+    #[test]
+    fn an_interrupted_brief_never_blocks_or_answers_another_request() {
+        let scanned = ScannedClient::new();
+        // Without documents a new brief ends before any provider is asked for one.
+        fs::remove_dir_all(&scanned.client.folder_path).unwrap();
+        fs::create_dir(&scanned.client.folder_path).unwrap();
+        let request = |instructions: &str| {
+            let id = Some(scanned.client.id.to_string());
+            let state = scanned.app.state();
+            let draft = generate_brief_draft(id, instructions.into(), None, None, state);
+            tauri::async_runtime::block_on(draft)
+        };
+        let seat = r#"{"funding":{"kind":"organization","organizationId":"7"}}"#;
+        for (instructions, payer, answered) in [
+            ("Renewal", "null", true),
+            ("Renewal, objective: new dates", "null", false),
+            ("Renewal", seat, false),
+        ] {
+            let interrupted = interrupt_brief(&scanned, "Renewal", payer);
+            let result = request(instructions);
+            if answered {
+                assert_eq!(result.unwrap().id, interrupted);
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    error.contains("no extractable supported documents"),
+                    "{error}"
+                );
+            }
+            assert!(scanned.storage().get_brief(interrupted).unwrap().is_some());
+        }
+        scanned.remove();
+    }
+
+    #[test]
     fn importing_a_record_names_the_file_it_cannot_read() {
         let scanned = ScannedClient::new();
         scanned.add_unreadable_file();
@@ -9649,15 +10545,23 @@ mod tests {
         assert!(scanned.scan_reads_documents(), "first scan after launch");
 
         let before = scanned.scan();
-        let selection = vec!["notes.md".to_owned()];
-        set_client_document_selection(before.id.to_string(), selection, scanned.app.state())
-            .unwrap();
-        let ticked = scanned.scan();
-        assert_eq!(ticked.excluded_paths, [PathBuf::from("notes.md")]);
-        assert_eq!(ticked.document_count, 2);
-        assert_ne!(ticked.last_indexed_at, before.last_indexed_at);
+        let notes = Path::new("notes.md");
+        scanned.switch_off(&[notes]);
+        let unticked = scanned.scan();
+        assert_eq!(unticked.excluded_paths, [notes]);
+        assert_eq!(unticked.document_count, 2);
+        assert_ne!(unticked.last_indexed_at, before.last_indexed_at);
         scanned.assert_rows_match_a_full_scan();
-        assert!(!scanned.scan_reads_documents(), "unchanged folder");
+        assert!(!scanned.scan_reads_documents(), "switched off");
+        scanned.switch_off(&[]);
+        assert!(!scanned.scan_reads_documents(), "switched on, unchanged");
+        scanned.switch_off(&[notes]);
+        fs::write(file("notes.md"), "Edited while off.").unwrap();
+        assert!(!scanned.scan_reads_documents(), "edited while off");
+        scanned.switch_off(&[]);
+        assert!(scanned.scan_reads_documents(), "switched on, edited");
+        scanned.scan();
+        scanned.assert_rows_match_a_full_scan();
 
         let changes: [(&str, &dyn Fn()); 4] = [
             ("edited", &|| fs::write(file("notes.md"), "New.").unwrap()),
@@ -9678,6 +10582,24 @@ mod tests {
         let reopened = Storage::open(&scanned.root.join("desktop.sqlite")).unwrap();
         *scanned.storage() = reopened;
         assert!(scanned.scan_reads_documents(), "first scan after a restart");
+        scanned.remove();
+    }
+
+    #[test]
+    fn a_deleted_file_is_not_reported_as_switched_off_but_stays_so_if_it_returns() {
+        let scanned = ScannedClient::new();
+        let file = scanned.client.folder_path.join("notes.md");
+        let selection = vec!["notes.md".to_owned()];
+        set_client_document_selection(
+            scanned.client.id.to_string(),
+            selection,
+            scanned.app.state(),
+        )
+        .unwrap();
+        fs::remove_file(&file).unwrap();
+        assert!(scanned.scan().excluded_paths.is_empty());
+        fs::write(&file, "Renewal terms.").unwrap();
+        assert_eq!(scanned.scan().excluded_paths, [PathBuf::from("notes.md")]);
         scanned.remove();
     }
 
@@ -10001,7 +10923,7 @@ mod tests {
         fs::write(folder.join("good.md"), "complete source").unwrap();
         fs::write(folder.join("empty.md"), "").unwrap();
         let (readiness, chunks) =
-            scan_source_scope(&folder, ContextSourceKind::Client, Uuid::nil());
+            scan_source_scope(&folder, ContextSourceKind::Client, Uuid::nil(), &[]);
         assert_eq!(readiness.index_status, IndexStatus::Failed);
         assert!(
             chunks.is_empty(),
@@ -10082,6 +11004,35 @@ mod tests {
     }
 
     #[test]
+    fn a_signed_out_provider_stays_the_users_choice() {
+        let health = |provider: &str, signed_in| ProviderHealth {
+            provider: provider.into(),
+            available: true,
+            credential_present: signed_in,
+            message: String::new(),
+        };
+        let providers = [health("codex", false), health("claude", true)];
+        let replacement =
+            |chosen, installed| replacement_provider(chosen, &providers, |_| installed);
+        assert_eq!(replacement("codex", true), None);
+        // Someone who only has Claude does not have to change the default first.
+        assert_eq!(replacement("codex", false).as_deref(), Some("claude"));
+        assert_eq!(replacement("claude", true), None);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn a_cli_that_cannot_start_is_not_called_signed_out() {
+        let missing = "Node.js is required";
+        let status = provider_status(|name| Ok(name.into()), |_| Err(missing.into()));
+        assert_eq!(status.len(), 2);
+        for health in status {
+            assert!(!health.available && !health.credential_present);
+            assert!(health.message.ends_with(missing), "{}", health.message);
+        }
+    }
+
+    #[test]
     fn rejects_unavailable_or_unauthenticated_providers() {
         let providers = [ProviderHealth {
             provider: "codex".into(),
@@ -10093,9 +11044,32 @@ mod tests {
     }
 
     #[test]
-    fn missing_update_manifest_means_up_to_date() {
-        let outcome = update_check_outcome(Err(tauri_plugin_updater::Error::ReleaseNotFound));
-        assert!(matches!(outcome, Ok(None)));
+    fn a_server_error_does_not_mean_up_to_date() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/latest.json", server.local_addr().unwrap());
+        let answers = ["503 Service Unavailable", "404 Not Found", "204 No Content"];
+        let worker = std::thread::spawn(move || {
+            for status in answers {
+                let (mut stream, _) = server.accept().unwrap();
+                assert_ne!(stream.read(&mut [0; 4096]).unwrap(), 0);
+                let head = "Content-Length: 0\r\nConnection: close";
+                write!(stream, "HTTP/1.1 {status}\r\n{head}\r\n\r\n").unwrap();
+            }
+        });
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        let updater = serde_json::json!({"endpoints": [endpoint], "pubkey": ""});
+        let plugins = &mut context.config_mut().plugins.0;
+        plugins.insert("updater".into(), updater);
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .build(context)
+            .unwrap();
+        let check = || tauri::async_runtime::block_on(find_update(app.handle()));
+        for error in [check().err().unwrap(), check().err().unwrap()] {
+            assert!(error.starts_with("could not check for updates"), "{error}");
+        }
+        assert!(matches!(check(), Ok(None)), "this server has nothing newer");
+        worker.join().unwrap();
     }
 }
 
@@ -10241,6 +11215,167 @@ mod claude_dispatch_tests {
 }
 
 #[cfg(all(test, target_os = "macos"))]
+mod codex_app_server_tests {
+    use super::*;
+    use std::{cell::Cell, process::Command, sync::Arc, time::Duration};
+
+    // Answers with the model its thread was started with and the interrupts it has seen. Any
+    // other prompt is the reason it gives for a failed turn.
+    const FAKE_CODEX: &str = r#"
+import json, sys
+models, turns, interrupts = [], 0, 0
+def send(**message): print(json.dumps(message), flush=True)
+def write(text): send(method="item/agentMessage/delta", params={"turnId": turn, "delta": text})
+def end(**outcome): send(method="turn/completed", params={"turn": {"id": turn, **outcome}})
+for line in sys.stdin:
+    call = json.loads(line)
+    method, params = call["method"], call["params"]
+    if method == "thread/start":
+        models.append(params["model"])
+        send(id=call["id"], result={"thread": {"id": str(len(models) - 1)}})
+    elif method == "turn/start":
+        turns += 1
+        turn, prompt = f"turn-{turns}", params["input"][0]["text"]
+        send(id=call["id"], result={"turn": {"id": turn}})
+        if prompt == "answer":
+            write(json.dumps({"model": models[int(params["threadId"])], "interrupts": interrupts}))
+            end(status="completed", error=None)
+        elif prompt == "never finish":
+            write("{")
+        else:
+            end(status="failed", error={"message": prompt})
+    elif method == "turn/interrupt":
+        interrupts += 1
+        for _ in range(20): write("text that was already on its way")
+        send(id=call["id"], result={})
+        end(status="interrupted", error=None)
+    elif "id" in call:
+        send(id=call["id"], result={})
+"#;
+
+    fn fake_codex() -> Result<Arc<CodexAppServer>, String> {
+        let mut command = Command::new("/usr/bin/python3");
+        command.args(["-c", FAKE_CODEX]);
+        CodexAppServer::start_with(command)
+    }
+
+    fn ask(
+        server: &Arc<CodexAppServer>,
+        session_id: Uuid,
+        model: &str,
+        prompt: &str,
+    ) -> Result<serde_json::Value, CodexFailure> {
+        server.generate(session_id, prompt, model, "default", "{}", || true, || {})
+    }
+
+    #[test]
+    fn a_failed_turn_gives_codex_own_reason() {
+        let server = fake_codex().unwrap();
+        let session_id = Uuid::new_v4();
+        let limit = "You've hit your usage limit. Try again later.";
+        for (reported, shown) in [
+            (limit, limit),
+            (r#"{"detail":"Unknown model."}"#, "Unknown model."),
+            (
+                r#"{"error":{"type":"bad_request","message":"Too long."}}"#,
+                "Too long.",
+            ),
+        ] {
+            let failure = ask(&server, session_id, "default", reported).unwrap_err();
+            assert_eq!(failure.to_string(), shown);
+        }
+    }
+
+    #[test]
+    fn a_new_sign_in_reaches_the_next_request() {
+        let directory = std::env::temp_dir().join(format!("savvy-codex-login-{}", Uuid::new_v4()));
+        create_private_directory(&directory).unwrap();
+        let login = directory.join("auth");
+        // Like the real Codex, this one reads its sign-in only when it starts.
+        let start = || {
+            let mut command = Command::new("/usr/bin/python3");
+            let refuse = FAKE_CODEX.replace(
+                r#"if prompt == "answer":"#,
+                r#"if not signed_in: end(status="failed", error={"message": "Not signed in."})
+        elif prompt == "answer":"#,
+            );
+            let script = format!("import os; signed_in = os.path.exists({login:?})\n{refuse}");
+            command.args(["-c", &script]);
+            CodexAppServer::start_with(command)
+        };
+        let slot = Mutex::new(None);
+        // As `generate_provider_recommendation` does: a fatal failure drops this Codex.
+        let request = || {
+            let server = running_codex(&slot, start).unwrap();
+            let answer = ask(&server, Uuid::new_v4(), "default", "answer");
+            if let Err(CodexFailure::Fatal(_)) = answer {
+                slot.lock().unwrap().take();
+            }
+            answer
+        };
+        assert_eq!(request().unwrap_err().to_string(), "Not signed in.");
+        fs::write(&login, "").unwrap();
+        request().unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_model_picked_during_a_meeting_answers_the_next_request() {
+        let server = fake_codex().unwrap();
+        let session_id = Uuid::new_v4();
+        server
+            .prepare_session(session_id, "gpt-5.6-sol", "default")
+            .unwrap();
+        for picked in ["gpt-5.6-sol", "gpt-5.6-terra", "default", "gpt-5.6-sol"] {
+            let answer = ask(&server, session_id, picked, "answer").unwrap();
+            // Codex takes the model of the user's own configuration if it gets none.
+            assert_eq!(answer["model"].as_str().unwrap_or("default"), picked);
+        }
+    }
+
+    #[test]
+    fn codex_survives_what_it_writes_while_nobody_reads() {
+        let server = fake_codex().unwrap();
+        let session_id = Uuid::new_v4();
+        let stopped = Cell::new(false);
+        let superseded = server.generate::<serde_json::Value>(
+            session_id,
+            "never finish",
+            "default",
+            "default",
+            "{}",
+            || !stopped.get(),
+            || stopped.set(true),
+        );
+        assert!(matches!(superseded, Err(CodexFailure::Superseded)));
+        // Pausing and stopping interrupt whatever runs, but this turn is over.
+        for _ in 0..3 {
+            server.interrupt_active().unwrap();
+        }
+        // Longer than the reader lets a message wait before it gives up on Codex.
+        std::thread::sleep(Duration::from_millis(1_500));
+        let answer = ask(&server, session_id, "default", "answer").unwrap();
+        assert_eq!(answer["interrupts"], 1);
+    }
+
+    #[test]
+    fn a_codex_that_exited_is_replaced_before_the_next_request() {
+        let slot = Mutex::new(None);
+        let first = running_codex(&slot, fake_codex).unwrap();
+        let again = running_codex(&slot, || panic!("Codex is still running")).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        first.child.lock().unwrap().kill().unwrap();
+        // Codex has closed its output, which the reader passes on.
+        assert!(first
+            .lines
+            .recv_timeout(Duration::from_secs(20))
+            .is_err_and(|error| error == flume::RecvTimeoutError::Disconnected));
+        let next = running_codex(&slot, fake_codex).unwrap();
+        ask(&next, Uuid::new_v4(), "default", "answer").unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
 mod one_shot_provider_tests {
     use super::*;
     use std::{
@@ -10292,6 +11427,85 @@ mod one_shot_provider_tests {
             .unwrap()
             .success());
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_failed_request_says_why_the_tool_stopped() {
+        let run = |script: &str, errors: &str, prompt: &str| {
+            let mut command = fake(script, Path::new(errors));
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            run_provider_process(command, prompt, "Codex", Duration::from_secs(10), None)
+        };
+        let fail = "import sys; sys.stdin.read(); sys.stderr.write(sys.argv[1]); sys.exit(1)";
+        for (errors, shown) in [
+            (
+                "Reading additional input from stdin...\nError: Not logged in. Run `codex login`.\n",
+                "Codex: Not logged in. Run `codex login`.",
+            ),
+            (
+                "ERROR: Reconnecting... 5/5\nERROR: {\n  \"error\": {\n    \"message\": \"Unknown model.\"\n  }\n}\n",
+                "Codex: Unknown model.",
+            ),
+            (
+                "error: unexpected argument '--new' found\n\nUsage: codex [OPTIONS]\n",
+                "Codex: unexpected argument '--new' found",
+            ),
+            ("user\nthe private prompt\n", "Codex exited with exit status: 1"),
+        ] {
+            assert_eq!(run(fail, errors, "fixture").unwrap_err(), shown);
+        }
+        // It can stop before it has read a long prompt, or after more output than a pipe holds.
+        let long = "x".repeat(2 * 1024 * 1024);
+        let unread = "import sys; sys.stderr.write(sys.argv[1]); sys.exit(1)";
+        assert_eq!(
+            run(unread, "Error: Not logged in.", &long).unwrap_err(),
+            "Codex: Not logged in."
+        );
+        let echo = "import sys; sys.stderr.write(sys.stdin.read() + sys.argv[1]); sys.exit(1)";
+        assert_eq!(
+            run(echo, "\nError: Not logged in.", &long).unwrap_err(),
+            "Codex: Not logged in."
+        );
+        // A helper that outlives the tool keeps its error output open.
+        let helper = "import subprocess,sys; sys.stdin.read(); subprocess.Popen(['/bin/sleep','8'], stdout=subprocess.DEVNULL); print('{}'); sys.exit(int(sys.argv[1]))";
+        let began = Instant::now();
+        assert_eq!(run(helper, "0", "fixture").unwrap(), b"{}\n");
+        assert_eq!(
+            run(helper, "1", "fixture").unwrap_err(),
+            "Codex exited with exit status: 1"
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(6),
+            "waited for the helper"
+        );
+    }
+
+    #[test]
+    fn claude_answers_and_its_reasons_for_failing_come_from_its_envelope() {
+        let path = std::env::temp_dir().join(format!("savvy-claude-envelope-{}", Uuid::new_v4()));
+        let read = |finished: Result<(), &str>, envelope: &str| {
+            fs::write(&path, envelope).unwrap();
+            read_claude_answer::<bool>(finished.map_err(str::to_owned), &path, "brief")
+        };
+        let exited = "Claude exited with exit status: 1";
+        assert_eq!(read(Ok(()), r#"{"structured_output":true}"#), Ok(true));
+        assert_eq!(
+            read(
+                Err(exited),
+                r#"{"is_error":true,"result":"Not logged in · Please run /login"}"#
+            ),
+            Err("Claude: Not logged in · Please run /login".into())
+        );
+        // Claude prints its envelope last, so it leaves none when it was stopped.
+        for unfinished in ["", r#"{"is_error":true,"resu"#] {
+            let stopped = "brief_cancelled: Brief generation was cancelled.";
+            assert_eq!(read(Err(stopped), unfinished), Err(stopped.into()));
+        }
+        assert_eq!(
+            read(Ok(()), r#"{"result":"I cannot answer that."}"#),
+            Err("Claude did not return structured brief".into())
+        );
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

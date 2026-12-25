@@ -22,7 +22,7 @@ Savvy keeps your documents and history on your computer, but live transcription 
 | Derived chunks and indexes | Private local SQLite                                                         | Selected excerpts only                            |
 | **Meeting audio**          | Retention-controlled local files                                             | **Yes — streamed to your transcription provider** |
 | Transcript                 | Retention-controlled local files                                             | Recent relevant turns, at recommendation time     |
-| Meeting brief              | Private and versioned                                                        | The whole brief document, at recommendation time  |
+| Meeting brief              | Private and versioned                                                        | Whole brief and objective, at recommendation time |
 | Provider credentials       | macOS Keychain or Windows Credential Manager                                 | Authorization header only                         |
 
 **Transcription** requires a Deepgram or AssemblyAI account. Meeting audio is streamed to that provider as it is captured — there is no offline transcription mode in the current build. Savvy sets Deepgram's `mip_opt_out=true` so your audio is not used to train their models; check AssemblyAI's terms for their equivalent.
@@ -97,7 +97,7 @@ Before publishing a Windows release, verify the following on a Windows 11 x64 PC
 
 ## Repository layout
 
-- `backend/` — one Node service for Better Auth, billing, meetings, transcription relay and AI requests. It owns two SQLite files in one state directory.
+- `backend/` — Better Auth, billing, meetings, transcription relay and AI requests. Production runs it as a Cloudflare Worker with one Durable Object (`backend/worker/`). Development and tests run the same source as one Node process with two SQLite files.
 - `www/` — statically exported marketing and pricing website.
 - `src/` — React interface.
 - `src-tauri/` — desktop shell and Tauri commands.
