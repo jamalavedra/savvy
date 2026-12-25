@@ -1,13 +1,16 @@
 import type { Metadata } from "next";
+import { HOME_PREVIEW, OPEN_GRAPH } from "@/lib/constants";
 
 export const metadata: Metadata = {
   title: "Privacy policy | Savvy",
   description: "How the Savvy website and desktop app handle information.",
   alternates: { canonical: "/privacy/" },
   openGraph: {
+    ...OPEN_GRAPH,
     title: "Privacy policy | Savvy",
     description: "How the Savvy website and desktop app handle information.",
     url: "/privacy/",
+    images: HOME_PREVIEW,
   },
 };
 

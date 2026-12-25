@@ -37,6 +37,20 @@ test("every exported page has a keyboard skip link and focusable main content", 
   }
 });
 
+test("every page with a preview card names the site and an image that exists", async () => {
+  const pages = (await readdir("out", { recursive: true })).filter((file) =>
+    file.endsWith(".html"),
+  );
+  for (const page of pages) {
+    const html = await readFile(`out/${page}`, "utf8");
+    assert.match(html, /<meta name="twitter:card" content="summary_large_image"/, page);
+    assert.match(html, /<meta property="og:site_name" content="Savvy"/, page);
+    const [, image] = /<meta property="og:image" content="([^"?]+)/.exec(html) ?? [];
+    assert.ok(image?.startsWith(`${SITE_URL}/`), `${page} has no preview image`);
+    await access(`out${new URL(image).pathname}`);
+  }
+});
+
 test("analytics requires a valid unexpired explicit choice", () => {
   const now = 1000;
   for (const raw of [

@@ -19,6 +19,12 @@ export const LINKS = {
   readme: `${REPO_URL}#readme`,
 } as const;
 
+/** A page's own `openGraph` replaces the layout's whole object, so every page repeats these. */
+export const OPEN_GRAPH = { siteName: "Savvy", type: "website", locale: "en_US" } as const;
+
+/** The homepage's preview image, for pages without one of their own. */
+export const HOME_PREVIEW = "/opengraph-image";
+
 /** Section anchors shared by the rail, the header menu and the footer. */
 export const NAV = [
   { label: "Overview", href: "/" },

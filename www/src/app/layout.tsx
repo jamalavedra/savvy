@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { Analytics } from "@/components/Analytics";
-import { SITE_URL } from "@/lib/constants";
+import { OPEN_GRAPH, SITE_URL } from "@/lib/constants";
 import { nunito, plexMono } from "@/lib/fonts";
 import "./globals.css";
 
@@ -27,14 +27,7 @@ export const metadata: Metadata = {
   ],
   metadataBase: new URL(SITE_URL),
   alternates: { canonical: "/" },
-  openGraph: {
-    title: TITLE,
-    description: DESCRIPTION,
-    url: SITE_URL,
-    siteName: "Savvy",
-    type: "website",
-    locale: "en_US",
-  },
+  openGraph: { ...OPEN_GRAPH, title: TITLE, description: DESCRIPTION, url: SITE_URL },
   twitter: { card: "summary_large_image" },
 };
 

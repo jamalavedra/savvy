@@ -4,7 +4,7 @@ import { Footer } from "@/components/layout/Footer";
 import { Rail } from "@/components/layout/Rail";
 import { CHECK_PATH, TwoLineHeading } from "@/components/sections/primitives";
 import { DownloadButtons, GitHubCTA } from "@/components/ui/DownloadCTA";
-import { REQUIREMENTS, SITE_URL } from "@/lib/constants";
+import { OPEN_GRAPH, REQUIREMENTS, SITE_URL } from "@/lib/constants";
 import catalog from "../../../../config/managed-catalog.json";
 
 const TITLE = "Pricing | Savvy";
@@ -15,7 +15,12 @@ export const metadata: Metadata = {
   title: TITLE,
   description: DESCRIPTION,
   alternates: { canonical: "/pricing/" },
-  openGraph: { title: TITLE, description: DESCRIPTION, url: `${SITE_URL}/pricing/` },
+  openGraph: {
+    ...OPEN_GRAPH,
+    title: TITLE,
+    description: DESCRIPTION,
+    url: `${SITE_URL}/pricing/`,
+  },
 };
 
 type Plan = {
