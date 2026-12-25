@@ -1,5 +1,5 @@
 use calamine::{Data, Reader, Xlsx};
-use quick_xml::{events::Event, Reader as XmlReader};
+use quick_xml::{escape::resolve_html5_entity, events::Event, Reader as XmlReader};
 use savvy_domain::{DocumentKind, SourceLocator};
 use std::{
     fs::{self, File},
@@ -520,35 +520,37 @@ fn read_zip_parts(
 }
 
 fn extract_markup_text(markup: &[u8], path: &Path) -> Result<String, ExtractionError> {
+    let malformed = || ExtractionError::Malformed(path.into());
     let mut reader = XmlReader::from_reader(markup);
-    reader.config_mut().trim_text(true);
-    let mut pieces = Vec::new();
+    reader.config_mut().expand_empty_elements = true;
+    let mut text = String::new();
     let mut depth = 0usize;
     loop {
-        match reader
-            .read_event()
-            .map_err(|_| ExtractionError::Malformed(path.into()))?
-        {
-            Event::Start(_) => depth += 1,
-            Event::End(_) => {
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or_else(|| ExtractionError::Malformed(path.into()))?
+        match reader.read_event().map_err(|_| malformed())? {
+            Event::Start(_) => {
+                depth += 1;
+                text.push(' ');
             }
-            Event::Text(text) => {
-                let decoded = text
-                    .decode()
-                    .map_err(|_| ExtractionError::Malformed(path.into()))?;
-                if !decoded.trim().is_empty() {
-                    pieces.push(decoded.trim().to_owned());
+            Event::End(_) => {
+                depth = depth.checked_sub(1).ok_or_else(malformed)?;
+                text.push(' ');
+            }
+            Event::Text(part) => text.push_str(&part.decode().map_err(|_| malformed())?),
+            Event::GeneralRef(entity) => {
+                let name = entity.decode().map_err(|_| malformed())?;
+                match (entity.resolve_char_ref(), resolve_html5_entity(&name)) {
+                    (Ok(Some(character)), _) => text.push(character),
+                    (_, Some(characters)) => text.push_str(characters),
+                    // The document may define this one itself. Show it as it is written.
+                    _ => text.push_str(&format!("&{name};")),
                 }
             }
             Event::Eof if depth == 0 => break,
-            Event::Eof => return Err(ExtractionError::Malformed(path.into())),
+            Event::Eof => return Err(malformed()),
             _ => {}
         }
     }
-    Ok(pieces.join(" "))
+    Ok(text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 fn read_error(path: &Path, error: impl ToString) -> ExtractionError {
@@ -698,6 +700,42 @@ mod tests {
             extract_markup_text(b"<body>complete</body>", Path::new("good.docx")).unwrap(),
             "complete"
         );
+    }
+
+    const WORD: &str = "word/document.xml";
+    const SLIDE: &str = "ppt/slides/slide1.xml";
+    const CHAPTER: &str = "chapter.xhtml";
+
+    /// The text of a document that holds only this part.
+    fn text_of(part: &str, markup: &str) -> String {
+        let kind = match part {
+            WORD => DocumentKind::Docx,
+            SLIDE => DocumentKind::Pptx,
+            _ => DocumentKind::Epub,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("document");
+        write_zip(&path, CompressionMethod::Stored, &[(part, markup)]);
+        extract_document(&path, kind).unwrap().remove(0).text
+    }
+
+    #[test]
+    fn characters_written_as_entities_are_kept() {
+        for (part, markup, expected) in [
+            (
+                WORD,
+                "<w:t>AT&amp;T P&amp;L target margin &lt; 5%</w:t>",
+                "AT&T P&L target margin < 5%",
+            ),
+            (SLIDE, "<a:t>R&amp;D &gt; 10%</a:t>", "R&D > 10%"),
+            (
+                CHAPTER,
+                "<p>Don&#8217;t&nbsp;discount R&amp;D for &customer;</p>",
+                "Don\u{2019}t discount R&D for &customer;",
+            ),
+        ] {
+            assert_eq!(text_of(part, markup), expected);
+        }
     }
 
     #[test]
