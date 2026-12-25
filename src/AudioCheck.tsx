@@ -2,7 +2,12 @@ import { Alert, Button, Select } from "./ui";
 import { useEffect, useId, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getAppSettings, getInputDevices, updateAppSettings } from "./lib/api";
+import {
+  getAppSettings,
+  getInputDevices,
+  managedAccount,
+  updateAppSettings,
+} from "./lib/api";
 import type { AudioDevice } from "./types";
 
 type CheckStatus =
@@ -35,11 +40,41 @@ export default function AudioCheck({
   const [step, setStep] = useState<"microphone" | "system" | "transcription">(
     "microphone",
   );
+  const lastStep = configureInput && step === "transcription";
+  const [transcribing, setTranscribing] = useState(false);
+  const [noMeetingTime, setNoMeetingTime] = useState(false);
+  // A test the customer has already started stays on screen.
+  const skipTest = lastStep && noMeetingTime && !transcribing;
   const heading = useRef<HTMLHeadingElement>(null);
   const meterId = useId();
   useEffect(() => {
     if (configureInput) heading.current?.focus();
-  }, [configureInput, step]);
+  }, [configureInput, step, skipTest]);
+  // The balance is read again at the last step and when the customer returns to
+  // the window, so buying a plan during setup brings the test back.
+  useEffect(() => {
+    if (!managed || !configureInput) return;
+    let latest = 0;
+    const read = () => {
+      const request = ++latest;
+      void managedAccount()
+        .catch(() => null)
+        .then((account) => {
+          if (request !== latest) return;
+          // Without a clear answer the test stays. So it does with a team seat,
+          // which the customer can only choose as payer later, in Account.
+          setNoMeetingTime(
+            account?.meetingMsAvailable === 0 && !account.organizationAllowance,
+          );
+        });
+    };
+    read();
+    window.addEventListener("focus", read);
+    return () => {
+      latest += 1;
+      window.removeEventListener("focus", read);
+    };
+  }, [managed, configureInput, lastStep]);
   const [inputs, setInputs] = useState<AudioDevice[]>([]);
   const [input, setInput] = useState<string | null>(null);
   const [channel, setChannel] = useState<number | null>(null);
@@ -81,7 +116,6 @@ export default function AudioCheck({
   });
   const [connected, setConnected] = useState(false);
   const [connectionAttempt, setConnectionAttempt] = useState(0);
-  const [transcribing, setTranscribing] = useState(false);
   const active = useRef<string | null>(null);
   const unmounted = useRef(false);
   const cancellation = useRef({ requested: false });
@@ -216,6 +250,10 @@ export default function AudioCheck({
     reading.status === "passed" && Boolean(reading.transcript?.trim());
   const running =
     reading.status === "starting" || reading.status === "listening";
+  const outOfTime = managed && reading.message.includes("quota_exhausted");
+  const message = outOfTime
+    ? "The transcription test needs meeting time, and none is left. Check your balance in Account."
+    : reading.message;
   const selectedDevice =
     inputs.find((device) =>
       input ? device.name === input : device.isDefault,
@@ -286,7 +324,9 @@ export default function AudioCheck({
             ? "Check your microphone"
             : step === "system"
               ? "Check meeting audio"
-              : "Check transcription"}
+              : skipTest
+                ? "Check transcription later"
+                : "Check transcription"}
       </h2>
       <div className="group-card audio-check-card">
         {configureInput && step === "microphone" && (
@@ -429,7 +469,20 @@ export default function AudioCheck({
             </div>
           </div>
         )}
-        {(!configureInput || step === "transcription") && (
+        {skipTest && (
+          <div className="audio-check-section">
+            <p className="audio-check-description">
+              The transcription test needs meeting time. Once you have a plan,
+              you can run it from General.
+            </p>
+            <div className="audio-check-actions">
+              <Button variant="primary" onClick={onComplete}>
+                Finish setup
+              </Button>
+            </div>
+          </div>
+        )}
+        {(!configureInput || (lastStep && !skipTest)) && (
           <div className="audio-check-section">
             <div className="audio-check-section-heading">
               <h3>Provider transcription</h3>
@@ -486,7 +539,7 @@ export default function AudioCheck({
         )}
         {(!configureInput ||
           !connected ||
-          step === "transcription" ||
+          (lastStep && !skipTest) ||
           reading.status === "failed" ||
           reading.status === "starting") && (
           <Alert
@@ -495,7 +548,7 @@ export default function AudioCheck({
             variant={reading.status === "failed" ? "error" : "info"}
             role="status"
           >
-            {reading.message ||
+            {message ||
               (transcribing
                 ? "Listening for a real transcript…"
                 : running
@@ -531,6 +584,7 @@ export default function AudioCheck({
           </Button>
         )}
         {connected &&
+          !outOfTime &&
           (reading.status === "failed" ||
             (reading.status === "finished" &&
               (!detected.microphone ||
@@ -563,7 +617,7 @@ export default function AudioCheck({
               </div>
             </div>
           )}
-        {configureInput && onComplete && !passed && (
+        {configureInput && onComplete && !passed && !skipTest && (
           <div className="audio-check-skip">
             <Button variant="ghost" disabled={inputBusy} onClick={onComplete}>
               Explore Savvy
