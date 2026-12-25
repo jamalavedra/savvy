@@ -246,6 +246,21 @@ struct AudioSources {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+impl AudioSources {
+    /// What to tell the user if only the microphone can be heard.
+    fn warning(&self) -> Option<String> {
+        let SystemSource::Unavailable(error) = &self.system else {
+            return None;
+        };
+        log::warn!("system audio capture unavailable: {error}");
+        Some(format!(
+            "System audio unavailable; your microphone still works: {error}. {}",
+            system_audio_help()
+        ))
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 enum SystemSource {
     Frames(flume::Receiver<AudioFrame>),
     Off,
@@ -4013,6 +4028,7 @@ fn start_meeting_inner(
             return Err("another meeting is already active".into());
         }
         let live = guard.insert(live);
+        let mut warning = None;
         let outcome = {
             let storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
             resume_live_phase(
@@ -4026,6 +4042,7 @@ fn start_meeting_inner(
                 },
                 |sources| {
                     claim?;
+                    warning = sources.warning();
                     TranscriptionStream::start(app, &settings, service_mode, sources, session_id)
                 },
             )
@@ -4044,17 +4061,31 @@ fn start_meeting_inner(
         let session = live.session.clone();
         drop(guard);
         prepare_providers(app, state, session.id);
+        overlay::show(app, &settings);
+        announce_meeting(app, &session, warning);
         if let ResumeOutcome::StreamUnavailable(error) = outcome {
             log::error!("live transcription unavailable: {error}");
             report_stream_unavailable(app, service_mode, session_id, &error);
         }
-        overlay::show(app, &settings);
-        // The transition is committed; notification failure must not undo its result.
-        if let Err(error) = app.emit("meeting://session", &session) {
-            log::warn!("could not emit committed meeting state: {error}");
-        }
         time_left::watch(app, session_id);
         Ok(session)
+    }
+}
+
+/// Tells the windows about a meeting that records now, and then what it cannot hear. In the other
+/// order the warning is lost, because a window that opens a meeting clears older messages.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn announce_meeting(
+    app: &AppHandle<impl tauri::Runtime>,
+    session: &MeetingSession,
+    warning: Option<String>,
+) {
+    // The transition is committed; notification failure must not undo its result.
+    if let Err(error) = app.emit("meeting://session", session) {
+        log::warn!("could not emit committed meeting state: {error}");
+    }
+    if let Some(warning) = warning {
+        let _ = app.emit("meeting://provider-error", warning);
     }
 }
 
@@ -4310,6 +4341,7 @@ fn general_guidelines_brief(settings: &AppSettings) -> NegotiationBrief {
 
 /// Puts the objective typed on Prepare in front of the brief's text, because the model never sees
 /// `NegotiationBrief::objective` itself. Without a brief, that text is the general guidelines.
+/// The heading ranks it: next to a brief's own objective, the model otherwise follows that one.
 fn add_objective(brief: &mut NegotiationBrief, objective: &str) {
     let objective = objective.trim();
     if !objective.is_empty() {
@@ -4343,7 +4375,6 @@ fn process_transcript_turn_inner(
     allow_tail: bool,
 ) -> Result<TranscriptUpdate, String> {
     let session_id = turn.session_id;
-/// The heading ranks it: next to a brief's own objective, the model otherwise follows that one.
     let (transcript_sequence, seed) = {
         let mut guard = state
             .live_meeting
@@ -4974,17 +5005,7 @@ impl TranscriptionStream {
         let mut frames = vec![(AudioSource::Microphone, sources.microphone)];
         match sources.system {
             SystemSource::Frames(system) => frames.push((AudioSource::System, system)),
-            SystemSource::Off => {}
-            SystemSource::Unavailable(error) => {
-                log::warn!("system audio capture unavailable: {error}");
-                let _ = app.emit(
-                    "meeting://provider-error",
-                    format!(
-                        "System audio unavailable; your microphone still works: {error}. {}",
-                        system_audio_help()
-                    ),
-                );
-            }
+            SystemSource::Off | SystemSource::Unavailable(_) => {}
         }
         let system_available = frames.len() > 1;
         let (stop, stop_receiver) = tokio::sync::watch::channel(false);
@@ -5592,6 +5613,7 @@ fn resume_live_meeting(
         .as_mut()
         .filter(|live| live.session.id == session_id)
         .ok_or_else(not_active)?;
+    let mut warning = None;
     let outcome = {
         let storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
         resume_live_phase(
@@ -5605,15 +5627,14 @@ fn resume_live_meeting(
             },
             |sources| {
                 claim?;
+                warning = sources.warning();
                 TranscriptionStream::start(app, &settings, mode, sources, session_id)
             },
         )
     };
     let session = live.session.clone();
     drop(guard);
-    if let Err(error) = app.emit("meeting://session", &session) {
-        log::warn!("could not emit listening state: {error}");
-    }
+    announce_meeting(app, &session, warning);
     match outcome? {
         ResumeOutcome::Recording => time_left::watch(app, session_id),
         ResumeOutcome::StreamUnavailable(error) => {
@@ -8326,6 +8347,30 @@ mod tests {
 
     fn idle_stream() -> TranscriptionStream {
         stopped_stream().0
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn the_window_hears_of_a_meeting_before_it_hears_what_is_missing() {
+        use tauri::Listener;
+        let app = tauri::test::mock_app();
+        let (sender, heard) = std::sync::mpsc::channel();
+        for event in ["meeting://session", "meeting://provider-error"] {
+            let sender = sender.clone();
+            app.listen_any(event, move |_| sender.send(event).unwrap());
+        }
+        let (_frames, microphone) = flume::bounded(1);
+        let sources = AudioSources {
+            microphone,
+            system: SystemSource::Unavailable("permission denied".into()),
+        };
+        let warning = sources.warning();
+        assert!(warning.as_deref().unwrap().contains("permission denied"));
+        announce_meeting(app.handle(), &scan_meeting(&[]).session, warning);
+        assert_eq!(
+            heard.try_iter().collect::<Vec<_>>(),
+            ["meeting://session", "meeting://provider-error"]
+        );
     }
 
     #[test]
