@@ -760,6 +760,7 @@ export async function startMeeting(
   excludeSourcePaths: string[] = [],
   staleSourcePaths: string[] = [],
   funding?: FundingChoice,
+  objective = "",
 ): Promise<MeetingSession> {
   if (!window.__TAURI_INTERNALS__) {
     if (browserSettings.serviceMode === "managed") {
@@ -803,6 +804,7 @@ export async function startMeeting(
     clientId,
     briefId,
     expectedBriefHash,
+    objective,
     excludeSourcePaths,
     staleSourcePaths,
     ...(funding ? { funding } : {}),

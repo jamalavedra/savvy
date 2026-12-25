@@ -949,7 +949,8 @@ function App() {
         meetingBrief?.documentContent,
         excludeSourcePaths,
         staleSourcePaths,
-        ...(funding ? ([funding] as const) : []),
+        funding,
+        meetingObjective.trim(),
       );
       dispatchMeeting({ type: liveCommandResult(), session });
       setReadinessOpen(false);

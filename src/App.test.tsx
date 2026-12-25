@@ -128,13 +128,22 @@ it("sends the reviewed content hash through the native start command and rejects
   vi.stubGlobal("crypto", { subtle: { digest } });
   try {
     const reviewed = "Reviewed brief\nNo discount\nCatalà";
-    await api.startMeeting("client", "brief", reviewed);
+    await api.startMeeting(
+      "client",
+      "brief",
+      reviewed,
+      [],
+      [],
+      undefined,
+      "Agree on dates",
+    );
     expect(invoke).toHaveBeenCalledWith(
       "start_meeting",
       {
         clientId: "client",
         briefId: "brief",
         expectedBriefHash: expected,
+        objective: "Agree on dates",
         excludeSourcePaths: [],
         staleSourcePaths: [],
       },
@@ -1133,6 +1142,8 @@ describe("App", () => {
         preparation.brief?.documentContent,
         [],
         [],
+        undefined,
+        "",
       ),
     );
   });
@@ -1220,6 +1231,7 @@ describe("App", () => {
           useStale ? [] : ["savvy-source-salesforce-1.md"],
           useStale ? ["savvy-source-salesforce-1.md"] : [],
           { kind: "personal" },
+          "",
         ),
       );
       if (!savedCopyAvailable) {
@@ -1930,7 +1942,8 @@ describe("App", () => {
     expect(status).toHaveTextContent(/^Savvy is listening$/);
   });
 
-  it("starts a meeting with general guidelines and no client brief", async () => {
+  it("starts a meeting with general guidelines and the typed objective but no client brief", async () => {
+    const start = vi.spyOn(api, "startMeeting");
     render(<App />);
     const context = await screen.findByRole("button", {
       name: "Meeting context",
@@ -1940,6 +1953,9 @@ describe("App", () => {
       screen.getByRole("option", { name: /General guidelines only/ }),
     );
     expect(await screen.findByText("General guidelines only")).toBeVisible();
+    fireEvent.change(screen.getByLabelText("Meeting objective"), {
+      target: { value: " Agree on dates " },
+    });
     await waitFor(() =>
       expect(
         screen.getByRole("button", { name: "Check readiness" }),
@@ -1950,6 +1966,15 @@ describe("App", () => {
       await screen.findByRole("button", { name: "Start meeting" }),
     );
     expect(await screen.findByText("Savvy is listening")).toBeVisible();
+    expect(start).toHaveBeenCalledWith(
+      null,
+      null,
+      undefined,
+      [],
+      [],
+      undefined,
+      "Agree on dates",
+    );
   });
 
   it("removes a recommendation when its Keep countdown completes", async () => {
