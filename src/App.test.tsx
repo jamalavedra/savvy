@@ -1810,6 +1810,75 @@ describe("App", () => {
     }
   });
 
+  it.each([
+    {
+      name: "asking macOS for system audio",
+      microphoneOnly: false,
+      allowed: false,
+      expected: ["check_screen_recording", "request_screen_recording"],
+    },
+    {
+      name: "not asking when it is allowed",
+      microphoneOnly: false,
+      allowed: true,
+      expected: ["check_screen_recording"],
+    },
+    {
+      name: "not asking with microphone only",
+      microphoneOnly: true,
+      allowed: false,
+      expected: [],
+    },
+  ])(
+    "starts a meeting at once, $name",
+    async ({ microphoneOnly, allowed, expected }) => {
+      const { session } = await stubTauri({ microphoneOnly });
+      const steps: string[] = [];
+      window.__TAURI_INTERNALS__ = {
+        invoke: async (command: string) => {
+          const step = command.replace(/^.*\||_permission$/g, "");
+          steps.push(step);
+          return step === "check_microphone" || allowed;
+        },
+      };
+      vi.spyOn(api, "getTranscriptionKeyStatus").mockResolvedValue({
+        deepgram: true,
+        assemblyAi: false,
+      });
+      vi.spyOn(api, "getRecommendationProviderStatus").mockResolvedValue([
+        {
+          provider: "codex",
+          available: true,
+          credentialPresent: true,
+          message: "Authenticated",
+        },
+      ]);
+      vi.spyOn(api, "startMeeting").mockImplementation(async () => {
+        steps.push("start_meeting");
+        return session;
+      });
+      render(<App />);
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Meeting context" }),
+      );
+      fireEvent.click(
+        screen.getByRole("option", { name: /General guidelines only/ }),
+      );
+      const check = screen.getByRole("button", { name: "Check readiness" });
+      await waitFor(() => expect(check).toBeEnabled());
+      fireEvent.click(check);
+      const start = await screen.findByRole("button", {
+        name: "Start meeting",
+      });
+      await waitFor(() => expect(start).toBeEnabled());
+
+      steps.length = 0;
+      fireEvent.click(start);
+      await waitFor(() => expect(steps).toContain("start_meeting"));
+      expect(steps).toEqual(["check_microphone", ...expected, "start_meeting"]);
+    },
+  );
+
   it("shows one grounded preparation workspace", async () => {
     render(<App />);
     expect(
