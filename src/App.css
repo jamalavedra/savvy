@@ -3463,8 +3463,7 @@ button.shortcut-chip {
   background: var(--background);
 }
 
-.startup-error p {
-  margin: 0;
+.startup-error .ui-alert {
   min-height: 0;
   overflow: auto;
 }
