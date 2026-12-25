@@ -11,6 +11,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { createHmac } from "node:crypto";
 import { openServiceDatabase } from "./db.js";
+import { recentErrors } from "./recent-errors.js";
 import { configuration } from "./config.js";
 import { ServiceState } from "./state.js";
 import { managedRequest } from "./api.js";
@@ -2671,6 +2672,24 @@ test("a re-read stays due until the invoice was read, and applies a changed stat
   h.objects.set("/v1/invoices/in_one", invoice("sub_one"));
   assert.deepEqual(await reads(60_000n), ["sub_one"]);
   assert.deepEqual(await reads(60_000n), [], "both are complete");
+});
+
+test("a team read that fails is logged with its team and cause and fails the health check, unlike a busy team", async (t) => {
+  const h = await organizationFixture(t);
+  const lines: string[] = [];
+  t.mock.method(console, "warn", (line: string) => lines.push(line));
+  h.objects.set("/v1/events", { data: [], has_more: false });
+  h.objects.set("/v1/invoices/in_org", { ...h.makeInvoice(), currency: "eur" });
+  const counted = recentErrors().billing_retries_5m;
+  const release = acquireBilling(h.state, `org:${h.org}`);
+  await reconcile(h.state);
+  release();
+  assert.deepEqual(lines, []);
+  await reconcile(h.state);
+  await refreshOrganizationForAccount(h.state, 1n);
+  const line = `billing read of team ${h.org} (invoice is not an eligible organization payment) requires retry code=invalid_request`;
+  assert.deepEqual(lines, [line, line]);
+  assert.equal(recentErrors().billing_retries_5m - counted, 2);
 });
 
 test("teams with nothing to read or whose reads hang do not hold back a team that is due", async (t) => {

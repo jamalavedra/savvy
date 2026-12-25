@@ -1023,7 +1023,7 @@ function reconciliationEvent(
   };
 }
 
-function logRetry(phase: string, error: unknown) {
+export function logRetry(phase: string, error: unknown) {
   console.warn(
     `billing ${phase} requires retry code=${error instanceof ApiError ? error.code : "internal"}`,
   );

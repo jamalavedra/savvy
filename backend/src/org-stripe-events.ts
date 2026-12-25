@@ -27,6 +27,7 @@ import {
   field,
   get,
   integer,
+  logRetry,
   post,
   resolveCustomer,
   stripeId,
@@ -642,6 +643,12 @@ const NEEDS_READ = `((s.organization_id IS NOT NULL AND COALESCE(s.checked_at_ms
       OR EXISTS(SELECT 1 FROM organization_checkouts c WHERE c.organization_id=o.id AND c.state IN ('pending','payment_pending','unknown'))
       OR EXISTS(SELECT 1 FROM organization_quantity_changes q WHERE q.organization_id=o.id AND q.state IN ('pending','unknown')))`;
 
+/** The messages of our own errors are fixed texts, with nothing about a customer. */
+function logTeamRetry(org: bigint, error: unknown) {
+  const cause = error instanceof ApiError ? ` (${error.message})` : "";
+  logRetry(`read of team ${org}${cause}`, error);
+}
+
 /**
  * Reads a member's team billing from Stripe, at most every 5 s. With
  * `ifNeeded`, a paid-up team with nothing unsettled is left to the hourly read,
@@ -693,7 +700,7 @@ export async function refreshOrganizationForAccount(
       (error.code === "rate_limited" || error.code === "payment_pending")
     )
       return;
-    console.warn("organization billing refresh requires retry");
+    logTeamRetry(member.organization_id, error);
   } finally {
     release?.();
   }
@@ -710,12 +717,16 @@ export async function reconcileOrganizationBilling(state: ServiceState) {
   for (const org of orgs) {
     // Out of time: the teams not reached keep their place in the queue.
     checkDeadline();
-    let release: (() => void) | undefined;
+    let release: () => void;
     try {
       release = acquireBilling(state, `org:${org.id}`);
-      await refreshOrganizationLocked(state, org.id);
     } catch {
-      console.warn("organization billing reconciliation requires retry");
+      continue;
+    }
+    try {
+      await refreshOrganizationLocked(state, org.id);
+    } catch (error) {
+      logTeamRetry(org.id, error);
       // It is still due, so queue it behind the teams that have waited longer.
       state.db
         .prepare(
@@ -723,7 +734,7 @@ export async function reconcileOrganizationBilling(state: ServiceState) {
         )
         .run(state.clock(), org.id);
     } finally {
-      release?.();
+      release();
     }
     if (state.draining) return;
   }
