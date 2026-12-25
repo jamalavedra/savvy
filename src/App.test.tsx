@@ -1590,6 +1590,20 @@ describe("App", () => {
     expect(screen.getByLabelText("Savvy")).toHaveTextContent("savvy");
   });
 
+  it("names the Windows file manager on the guidance folder", async () => {
+    vi.spyOn(api, "getAppStatus").mockResolvedValue({
+      version,
+      platform: "windows",
+    });
+    render(<App />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: /^General guidelines/ }),
+    );
+    expect(
+      screen.getByTitle("/Guidance — Reveal in File Explorer"),
+    ).toBeVisible();
+  });
+
   it("opens the live meeting surface without development controls", async () => {
     render(<App />);
     expect(

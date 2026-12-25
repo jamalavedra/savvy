@@ -222,7 +222,8 @@ it("distinguishes each detected source from silence and resets evidence on retry
 it("saves microphone selection before capture and keeps the previous choice on failure", async () => {
   const settings = await api.getAppSettings();
   const devices = vi.spyOn(api, "getInputDevices").mockResolvedValue([
-    { name: "Built-in", isDefault: true, channels: 1 },
+    { name: "System default", isDefault: true, channels: 1 },
+    { name: "Built-in", isDefault: false, channels: 1 },
     { name: "USB", isDefault: false, channels: 2 },
   ]);
   const read = vi.spyOn(api, "getAppSettings").mockResolvedValue({
@@ -271,6 +272,9 @@ it("saves microphone selection before capture and keeps the previous choice on f
   native.invoke.mockClear();
 
   fireEvent.click(mic);
+  expect(
+    screen.getAllByRole("option").map((option) => option.textContent),
+  ).toEqual(["System default", "Built-in", "USB"]);
   fireEvent.click(screen.getByRole("option", { name: "USB" }));
   await act(async () => {});
   expect(save).toHaveBeenCalledWith({
@@ -307,6 +311,32 @@ it("saves microphone selection before capture and keeps the previous choice on f
   devices.mockRestore();
   read.mockRestore();
   save.mockRestore();
+});
+
+it("asks for a microphone when the computer has none", async () => {
+  // The native list starts with the system default even without any device.
+  const systemDefault = {
+    name: "System default",
+    isDefault: true,
+    channels: 1,
+  };
+  const devices = vi
+    .spyOn(api, "getInputDevices")
+    .mockResolvedValue([systemDefault]);
+  onTestFinished(() => devices.mockRestore());
+  render(<AudioCheck managed microphoneOnly configureInput />);
+  expect(await screen.findByText(/^No microphones found/)).toBeVisible();
+  devices.mockResolvedValue([
+    systemDefault,
+    { name: "USB", isDefault: false, channels: 1 },
+  ]);
+  fireEvent.click(screen.getByText("Input options"));
+  await act(async () =>
+    fireEvent.click(
+      screen.getByRole("button", { name: "Refresh microphones" }),
+    ),
+  );
+  expect(screen.queryByText(/^No microphones found/)).not.toBeInTheDocument();
 });
 
 it.each([false, true])(
@@ -442,14 +472,21 @@ it("opens either audio permission pane without claiming a successful check", asy
   }
 });
 
-it.each([0, 0.3])(
-  "offers permission recovery after an undetected signal, level %s",
-  async (microphoneLevel) => {
+it.each([
+  ["Check signal", 0, "macos"],
+  ["Check signal", 0, "windows"],
+  ["Check signal", 0.3, "macos"],
+  // This one only asks the customer to speak, so silent meeting audio is fine.
+  ["Start transcription test", 0.3, "macos"],
+])(
+  "offers permission recovery after an undetected signal, %s with level %s on %s",
+  async (name, microphoneLevel, platform) => {
     window.__TAURI_INTERNALS__ = {};
+    document.documentElement.dataset.platform = platform;
     try {
-      render(<AudioCheck managed microphoneOnly />);
+      render(<AudioCheck managed microphoneOnly={name === "Check signal"} />);
       await act(async () => {});
-      fireEvent.click(screen.getByRole("button", { name: "Check signal" }));
+      fireEvent.click(screen.getByRole("button", { name }));
       for (const status of ["listening", "finished"]) {
         act(() =>
           native.listener?.({
@@ -469,9 +506,11 @@ it.each([0, 0.3])(
       });
       if (microphoneLevel === 0) {
         expect(recovery).toBeEnabled();
+        const settings =
+          platform === "windows" ? "Windows Settings" : "System Settings";
         expect(
-          screen.getByLabelText("Microphone signal status"),
-        ).toHaveTextContent("permissions in System Settings");
+          screen.getAllByText(new RegExp(`permissions in ${settings}, then`)),
+        ).toHaveLength(2);
         fireEvent.click(recovery!);
         expect(native.invoke).toHaveBeenLastCalledWith("open_audio_settings", {
           system: false,
@@ -482,10 +521,40 @@ it.each([0, 0.3])(
       expect(screen.queryByLabelText("Test transcript")).toBeNull();
       expect(screen.queryByRole("button", { name: "Stop check" })).toBeNull();
     } finally {
+      delete document.documentElement.dataset.platform;
       delete window.__TAURI_INTERNALS__;
     }
   },
 );
+
+it("blames permissions in setup only for the source that was tested", async () => {
+  render(<AudioCheck managed={false} microphoneOnly={false} configureInput />);
+  await act(async () => {});
+  window.__TAURI_INTERNALS__ = {};
+  onTestFinished(() => {
+    delete window.__TAURI_INTERNALS__;
+  });
+  const recovery = () =>
+    screen.queryByRole("button", { name: "Open microphone settings" });
+  fireEvent.click(screen.getByRole("button", { name: "Check signal" }));
+  emitCheck(CHECK_ONE, { status: "listening", systemLevel: 0 });
+  emitCheck(CHECK_ONE, { status: "finished" });
+  expect(screen.getByLabelText("Microphone signal status")).toHaveTextContent(
+    "Input detected",
+  );
+  expect(recovery()).toBeNull();
+
+  // Nobody was asked to play a sound yet.
+  fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+  const system = screen.getByLabelText("System audio signal status");
+  expect(system).toHaveTextContent("Not checked");
+  expect(recovery()).toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "Check signal" }));
+  emitCheck(CHECK_TWO, { status: "finished" });
+  expect(system).toHaveTextContent("No signal detected");
+  expect(recovery()).toBeVisible();
+});
 
 it.each(["Check signal", "Start transcription test"])(
   "shows permission recovery when %s is refused before capture starts",
@@ -607,7 +676,10 @@ const noTime = {
 } as ManagedAccount;
 const withTime = { ...noTime, meetingMsAvailable: 36_000_000 };
 
-function emitCheck(id: string, payload: { status: string; message?: string }) {
+function emitCheck(
+  id: string,
+  payload: { status: string; message?: string; systemLevel?: number },
+) {
   act(() =>
     native.listener?.({
       payload: {

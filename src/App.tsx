@@ -4265,7 +4265,7 @@ function GuidanceFolderSetting({
           type="button"
           className="folder-row-path"
           disabled={disabled}
-          title={`${path} — Reveal in Finder`}
+          title={`${path} — Reveal in ${isWindows() ? "File Explorer" : "Finder"}`}
           onClick={() => void revealPath(path)}
         >
           <strong>{name}</strong>
