@@ -675,6 +675,26 @@ describe("App", () => {
     expect(screen.getByText("q1.csv")).toBeVisible();
   });
 
+  it("counts only switched-off files that the last scan still found", async () => {
+    const dashboard = await api.getDashboard();
+    const preparation = await api.getPreparationSnapshot("demo-client");
+    const client = { ...dashboard.clients[0], documentCount: 2 };
+    vi.spyOn(api, "getDashboard").mockResolvedValue({
+      ...dashboard,
+      clients: [{ ...client, excludedPaths: ["deleted.md"] }],
+    });
+    vi.spyOn(api, "getPreparationSnapshot").mockResolvedValue({
+      ...preparation,
+      client: { ...client, excludedPaths: [] },
+    });
+    render(<App />);
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Meeting context" }),
+      ).toHaveTextContent("2 source documents"),
+    );
+  });
+
   it("blocks assistance across navigation while context selection is pending or failed, then retries", async () => {
     const saveOriginal = api.setClientDocumentSelection;
     let reject!: (reason: Error) => void;

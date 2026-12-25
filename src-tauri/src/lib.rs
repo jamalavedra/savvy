@@ -1577,10 +1577,19 @@ async fn get_preparation_snapshot(
             .map_err(|error| error.to_string())?;
         (client, brief)
     };
-    let client = match client {
+    let mut client = match client {
         Some(client) => Some(rescan_client(&state, client).await?),
         None => None,
     };
+    if let Some(client) = &mut client {
+        // A deleted file stays switched off in case it returns, but the window must not count it.
+        if client.index_status == IndexStatus::Ready {
+            let folder = client.folder_path.clone();
+            client
+                .excluded_paths
+                .retain(|path| folder.join(path).is_file());
+        }
+    }
     Ok(PreparationSnapshot { client, brief })
 }
 
@@ -9678,6 +9687,24 @@ mod tests {
         let reopened = Storage::open(&scanned.root.join("desktop.sqlite")).unwrap();
         *scanned.storage() = reopened;
         assert!(scanned.scan_reads_documents(), "first scan after a restart");
+        scanned.remove();
+    }
+
+    #[test]
+    fn a_deleted_file_is_not_reported_as_switched_off_but_stays_so_if_it_returns() {
+        let scanned = ScannedClient::new();
+        let file = scanned.client.folder_path.join("notes.md");
+        let selection = vec!["notes.md".to_owned()];
+        set_client_document_selection(
+            scanned.client.id.to_string(),
+            selection,
+            scanned.app.state(),
+        )
+        .unwrap();
+        fs::remove_file(&file).unwrap();
+        assert!(scanned.scan().excluded_paths.is_empty());
+        fs::write(&file, "Renewal terms.").unwrap();
+        assert_eq!(scanned.scan().excluded_paths, [PathBuf::from("notes.md")]);
         scanned.remove();
     }
 

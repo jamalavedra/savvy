@@ -398,7 +398,10 @@ export async function getPreparationSnapshot(
     return {
       client:
         clientId === demoClient.id && !removedDemoClientIds.has(demoClient.id)
-          ? demoClient
+          ? {
+              ...demoClient,
+              excludedPaths: demoExcludedPaths.get(demoClient.id) ?? [],
+            }
           : null,
       brief:
         clientId === demoClient.id &&

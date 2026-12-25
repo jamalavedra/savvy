@@ -1532,7 +1532,8 @@ function PrepareView({
           <div className="prepare-card-header">
             <MeetingContextSelector
               clients={dashboard.clients}
-              selectedClient={activeClient}
+              // The scan's copy leaves out choices for files that are gone.
+              selectedClient={preparation?.client ?? activeClient}
               disabled={busy}
               onSelect={onSelectClient}
               onAddClient={onAddClient}
