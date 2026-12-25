@@ -2250,6 +2250,7 @@ test("organization dispute restoration is scoped to its invoice while closed inq
   });
   const dispute = { id: "dp_org", charge: "ch_org", status: "needs_response" };
   h.objects.set("/v1/disputes/dp_org", dispute);
+  h.advance(1_000n);
   await processEvent(
     h.state,
     event("evt_org_dispute", "charge.dispute.created", "dp_org"),
@@ -2257,6 +2258,17 @@ test("organization dispute restoration is scoped to its invoice while closed inq
   assert.throws(() => balance(h.db, 1n, h.state.clock(), funding), {
     code: "no_seat",
   });
+  dispute.status = "lost";
+  await processEvent(
+    h.state,
+    event("evt_org_dispute_lost", "charge.dispute.closed", "dp_org"),
+  );
+  // A purchase that came to nothing does not replace these seats.
+  h.db
+    .prepare(
+      "INSERT INTO organization_checkouts(organization_id,request_key,quantity,price_id,return_url,stripe_idempotency_key,state,created_at_ms,updated_at_ms) SELECT organization_id,'failed-buy',quantity,price_id,return_url,'failed-key','failed',?,? FROM organization_checkouts",
+    )
+    .run(h.state.clock(), h.state.clock());
   dispute.status = "won";
   await processEvent(
     h.state,
@@ -2510,15 +2522,14 @@ for (const returned of ["refund", "lost dispute"])
       processEvent(h.state, event(id, "charge.dispute.closed", "dp_org"));
     await settle("evt_open");
     await refused();
+    dispute.status = "won";
+    await settle("evt_kept");
+    await refused();
     if (returned === "refund") charge.amount_refunded = 1;
     else dispute.status = "lost";
     await settle("evt_returned");
     assert.throws(seat, { code: "no_seat" });
     await buyAgain(h, 2, 1100, 2100);
-    assert.equal(seat(), 20n);
-    // The bank can still change its mind, but the new seats replaced the old ones.
-    dispute.status = "won";
-    await settle("evt_won_late");
     assert.equal(seat(), 20n);
     assert.deepEqual(
       h.db
@@ -2528,6 +2539,75 @@ for (const returned of ["refund", "lost dispute"])
         .all(),
       [{ invoice_id: "in_new", n: 2n }],
     );
+  });
+
+/** A team that paid its first month, ended the subscription in Stripe and lost the dispute. */
+async function disputedTeam(t: TestContext) {
+  const h = await organizationFixture(t);
+  await processEvent(h.state, event("evt_paid", "invoice.paid", "in_org"));
+  h.advance(100_000n);
+  h.subscription.status = "canceled";
+  const charge = (id: string) =>
+    h.objects.set(`/v1/charges/ch_${id}`, {
+      id: `ch_${id}`,
+      customer: "cus_org",
+      payment_intent: `pi_${id}`,
+      invoice: `in_${id}`,
+      amount_refunded: id === "new" ? 1 : 0,
+    });
+  charge("org");
+  charge("new");
+  const settle = async (status: string) => {
+    h.objects.set("/v1/disputes/dp_org", {
+      id: "dp_org",
+      charge: "ch_org",
+      status,
+    });
+    await processEvent(
+      h.state,
+      event(`evt_${status}`, "charge.dispute.closed", "dp_org"),
+    );
+  };
+  await settle("lost");
+  await refreshOrganizationForAccount(h.state, 1n);
+  return { h, settle };
+}
+
+for (const moment of ["while the team pays for new seats", "after that"])
+  test(`a lost dispute stays lost if the bank reverses it ${moment}`, async (t) => {
+    const { h, settle } = await disputedTeam(t);
+    const deliver = async (payload: StripeObject) => {
+      if (moment !== "after that") await settle("won");
+      return h.deliver(payload);
+    };
+    await buyAgain({ ...h, deliver }, 2, 1100, 2100);
+    if (moment === "after that") await settle("won");
+    assert.deepEqual(
+      h.db
+        .prepare(
+          "SELECT invoice_id,count(*) AS n FROM seat_periods WHERE financial_status='paid' GROUP BY 1",
+        )
+        .all(),
+      [{ invoice_id: "in_new", n: 2n }],
+    );
+    // The old month does not count as paid either, so a refund of the new one frees the team.
+    h.objects.get("/v1/subscriptions/sub_new")!.status = "canceled";
+    await processEvent(
+      h.state,
+      event("evt_refund", "charge.refunded", "ch_new"),
+    );
+    h.advance(6_000n);
+    await refreshOrganizationForAccount(h.state, 1n);
+    h.objects.set("POST /v1/checkout/sessions", {
+      ...h.checkout,
+      id: "cs_third",
+      status: "open",
+      payment_status: "unpaid",
+      subscription: null,
+      metadata: { savvy_org: h.org.toString(), savvy_key: "third-buy" },
+    });
+    const third = { quantity: 5, requestKey: "third-buy" };
+    assert.ok(await organizationCheckout(h.state, 1n, h.org, third));
   });
 
 test("replacement subscription keeps old checkout/item history and late historical invoices cannot alter the new allowance", async (t) => {

@@ -46,15 +46,14 @@ export function hasPaidTime(state: ServiceState, org: bigint) {
     )
     .get(org, state.clock());
 }
-/** Whether the team bought seats again for the same time after this invoice's money went back. */
-function invoiceIsReplaced(state: ServiceState, org: bigint, invoice: string) {
+/** Whether the team started to buy seats again after this dispute began. */
+function boughtAgain(state: ServiceState, org: bigint, dispute: string) {
   return !!state.db
     .prepare(
-      `SELECT 1 FROM seat_periods p JOIN seat_periods n ON n.organization_id=p.organization_id AND n.invoice_id<>p.invoice_id
-    AND n.starts_ms<p.ends_ms AND n.ends_ms>p.starts_ms AND n.financial_status='paid'
-    WHERE p.organization_id=? AND p.invoice_id=? LIMIT 1`,
+      `SELECT 1 FROM organization_checkouts c JOIN organization_reversals r ON r.organization_id=c.organization_id
+    WHERE c.organization_id=? AND r.stripe_object_id=? AND c.created_at_ms>=r.created_ms AND c.state NOT IN ('failed','expired') LIMIT 1`,
     )
-    .get(org, invoice);
+    .get(org, dispute);
 }
 
 export function reconcileSeats(
@@ -336,9 +335,14 @@ export function applyOrganizationReversal(
   const previous = db
     .prepare<
       [string],
-      { organization_id: bigint | null; invoice_id: string; kind: string }
+      {
+        organization_id: bigint | null;
+        invoice_id: string;
+        kind: string;
+        status: string;
+      }
     >(
-      "SELECT organization_id,invoice_id,kind FROM organization_reversals WHERE stripe_object_id=?",
+      "SELECT organization_id,invoice_id,kind,status FROM organization_reversals WHERE stripe_object_id=?",
     )
     .get(object);
   if (
@@ -351,12 +355,13 @@ export function applyOrganizationReversal(
       "invalid_request",
       "payment reversal belongs to another invoice",
     );
+  // A month whose money comes back now would overlap the one the team buys instead.
+  if (previous?.status === "lost" && boughtAgain(state, org, object))
+    status = "lost";
   db.prepare(
     "INSERT INTO organization_reversals(stripe_object_id,organization_id,invoice_id,kind,status,created_ms) VALUES(?,?,?,?,?,?) ON CONFLICT(stripe_object_id) DO UPDATE SET status=excluded.status",
   ).run(object, org, invoice, kind, status, now);
-  const reversed =
-    invoiceIsReversed(state, org, invoice) ||
-    invoiceIsReplaced(state, org, invoice);
+  const reversed = invoiceIsReversed(state, org, invoice);
   const sessions = reversed
     ? db
         .prepare<[bigint, string], SessionRow>(
