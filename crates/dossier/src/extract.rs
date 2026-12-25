@@ -557,6 +557,16 @@ fn separates_words(element: QName) -> bool {
         )
 }
 
+/// Whether an element holds text that its document does not show: in Word what tracked changes
+/// deleted or moved away and copies for old versions, in a book its title and styles.
+fn is_hidden(element: QName, is_book: bool) -> bool {
+    match element.local_name().as_ref() {
+        b"head" | b"style" | b"script" => is_book,
+        b"del" | b"moveFrom" | b"Fallback" => !is_book,
+        _ => false,
+    }
+}
+
 /// Reads the text that a part of a document shows.
 fn extract_markup_text(
     markup: &[u8],
@@ -574,10 +584,7 @@ fn extract_markup_text(
     let mut is_shown = is_book;
     loop {
         match reader.read_event().map_err(|_| malformed())? {
-            // Word keeps what was deleted or moved away with tracked changes.
-            Event::Start(element)
-                if !is_book && matches!(element.local_name().as_ref(), b"del" | b"moveFrom") =>
-            {
+            Event::Start(element) if is_hidden(element.name(), is_book) => {
                 reader
                     .read_to_end(element.name())
                     .map_err(|_| malformed())?;
@@ -813,13 +820,6 @@ mod tests {
     }
 
     #[test]
-    fn runs_join_into_words_and_words_stay_apart() {
-        for (part, markup, expected) in [
-            (
-                WORD,
-                r#"<w:p><w:r><w:t>nego</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">tiation costs $1</w:t></w:r><w:r><w:t>,200</w:t></w:r></w:p>"#,
-                "negotiation costs $1,200",
-    #[test]
     fn word_files_from_the_web_are_read() {
         // Word on the web and SharePoint number the part that holds the text.
         for part in [WORD, "word/document2.xml", "word/document22.xml"] {
@@ -835,6 +835,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn runs_join_into_words_and_words_stay_apart() {
+        for (part, markup, expected) in [
+            (
+                WORD,
+                r#"<w:p><w:r><w:t>nego</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">tiation costs $1</w:t></w:r><w:r><w:t>,200</w:t></w:r></w:p>"#,
+                "negotiation costs $1,200",
             ),
             (
                 WORD,
@@ -867,13 +874,16 @@ mod tests {
     }
 
     #[test]
-    fn text_that_word_does_not_show_is_left_out() {
+    fn text_that_a_document_does_not_show_is_left_out() {
         let markup = concat!(
             r#"<w:p><w:r><w:t xml:space="preserve">Discount is </w:t></w:r>"#,
             "<w:del><w:r><w:delText>10%</w:delText></w:r></w:del>",
             "<w:ins><w:r><w:t>15%</w:t></w:r></w:ins></w:p>",
             "<w:p><w:moveFrom><w:r><w:t>Old place</w:t></w:r></w:moveFrom>",
             "<w:moveTo><w:r><w:t>New place</w:t></w:r></w:moveTo></w:p>",
+            // Word keeps a second copy of a text box for old versions.
+            "<w:r><mc:AlternateContent><mc:Choice><w:p><w:r><w:t>In a box</w:t></w:r></w:p></mc:Choice>",
+            "<mc:Fallback><w:p><w:r><w:t>In a box</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:r>",
             // Only the end of this paragraph was deleted.
             "<w:p><w:pPr><w:rPr><w:del/></w:rPr></w:pPr><w:r><w:t>Visit </w:t></w:r>",
             r#"<w:r><w:instrText> HYPERLINK "https://example.com" </w:instrText></w:r>"#,
@@ -881,7 +891,14 @@ mod tests {
         );
         assert_eq!(
             text_of(WORD, markup),
-            "Discount is 15% New place Visit our site"
+            "Discount is 15% New place In a box Visit our site"
+        );
+        assert_eq!(
+            text_of(
+                CHAPTER,
+                "<html><head><title>ch01</title><style>p { margin: 0 }</style></head><body><p>Open with the price.</p></body></html>",
+            ),
+            "Open with the price."
         );
     }
 
