@@ -1663,6 +1663,16 @@ pub fn stop_session(session_id: &str) -> Result<SessionView, String> {
     result
 }
 
+/// Takes back a hosted resume whose meeting could not record. Pausing costs nothing and leaves
+/// Resume open; stopping is final. Blocks on two service round-trips, like `stop_session`.
+pub fn undo_resume(session_id: &str, can_resume_again: bool) -> Result<SessionView, String> {
+    if can_resume_again {
+        session_action(session_id, "pause")
+    } else {
+        stop_session(session_id)
+    }
+}
+
 /// The access token for the relay WebSocket. Kept separate from the HTTP
 /// helpers because the transcription crate opens its own connection.
 pub fn relay_credentials() -> Result<(String, String), String> {
@@ -2871,6 +2881,22 @@ mod issuer_tests {
             take_prepared("funded-session").unwrap().0.funding,
             Some(seat.clone())
         );
+        responses
+            .lock()
+            .unwrap()
+            .extend([(200, session.clone()), (200, session.clone())]);
+        undo_resume("funded-session", true).unwrap();
+        assert!(requests
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .starts_with("POST /v1/sessions/funded-session/pause "));
+        // The payer stays bound for the next resume.
+        assert!(SESSION_FUNDING
+            .lock()
+            .unwrap()
+            .contains_key("funded-session"));
         responses
             .lock()
             .unwrap()

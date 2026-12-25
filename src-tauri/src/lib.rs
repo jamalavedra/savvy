@@ -5601,6 +5601,15 @@ fn run_resume_operation<T>(operation: impl FnOnce() -> Result<T, String>) -> Res
     operation()
 }
 
+/// Whether this meeting is still here and paused.
+fn waits_for_resume(live: &Mutex<Option<LiveMeeting>>, session_id: Uuid) -> bool {
+    live.lock().is_ok_and(|live| {
+        live.as_ref().is_some_and(|live| {
+            live.session.id == session_id && matches!(live.phase, LivePhase::Paused)
+        })
+    })
+}
+
 #[tauri::command]
 async fn resume_meeting(session_id: String, app: AppHandle) -> Result<MeetingSession, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -5655,7 +5664,9 @@ async fn resume_meeting(session_id: String, app: AppHandle) -> Result<MeetingSes
             if managed && result.is_err() {
                 // Finish cleanup while owning the resume slot. A later retry cannot
                 // succeed only to be stopped by cleanup from this failed attempt.
-                if let Err(error) = managed::stop_session(&session_id) {
+                let state = app.state::<AppState>();
+                let can_resume_again = waits_for_resume(&state.live_meeting, parsed);
+                if let Err(error) = managed::undo_resume(&session_id, can_resume_again) {
                     log::warn!("failed resume cleanup will reconcile later: {error}");
                 }
             }
@@ -9333,6 +9344,20 @@ mod tests {
             "meeting is already recording"
         );
         assert_eq!(capture.calls, ["resume"]);
+    }
+
+    #[test]
+    fn a_paused_meeting_can_be_resumed_again_but_not_one_that_stops() {
+        let mut live = scan_meeting(&[]);
+        let id = live.session.id;
+        live.phase = LivePhase::Paused;
+        let meeting = Mutex::new(Some(live));
+        assert!(waits_for_resume(&meeting, id));
+        assert!(!waits_for_resume(&meeting, Uuid::new_v4()));
+        meeting.lock().unwrap().as_mut().unwrap().phase = LivePhase::Stopping;
+        assert!(!waits_for_resume(&meeting, id));
+        meeting.lock().unwrap().take();
+        assert!(!waits_for_resume(&meeting, id));
     }
 
     #[test]
