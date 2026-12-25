@@ -2564,6 +2564,7 @@ async fn attach_connected_source(
     app: AppHandle,
 ) -> Result<ClientWorkspace, String> {
     run_app_command(app, move |_, state| {
+        let _operation = managed::ServiceOperation::begin()?;
         attach_connected_source_inner(state, &client_id, source)
     })
     .await
@@ -2702,6 +2703,7 @@ async fn refresh_connected_sources(
     app: AppHandle,
 ) -> Result<Vec<SourceRefresh>, String> {
     run_app_command(app, move |_, state| {
+        let _operation = managed::ServiceOperation::begin()?;
         refresh_connected_sources_inner(state, &client_id, fetched)
     })
     .await
