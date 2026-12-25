@@ -367,6 +367,14 @@ async function applyInvoice(
       ? canonical
       : await get(state, `subscriptions/${sub}`);
   const synchronized = await synchronizeSubscription(state, org, current);
+  // An ended subscription can close with a proration invoice, which buys no seats.
+  if (
+    ["canceled", "incomplete_expired"].includes(String(current.status)) &&
+    !["subscription_create", "subscription_cycle"].includes(
+      String(invoice.billing_reason),
+    )
+  )
+    return;
   const price = stripeId(
     field(invoice, "lines", "data", 0, "pricing", "price_details", "price"),
   );

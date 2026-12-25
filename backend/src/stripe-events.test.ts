@@ -2342,6 +2342,14 @@ test("organization invoice rejects unknown subscription, wrong quantity and pror
     (await h.deliver(event("evt_org_zero", "invoice.paid", "in_bad"))).status,
     400,
   );
+  h.objects.set("/v1/invoices/in_bad", {
+    ...h.makeInvoice("in_bad"),
+    billing_reason: "subscription_update",
+  });
+  assert.equal(
+    (await h.deliver(event("evt_org_update", "invoice.paid", "in_bad"))).status,
+    400,
+  );
   const mismatch = {
     ...h.makeInvoice(),
     lines: {
@@ -2612,6 +2620,37 @@ for (const moment of ["while the team pays for new seats", "after that"])
     const third = { quantity: 5, requestKey: "third-buy" };
     assert.ok(await organizationCheckout(h.state, 1n, h.org, third));
   });
+
+test("a team that cancels before its payment is read still gets the month it paid", async (t) => {
+  const h = await organizationFixture(t);
+  h.subscription.status = "canceled";
+  await processEvent(h.state, event("evt_paid", "invoice.paid", "in_org"));
+  assert.deepEqual(
+    h.db
+      .prepare(
+        "SELECT count(*) AS n FROM seat_periods WHERE financial_status='paid'",
+      )
+      .get(),
+    { n: 5n },
+  );
+});
+
+test("an ended subscription that closed with a proration invoice raises no alarm and lets the team buy again", async (t) => {
+  const { h } = await disputedTeam(t);
+  const alarms: string[] = [];
+  t.mock.method(console, "warn", (line: string) => alarms.push(line));
+  h.objects.set("/v1/events", { data: [], has_more: false });
+  h.objects.set("/v1/invoices/in_final", {
+    ...h.makeInvoice("in_final", 5, 1100, 2000),
+    billing_reason: "subscription_update",
+    amount_paid: 0,
+  });
+  h.subscription.latest_invoice = "in_final";
+  h.advance(4_000_000n);
+  await reconcile(h.state);
+  assert.deepEqual(alarms, []);
+  await buyAgain(h, 2, 5000, 9000);
+});
 
 test("replacement subscription keeps old checkout/item history and late historical invoices cannot alter the new allowance", async (t) => {
   const h = await organizationFixture(t);
