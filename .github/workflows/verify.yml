@@ -14,15 +14,38 @@ permissions:
   contents: read
 
 jobs:
-  # Only what depends on the platform. Everything else runs once, on Linux, below.
-  verify:
-    strategy:
-      fail-fast: false
-      matrix:
-        # pnpm 10's node-gyp 11 cannot build better-sqlite3 with the VS 2026-only image.
-        platform: [macos-26, windows-2022]
-    runs-on: ${{ matrix.platform }}
+  # GitHub often has no macOS machine free. A pull request waits for one only if it can
+  # change the desktop app. Pushes to main always run everything.
+  changes:
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    outputs:
+      macos: ${{ steps.files.outputs.macos }}
     steps:
+      - name: Check for desktop changes
+        id: files
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" \
+            --jq '.[] | .filename, (.previous_filename // empty)' > files
+          # The desktop app embeds the provider list.
+          if grep -qvE '^(backend|deploy|docs|plan|www)/|\.md$' files ||
+            grep -qx 'backend/src/source-providers.json' files; then
+            echo "macos=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "macos=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Only what depends on the platform. Everything else runs once, on Linux, below.
+  verify-windows:
+    name: verify (windows-2022)
+    # pnpm 10's node-gyp 11 cannot build better-sqlite3 with the VS 2026-only image.
+    runs-on: windows-2022
+    steps: &native-steps
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,6 +62,8 @@ jobs:
 
       - name: Rust cache
         uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: verify
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -74,6 +99,14 @@ jobs:
           name: savvy-windows-x64-preview
           path: target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
           if-no-files-found: error
+
+  verify-macos:
+    name: verify (macos-26)
+    needs: changes
+    # A skipped check counts as passed, so this also runs when `changes` fails.
+    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
+    runs-on: macos-26
+    steps: *native-steps
 
   # Linux compiles the desktop app without its native meeting integrations, and runs
   # every check that gives the same answer on all platforms.

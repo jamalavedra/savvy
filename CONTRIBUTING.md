@@ -7,9 +7,10 @@ opening a pull request — it runs formatting, typecheck, lint, the frontend and
 a production build, and Clippy with warnings denied.
 
 CI runs the same checks: Rust tests and Clippy on macOS and Windows, and everything that does
-not depend on the platform on Linux. It also produces a Windows preview installer. Native audio
-and window behavior require testing on the target OS. Complete the Windows release acceptance
-checklist in the README before publishing.
+not depend on the platform on Linux. Pull requests that cannot change the desktop app skip
+macOS. CI also produces a Windows preview installer. Native audio and window behavior require
+testing on the target OS. Complete the Windows release acceptance checklist in the README before
+publishing.
 
 ## Implementation rules
 
