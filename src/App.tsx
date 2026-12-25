@@ -2637,15 +2637,23 @@ function RecommendationPreview({
 }) {
   const createdAt = recommendation?.createdAt;
   const expiresAt = recommendation?.expiresAt;
-  const lifetimeStyle = useMemo(
-    () =>
-      createdAt && expiresAt && autoDismiss
-        ? ({
-            "--recommendation-lifetime": `${Math.min(MAX_RECOMMENDATION_DISPLAY_MS, Math.max(MIN_RECOMMENDATION_DISPLAY_MS, Date.parse(expiresAt) - Date.parse(createdAt)))}ms`,
-          } as CSSProperties)
-        : undefined,
-    [autoDismiss, createdAt, expiresAt],
-  );
+  const lifetime =
+    createdAt && expiresAt && autoDismiss
+      ? Math.min(
+          MAX_RECOMMENDATION_DISPLAY_MS,
+          Math.max(
+            MIN_RECOMMENDATION_DISPLAY_MS,
+            Date.parse(expiresAt) - Date.parse(createdAt),
+          ),
+        )
+      : null;
+  const expire = useEffectEvent(() => onDismiss?.());
+  // CSS only draws the countdown: with reduced motion, every animation ends at once.
+  useEffect(() => {
+    if (lifetime === null) return;
+    const timer = window.setTimeout(() => expire(), lifetime);
+    return () => window.clearTimeout(timer);
+  }, [lifetime]);
   return (
     <section className="recommendation-card">
       <div className="recommendation-top">
@@ -2660,8 +2668,13 @@ function RecommendationPreview({
             className={`recommendation-dismiss ${autoDismiss ? "auto-dismiss" : ""}`}
             type="button"
             onClick={autoDismiss ? onKeep : onDismiss}
-            onAnimationEnd={autoDismiss ? onDismiss : undefined}
-            style={lifetimeStyle}
+            style={
+              lifetime === null
+                ? undefined
+                : ({
+                    "--recommendation-lifetime": `${lifetime}ms`,
+                  } as CSSProperties)
+            }
             aria-label={
               autoDismiss
                 ? "Keep recommendation open"

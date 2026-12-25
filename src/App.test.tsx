@@ -1705,6 +1705,7 @@ describe("App", () => {
   });
 
   it("removes a recommendation when its Keep countdown completes", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     const { snapshot, session } = await stubTauri();
     window.history.replaceState({}, "", "/?overlay=1");
     render(<App />);
@@ -1735,14 +1736,19 @@ describe("App", () => {
       "87% grounded",
     );
 
+    // With reduced motion, the countdown's animation ends at once.
     fireEvent.animationEnd(keep, {
       animationName: "recommendation-expiry",
     });
+    await act(() => vi.advanceTimersByTimeAsync(28_000));
+    expect(screen.getByText("Live recommendation")).toBeVisible();
+    await act(() => vi.advanceTimersByTimeAsync(2_000));
     expect(screen.queryByText("Live recommendation")).not.toBeInTheDocument();
     window.history.replaceState({}, "", "/");
   });
 
   it("can keep a recommendation until it is manually dismissed", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     const { snapshot, session } = await stubTauri();
     window.history.replaceState({}, "", "/?overlay=1");
     render(<App />);
@@ -1767,7 +1773,7 @@ describe("App", () => {
     });
     expect(dismiss).toHaveTextContent("Dismiss");
     expect(dismiss).not.toHaveClass("auto-dismiss");
-    fireEvent.animationEnd(dismiss);
+    await act(() => vi.advanceTimersByTimeAsync(31_000));
     expect(screen.getByText("Live recommendation")).toBeVisible();
     fireEvent.click(dismiss);
     expect(screen.queryByText("Live recommendation")).not.toBeInTheDocument();
