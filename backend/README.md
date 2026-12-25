@@ -67,7 +67,7 @@ serverless Messages with schema output and the model's required thinking enabled
 Its byte-level BPE lets the shared input check conservatively bound tokens using
 serialized UTF-8 bytes plus 4096 tokens of template overhead. Some inputs below
 the real token limit will be rejected; required context is never trimmed. By this
-count, meeting readiness and advice are limited to 32k/40k. A brief may fill the
+count, meeting readiness and advice are limited to 48k/76k. A brief may fill the
 model's 1,040,000-token window less its 4,096 output tokens, because the desktop
 sends up to 1 MiB. Claude counts real tokens and limits briefs, meeting readiness
 and advice to 120k/16k/24k. Usage includes cached input, and costs use the standard
