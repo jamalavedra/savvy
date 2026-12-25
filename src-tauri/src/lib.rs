@@ -263,8 +263,13 @@ trait CaptureControl {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 impl Capture {
-    /// Opens the configured devices and starts recording the microphone to `path`.
-    fn start(settings: &AppSettings, path: PathBuf) -> Result<Self, String> {
+    /// Opens the configured devices and starts recording the microphone to `path`. A recording
+    /// that ends before its meeting is reported through `on_recording_failure`.
+    fn start(
+        settings: &AppSettings,
+        path: PathBuf,
+        on_recording_failure: impl Fn(String) + Send + Sync + 'static,
+    ) -> Result<Self, String> {
         let system_audio = if settings.microphone_only {
             None
         } else {
@@ -284,7 +289,7 @@ impl Capture {
             )
             .map_err(|error| error.to_string())?;
         microphone
-            .record_to(path)
+            .record_to(path, on_recording_failure)
             .map_err(|error| error.to_string())?;
         microphone.start().map_err(|error| {
             if cfg!(target_os = "windows") {
@@ -3842,7 +3847,11 @@ fn start_meeting_inner(
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         let path = recordings_directory(state)?.join(format!("{}.wav", session.id));
-        let capture = Capture::start(&settings, path.clone())?;
+        let recording_app = app.clone();
+        let capture = Capture::start(&settings, path.clone(), move |message| {
+            log::error!("{message}");
+            let _ = recording_app.emit("meeting://capture-error", message);
+        })?;
         log::info!("microphone capture started");
         play_configured_feedback(state, true);
         let session = MeetingSession {
