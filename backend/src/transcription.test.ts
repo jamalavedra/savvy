@@ -364,6 +364,35 @@ test("abnormal client drop can reconnect without pausing the meeting", async (t)
   await waitFor(() => h.view().state === "paused");
 });
 
+test("a connection that the pause for silence overtook carries the meeting on, but not past a mute", async (t) => {
+  const h = await fixture(t);
+  const speak = async (ws: WebSocket) => {
+    await once(ws, "open");
+    const transcript = once(ws, "message");
+    ws.send(Buffer.alloc(640));
+    await transcript;
+  };
+  const first = h.connect();
+  await speak(first);
+  const closed = once(first, "close");
+  h.advance(5000n);
+  await closed;
+  await waitFor(() => h.view().state === "paused");
+  // The service had answered "active" with this lease just before the pause.
+  const next = h.connect();
+  await speak(next);
+  assert.equal(h.view().state, "active");
+  const muted = once(next, "close");
+  const { leaseVersion } = h.view();
+  assert.equal(
+    lifecycle(h.state, 1n, ID, "pause", leaseVersion, 1n).settledMs,
+    40n,
+  );
+  await muted;
+  await assert.rejects(once(h.connect(), "open"));
+  assert.equal(h.view().pauseReason, "user");
+});
+
 test("upstream language selection fixes the supplier model and replaces caller query options", () => {
   const url = new URL(
     upstreamUrl("wss://supplier/listen?model=other", "klingon"),

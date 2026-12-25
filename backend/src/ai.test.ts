@@ -132,6 +132,10 @@ import {
   detachSource,
   attachSource,
   healthyAudio,
+  expireStaleSessions,
+  pauseSession,
+  settleDisconnectedSource,
+  sourceGeneration,
 } from "./sessions.js";
 import { sources } from "./composio.js";
 import {
@@ -1527,6 +1531,167 @@ test("stale, sparse and disconnected audio cannot dispatch paid advice", async (
     409,
   );
   assert.equal(h.calls.length, 0);
+});
+
+type Harness = Awaited<ReturnType<typeof fixture>>;
+/** The network goes quiet, so the relay closes the microphone after five seconds. */
+function goQuiet(h: Harness) {
+  h.advance(5000n);
+  const { id } = requireSession(h.db, 1n, SESSION);
+  const generation = sourceGeneration(h.state, id, "microphone");
+  settleDisconnectedSource(h.state, 1n, SESSION, "microphone", generation);
+  assert.equal(requireSession(h.db, 1n, SESSION).pause_reason, "disconnected");
+}
+/** What the app sends before every connect. */
+const ask = (h: Harness) => h.post("/v1/sessions", { sessionId: SESSION });
+
+test("a network gap under two minutes needs no unmute, keeps advice working and is free", async (t) => {
+  for (const [gap, state] of [
+    [3000n, "active"],
+    [119_999n, "active"],
+    [120_000n, "paused"],
+  ] as const) {
+    const h = await fixture(t);
+    h.setOutput(advice);
+    // The app sends this version with its advice requests until the next unmute.
+    const { leaseVersion } = (await ask(h)).body;
+    h.audio();
+    goQuiet(h);
+    h.advance(gap);
+    const { body } = await ask(h);
+    assert.equal(body.state, state);
+    assert.equal(body.settledMs, 5000);
+    if (state === "paused") continue;
+    h.audio();
+    const path = `/v1/sessions/${SESSION}`;
+    const answer = await h.post(`${path}/recommendations`, {
+      idempotencyKey: "after_the_gap",
+      leaseVersion,
+      request: adviceRequest,
+    });
+    assert.deepEqual(answer.body.advice, advice);
+    const stop = { leaseVersion, commandId: 1 };
+    assert.equal((await h.post(`${path}/stop`, stop)).body.settledMs, 10_000);
+  }
+});
+
+test("a reopened meeting that stays silent is paused again without a new two minutes", async (t) => {
+  const h = await fixture(t);
+  await ask(h);
+  h.audio();
+  goQuiet(h);
+  const lapse = () => {
+    h.advance(LEASE_MS);
+    assert.equal(expireStaleSessions(h.state), 1);
+    const { state, reserved_ms } = requireSession(h.db, 1n, SESSION);
+    assert.deepEqual([state, reserved_ms], ["paused", 0n]);
+  };
+  h.advance(60_000n);
+  assert.equal((await ask(h)).body.state, "active");
+  lapse();
+  // 90 seconds after the pause: this time a connection opens, but no audio comes.
+  assert.equal((await ask(h)).body.state, "active");
+  const row = requireSession(h.db, 1n, SESSION);
+  attachSource(h.state, row, "microphone", h.state.clock());
+  goQuiet(h);
+  h.advance(24_999n);
+  assert.equal((await ask(h)).body.state, "active");
+  lapse();
+  assert.equal((await ask(h)).body.state, "paused");
+  assert.equal(requireSession(h.db, 1n, SESSION).settled_ms, 5000n);
+});
+
+test("asking again reopens only a meeting that the network silenced", async (t) => {
+  const path = `/v1/sessions/${SESSION}`;
+  const command = { leaseVersion: 1, commandId: 1 };
+  const cases: [string, string, (h: Harness) => unknown][] = [
+    ["only the network was gone", "active", goQuiet],
+    ["muted", "paused", (h) => h.post(`${path}/pause`, command)],
+    [
+      "muted after the gap",
+      "paused",
+      async (h) => {
+        goQuiet(h);
+        await ask(h);
+        await h.post(`${path}/pause`, command);
+      },
+    ],
+    ["stopped", "session_ended", (h) => h.post(`${path}/stop`, command)],
+    [
+      "out of time",
+      "paused",
+      (h) => {
+        h.db.exec(
+          "UPDATE allowance_grants SET meeting_ms_total=meeting_ms_used+meeting_ms_reserved",
+        );
+        for (let i = 0; i < 7; i++) h.audio();
+      },
+    ],
+    [
+      "refunded in the gap",
+      "paused",
+      (h) => {
+        goQuiet(h);
+        h.db.exec("UPDATE allowance_grants SET revoked=1");
+      },
+    ],
+    ["AI supplier failed", "paused", (h) => pauseSession(h.state, 1n, SESSION)],
+    [
+      "AI supplier paused in the gap",
+      "paused",
+      (h) => {
+        goQuiet(h);
+        h.state.aiPaused = true;
+      },
+    ],
+    [
+      "service draining",
+      "paused",
+      (h) => {
+        goQuiet(h);
+        h.state.draining = true;
+      },
+    ],
+    [
+      "another device started a meeting",
+      "session_ended",
+      async (h) => {
+        goQuiet(h);
+        await h.post("/v1/sessions", { sessionId: SOURCE });
+      },
+    ],
+    [
+      "a new meeting began after a stop that got lost",
+      "session_ended",
+      async (h) => {
+        goQuiet(h);
+        await ask(h);
+        await h.post("/v1/sessions", { sessionId: SOURCE });
+      },
+    ],
+    [
+      "lease lapsed after the gap",
+      "session_ended",
+      async (h) => {
+        goQuiet(h);
+        await ask(h);
+        h.audio();
+        h.advance(LEASE_MS + CHECKPOINT_MS);
+        expireStaleSessions(h.state);
+      },
+    ],
+  ];
+  for (const [name, expected, end] of cases) {
+    const h = await fixture(t);
+    await ask(h);
+    h.audio();
+    await end(h);
+    const before = requireSession(h.db, 1n, SESSION);
+    const { body } = await ask(h);
+    assert.equal(body.state ?? body.code, expected, name);
+    if (expected !== "active")
+      assert.deepEqual(requireSession(h.db, 1n, SESSION), before, name);
+  }
 });
 
 test("wire schemas and prompt assets match the recorded contract and forbid absolute evidence paths", async (t) => {

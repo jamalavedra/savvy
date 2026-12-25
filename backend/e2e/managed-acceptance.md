@@ -158,7 +158,7 @@ Observed: pending. Status: NOT RUN. Evidence: pending.
 
 ### TEST-011
 
-Disconnect the staging service during a live meeting and an AI request. The app shows an interruption, preserves local work, and stops paid streaming. Restart and verify reservations recover and listening stays paused until explicit resume. Use existing supplier-failure tests for deterministic outages; add one controlled staging supplier rejection and verify the same native recovery behavior before restoring valid configuration.
+Cut the Mac's network during a live meeting and an AI request. The app shows an interruption and preserves local work, and paid streaming stops after five seconds without audio. Restore the network within two minutes: listening, transcript and advice carry on without an unmute, and the ledger charges only the audio that got through. Repeat with a gap of more than two minutes, and again muting during the gap: listening stays paused until explicit resume. Restart the staging service and verify reservations recover. Use existing supplier-failure tests for deterministic outages; add one controlled staging supplier rejection and verify the same native recovery behavior before restoring valid configuration.
 
 Observed: pending. Status: NOT RUN. Evidence: pending.
 

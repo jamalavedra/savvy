@@ -19,6 +19,8 @@ export const RESERVATION_MS = 30_000n;
 export const CHECKPOINT_MS = 5_000n;
 export const AUDIO_IDLE_MS = 5_000n;
 export const LEASE_MS = RESERVATION_MS;
+/** How long after a pause for silence a meeting can still carry on by itself. */
+const REOPEN_MS = 120_000n;
 export const BYTES_PER_SECOND = 32_000n;
 const FRAME_WINDOW_MS = 1000n;
 const FRAMES_PER_WINDOW = 200;
@@ -76,6 +78,7 @@ export interface SessionRow extends FundingRow {
   settled_ms: bigint;
   billable_since_ms: bigint | null;
   pause_reason: PauseReason | null;
+  updated_at_ms: bigint;
 }
 export interface SessionView {
   funding:
@@ -111,7 +114,7 @@ function liveSession(state: ServiceState, id: bigint) {
 function readSession(db: Db, account: bigint, id: string) {
   return db
     .prepare<[bigint, string], SessionRow>(
-      "SELECT id,account_id,local_session_id,state,lease_version,lease_expires_ms,reserved_ms,settled_ms,billable_since_ms,pause_reason,funding_scope,funding_assignment_id FROM managed_sessions WHERE account_id=? AND local_session_id=?",
+      "SELECT id,account_id,local_session_id,state,lease_version,lease_expires_ms,reserved_ms,settled_ms,billable_since_ms,pause_reason,updated_at_ms,funding_scope,funding_assignment_id FROM managed_sessions WHERE account_id=? AND local_session_id=?",
     )
     .get(account, id);
 }
@@ -289,9 +292,11 @@ export function createSession(
     .get(account)!.n;
   if (empty >= 1024n)
     throw new ApiError("rate_limited", "session limit reached", 3_600_000n);
-  transition(db, "managed_sessions", ["paused"], "stopped", {
+  // A new meeting replaces a paused one, even if that reopened and is still silent.
+  transition(db, "managed_sessions", ["active", "paused"], "stopped", {
     set: "lease_version=lease_version+1,lease_expires_ms=NULL,updated_at_ms=?",
-    where: "account_id=? AND reserved_ms=0",
+    where:
+      "account_id=? AND reserved_ms=0 AND (state='paused' OR pause_reason='disconnected')",
     params: [now, account],
   });
   if (
@@ -325,6 +330,41 @@ export function createSession(
   );
   setReservation(db, requireSession(db, account, id), RESERVATION_MS, now);
   return requireSession(db, account, id);
+}
+
+/**
+ * Undoes the pause of a meeting whose audio stopped arriving, when its app asks
+ * to connect again within `REOPEN_MS`, so a short network gap needs no unmute.
+ * Apps keep asking only while they run the meeting; a mute or stop asks once,
+ * just before its own request. The lease version goes back to the one the app
+ * still sends with advice. The first audio reserves time. Until then the reason
+ * and time of the pause stay, so a meeting that remains silent is paused again
+ * and gets no new two minutes.
+ */
+export function reopenSession(state: ServiceState, session: SessionRow) {
+  const { db } = state;
+  const now = state.clock();
+  if (
+    session.state !== "paused" ||
+    session.pause_reason !== "disconnected" ||
+    now - session.updated_at_ms >= REOPEN_MS ||
+    state.draining ||
+    state.aiPaused
+  )
+    return session;
+  const funding = fundingForRow(db, session.account_id, session);
+  if (balance(db, session.account_id, now, funding).meetingMsAvailable <= 0n)
+    return session;
+  transition(db, "managed_sessions", ["paused"], "active", {
+    set: "lease_version=lease_version-1,lease_expires_ms=?",
+    where: "id=?",
+    params: [now + LEASE_MS, session.id],
+  });
+  return requireSession(db, session.account_id, session.local_session_id);
+}
+/** When audio stopped: a meeting still silent since it reopened keeps that time. */
+function silentSince(session: SessionRow, now: bigint) {
+  return session.pause_reason === "disconnected" ? session.updated_at_ms : now;
 }
 
 function settleTo(
@@ -586,7 +626,7 @@ export function onAudio(
       }
       if (session.billable_since_ms === null) {
         db.prepare(
-          "UPDATE managed_sessions SET billable_since_ms=?,updated_at_ms=? WHERE id=?",
+          "UPDATE managed_sessions SET billable_since_ms=?,pause_reason=NULL,updated_at_ms=? WHERE id=?",
         ).run(now, now, session.id);
         session.billable_since_ms = now;
       }
@@ -693,7 +733,8 @@ export function sessionView(
     settledMs: session.settled_ms,
     meetingMsAvailable: remaining,
     warning,
-    // An older release can resume a session without clearing the column.
+    // A reopened session keeps the column until audio arrives, and an older
+    // release can resume one without clearing it.
     pauseReason: session.state === "paused" ? session.pause_reason : null,
   };
 }
@@ -798,7 +839,13 @@ export function settleDisconnectedSource(
         !remaining,
       );
       if (!remaining) {
-        setReservation(db, requireSession(db, account, id), 0n, state.clock());
+        // Reserves nothing; the time says when the audio stopped.
+        setReservation(
+          db,
+          requireSession(db, account, id),
+          0n,
+          silentSince(session, state.clock()),
+        );
         // An abnormal socket loss may reconnect under the existing short lease.
         if (!allowReconnect)
           transition(db, "managed_sessions", ["active"], "paused", {
@@ -953,10 +1000,13 @@ export function expireStaleSessions(state: ServiceState) {
           )
           .run(session.id);
         finishInterval(state.db, row.account_id, row.local_session_id, now);
-        transition(state.db, "managed_sessions", ["active"], "stopped", {
+        // Reopened and still silent: back to the pause it came from.
+        const to =
+          session.pause_reason === "disconnected" ? "paused" : "stopped";
+        transition(state.db, "managed_sessions", ["active"], to, {
           set: "lease_version=lease_version+1,lease_expires_ms=NULL,updated_at_ms=?",
           where: "id=?",
-          params: [now, session.id],
+          params: [silentSince(session, now), session.id],
         });
       })
       .immediate();

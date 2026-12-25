@@ -20,6 +20,7 @@ import { checkout, portal, webhook, refreshRenewal } from "./stripe.js";
 import {
   validateSessionId,
   createSession,
+  reopenSession,
   sessionView,
   lifecycle,
 } from "./sessions.js";
@@ -329,13 +330,14 @@ export async function managedRequest(
         state.db
           .transaction(() => {
             if (!existing) state.requireAssistance();
-            createSession(
+            const session = createSession(
               state.db,
               account.accountId,
               id,
               state.clock(),
               funding.data,
             );
+            reopenSession(state, session);
             return sessionView(state.db, account.accountId, id, state.clock());
           })
           .immediate(),
