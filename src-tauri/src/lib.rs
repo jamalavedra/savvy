@@ -7152,8 +7152,8 @@ pub(crate) fn spawn_update_check(app: tauri::AppHandle) {
     });
 }
 
-async fn find_update(
-    app: &tauri::AppHandle,
+async fn find_update<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
 ) -> Result<Option<tauri_plugin_updater::Update>, String> {
     if cfg!(feature = "local-integration") {
         return Err("Updates are disabled in local integration builds.".into());
@@ -7161,19 +7161,12 @@ async fn find_update(
     let updater = app
         .updater()
         .map_err(|error| format!("updater is unavailable: {error}"))?;
-    update_check_outcome(updater.check().await)
-}
-
-/// No published manifest means nothing newer exists, which is "up to date" from the
-/// user's point of view rather than a failure.
-fn update_check_outcome(
-    result: tauri_plugin_updater::Result<Option<tauri_plugin_updater::Update>>,
-) -> Result<Option<tauri_plugin_updater::Update>, String> {
-    match result {
-        Ok(update) => Ok(update),
-        Err(tauri_plugin_updater::Error::ReleaseNotFound) => Ok(None),
-        Err(error) => Err(format!("could not check for updates: {error}")),
-    }
+    // The updater reports a missing manifest and every server error as the same
+    // `ReleaseNotFound`. Every release has a manifest, so neither means "up to date".
+    updater
+        .check()
+        .await
+        .map_err(|error| format!("could not check for updates: {error}"))
 }
 
 fn prepare_to_relaunch(app: &AppHandle) -> Result<(), String> {
@@ -10255,9 +10248,32 @@ mod tests {
     }
 
     #[test]
-    fn missing_update_manifest_means_up_to_date() {
-        let outcome = update_check_outcome(Err(tauri_plugin_updater::Error::ReleaseNotFound));
-        assert!(matches!(outcome, Ok(None)));
+    fn a_server_error_does_not_mean_up_to_date() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/latest.json", server.local_addr().unwrap());
+        let answers = ["503 Service Unavailable", "404 Not Found", "204 No Content"];
+        let worker = std::thread::spawn(move || {
+            for status in answers {
+                let (mut stream, _) = server.accept().unwrap();
+                assert_ne!(stream.read(&mut [0; 4096]).unwrap(), 0);
+                let head = "Content-Length: 0\r\nConnection: close";
+                write!(stream, "HTTP/1.1 {status}\r\n{head}\r\n\r\n").unwrap();
+            }
+        });
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        let updater = serde_json::json!({"endpoints": [endpoint], "pubkey": ""});
+        let plugins = &mut context.config_mut().plugins.0;
+        plugins.insert("updater".into(), updater);
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .build(context)
+            .unwrap();
+        let check = || tauri::async_runtime::block_on(find_update(app.handle()));
+        for error in [check().err().unwrap(), check().err().unwrap()] {
+            assert!(error.starts_with("could not check for updates"), "{error}");
+        }
+        assert!(matches!(check(), Ok(None)), "this server has nothing newer");
+        worker.join().unwrap();
     }
 }
 
