@@ -279,6 +279,7 @@ function App() {
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
+  const [shortcutProblem, setShortcutProblem] = useState<string | null>(null);
   // null while the check is in flight, so onboarding never flashes on startup.
   const [onboarding, setOnboarding] = useState<"new" | "done" | null>(null);
   const [version, setVersion] = useState(appVersion);
@@ -348,6 +349,7 @@ function App() {
       .then(([status, settings]) => {
         setAppSettings(settings);
         setVersion(status.version);
+        setShortcutProblem(status.shortcutProblem ?? null);
         document.documentElement.dataset.platform = status.platform;
         if (!settings.onboardingCompleted) {
           setOnboarding("new");
@@ -1302,7 +1304,9 @@ function App() {
                 onStartMeeting={startActiveMeeting}
                 busy={busy || Boolean(contextSelection)}
                 shortcut={
-                  appSettings?.startListeningShortcut ?? "Command+Shift+M"
+                  shortcutProblem
+                    ? null
+                    : (appSettings?.startListeningShortcut ?? "Command+Shift+M")
                 }
                 guidanceFolder={appSettings?.guidanceFolder ?? null}
                 settingsBusy={settingsBusy}
@@ -1323,6 +1327,8 @@ function App() {
               saving={settingsBusy}
               fundingBusy={busy || !!briefProgress || !!meeting.session}
               onSave={saveAppSettings}
+              shortcutProblem={shortcutProblem}
+              onShortcutProblem={setShortcutProblem}
             />
           )}
         </div>
@@ -1479,7 +1485,7 @@ function PrepareView({
   onRemoveBrief: () => void;
   onStartMeeting: () => void;
   busy: boolean;
-  shortcut: string;
+  shortcut: string | null;
   guidanceFolder: string | null;
   settingsBusy: boolean;
   onSaveSettings: (patch: Partial<AppSettings>) => Promise<boolean>;
@@ -1705,7 +1711,11 @@ function PrepareView({
 
           onClick={onStartMeeting}
           disabled={busy || settingsBusy || !preparation}
-          title={`Check readiness (${formatShortcut(shortcut)})`}
+          title={
+            shortcut
+              ? `Check readiness (${formatShortcut(shortcut)})`
+              : undefined
+          }
         >
           Check readiness
         </Button>
@@ -3513,6 +3523,8 @@ function SettingsView({
   saving,
   fundingBusy,
   onSave,
+  shortcutProblem,
+  onShortcutProblem,
 }: {
   section: View;
   settings: AppSettings | null;
@@ -3520,6 +3532,8 @@ function SettingsView({
   saving: boolean;
   fundingBusy: boolean;
   onSave: (patch: Partial<AppSettings>) => Promise<boolean>;
+  shortcutProblem: string | null;
+  onShortcutProblem: (problem: string | null) => void;
 }) {
   const [configureProviders, setConfigureProviders] = useState(false);
   const [confirmSwitch, setConfirmSwitch] = useState(false);
@@ -3610,8 +3624,12 @@ function SettingsView({
               value={settings.startListeningShortcut}
               disabled={saving}
               onChange={(value) => onSave({ startListeningShortcut: value })}
+              onProblem={onShortcutProblem}
             />
           </PreferenceRow>
+          {shortcutProblem && (
+            <Alert className="settings-error">{shortcutProblem}</Alert>
+          )}
         </SettingsGroup>
         <AudioCheck
           key={JSON.stringify([
@@ -4450,10 +4468,12 @@ function ShortcutEditor({
   value,
   disabled,
   onChange,
+  onProblem,
 }: {
   value: string;
   disabled: boolean;
   onChange: (value: string) => Promise<boolean>;
+  onProblem: (problem: string | null) => void;
 }) {
   const [recording, setRecording] = useState(false);
   const controlRef = useRef<HTMLSpanElement>(null);
@@ -4463,11 +4483,21 @@ function ShortcutEditor({
 
   const mounted = useRef(false);
   const suspended = useRef(false);
+  const reportProblem = useCallback(
+    (reason: unknown) =>
+      onProblem(reason instanceof Error ? reason.message : String(reason)),
+    [onProblem],
+  );
+  const activate = useCallback(
+    () =>
+      setShortcutRecording(false).then(() => onProblem(null), reportProblem),
+    [onProblem, reportProblem],
+  );
   const restore = useCallback(() => {
     if (!suspended.current) return;
     suspended.current = false;
-    void setShortcutRecording(false).catch(() => undefined);
-  }, []);
+    void activate();
+  }, [activate]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -4550,7 +4580,7 @@ function ShortcutEditor({
               if (mounted.current) setRecording(true);
               else restore();
             })
-            .catch(() => undefined);
+            .catch(reportProblem);
         }}
       >
         {recording ? "Press keys…" : formatShortcut(value)}
@@ -4562,7 +4592,7 @@ function ShortcutEditor({
         title="Reset shortcut"
         aria-label="Reset shortcut"
         disabled={disabled || recording}
-        onClick={() => void onChange(defaultListeningShortcut())}
+        onClick={() => void onChange(defaultListeningShortcut()).then(activate)}
       >
         <RotateCcw width={13} height={13} />
       </Button>

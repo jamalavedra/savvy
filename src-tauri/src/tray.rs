@@ -4,6 +4,7 @@ use tauri::{
     tray::TrayIconBuilder,
     App, AppHandle, Emitter, Manager, WindowEvent, Wry,
 };
+use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 struct StartMenuItem(MenuItem<Wry>);
 
@@ -120,6 +121,11 @@ pub(crate) fn show_main_window(app: &AppHandle) {
 }
 
 pub(crate) fn update_shortcut_label(app: &AppHandle, shortcut: &str) {
+    let item = app.state::<StartMenuItem>();
+    if !app.global_shortcut().is_registered(shortcut) {
+        let _ = item.0.set_text("Start listening");
+        return;
+    }
     let label = if cfg!(target_os = "windows") {
         shortcut
             .replace("Command", "Win")
@@ -133,8 +139,5 @@ pub(crate) fn update_shortcut_label(app: &AppHandle, shortcut: &str) {
             .replace("Shift", "⇧")
             .replace('+', "")
     };
-    let _ = app
-        .state::<StartMenuItem>()
-        .0
-        .set_text(format!("Start listening · {label}"));
+    let _ = item.0.set_text(format!("Start listening · {label}"));
 }

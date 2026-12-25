@@ -687,10 +687,11 @@ const SCAN_TURNS: usize = 2;
 const MAX_SCAN_TURNS: usize = 8;
 
 #[tauri::command]
-fn get_app_status() -> AppStatus {
+fn get_app_status(app: AppHandle, state: State<'_, AppState>) -> AppStatus {
     AppStatus {
         version: env!("CARGO_PKG_VERSION").into(),
         platform: std::env::consts::OS.into(),
+        shortcut_problem: shortcut_problem(&app, &state),
     }
 }
 
@@ -1342,19 +1343,23 @@ fn set_shortcut_recording(
             .map_err(|_| "settings lock poisoned")?
             .start_listening_shortcut
             .clone();
-        let shortcut = raw
-            .parse::<Shortcut>()
-            .map_err(|error| format!("invalid shortcut: {error}"))?;
+        let registered = app.global_shortcut().is_registered(raw.as_str());
         if active {
-            return app
-                .global_shortcut()
-                .unregister(shortcut)
-                .map_err(|error| error.to_string());
+            // Windows refuses to release a shortcut that it gave to another program.
+            if registered {
+                app.global_shortcut()
+                    .unregister(raw.as_str())
+                    .map_err(|error| error.to_string())?;
+            }
+            return Ok(());
         }
-        if !app.global_shortcut().is_registered(shortcut) {
-            return register_start_shortcut(&app, &raw);
-        }
-        Ok(())
+        let result = if registered {
+            Ok(())
+        } else {
+            register_start_shortcut(&app, &raw)
+        };
+        tray::update_shortcut_label(&app, &raw);
+        result
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -1488,6 +1493,25 @@ fn validate_shortcut(raw: &str) -> Result<(), String> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+const SHORTCUT_PROBLEM: &str =
+    "This shortcut does not work. Another program may be using it. Choose a different one.";
+
+/// Why the saved shortcut does not start Savvy, if it does not.
+fn shortcut_problem(app: &AppHandle, state: &AppState) -> Option<String> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let settings = state.settings.lock().ok()?;
+        let shortcut = settings.start_listening_shortcut.as_str();
+        (!app.global_shortcut().is_registered(shortcut)).then(|| SHORTCUT_PROBLEM.to_owned())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, state);
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn register_start_shortcut(app: &AppHandle, raw: &str) -> Result<(), String> {
     let shortcut = raw
         .parse::<Shortcut>()
@@ -1502,7 +1526,10 @@ fn register_start_shortcut(app: &AppHandle, raw: &str) -> Result<(), String> {
                 let _ = app.emit("savvy://start-listening", ());
             }
         })
-        .map_err(|error| format!("could not register shortcut: {error}"))
+        .map_err(|error| {
+            log::warn!("the system refused the shortcut {raw}: {error}");
+            SHORTCUT_PROBLEM.to_owned()
+        })
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]

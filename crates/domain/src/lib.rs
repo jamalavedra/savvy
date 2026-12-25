@@ -446,6 +446,8 @@ pub struct ProviderHealth {
 pub struct AppStatus {
     pub version: String,
     pub platform: String,
+    /// Why the listening shortcut does not work, in words for the user.
+    pub shortcut_problem: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

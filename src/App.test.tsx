@@ -2114,6 +2114,51 @@ describe("App", () => {
     },
   );
 
+  it("says that another program holds the shortcut until a different one works", async () => {
+    vi.mocked(listen).mockResolvedValue(vi.fn());
+    const shortcutProblem = "This shortcut does not work.";
+    vi.spyOn(api, "getAppStatus").mockResolvedValue({
+      version,
+      platform: "windows",
+      shortcutProblem,
+    });
+    const capture = vi
+      .spyOn(api, "setShortcutRecording")
+      .mockRejectedValueOnce("The settings are busy.")
+      .mockResolvedValue(undefined);
+    render(<App />);
+    const check = await screen.findByRole("button", {
+      name: "Check readiness",
+    });
+    expect(check).not.toHaveAttribute("title");
+    fireEvent.click(screen.getByRole("button", { name: "General" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(shortcutProblem);
+
+    // A click that cannot start recording says why.
+    const chip = screen.getByRole("button", {
+      name: "Change start listening shortcut",
+    });
+    fireEvent.click(chip);
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "The settings are busy.",
+      ),
+    );
+    fireEvent.click(chip);
+    await waitFor(() => expect(chip).toHaveTextContent("Press keys…"));
+    const press = { key: "K", code: "KeyK", keyCode: 75, ...control };
+    fireEvent.keyDown(window, press);
+    fireEvent.keyUp(window, press);
+    await waitFor(() => expect(capture).toHaveBeenLastCalledWith(false));
+    await waitFor(() =>
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Prepare" }));
+    expect(
+      screen.getByRole("button", { name: "Check readiness" }),
+    ).toHaveAttribute("title", "Check readiness (Ctrl+Shift+K)");
+  });
+
   it("restores the shortcut once when capture is cancelled with Escape", async () => {
     vi.mocked(listen).mockResolvedValue(vi.fn());
     const capture = vi
