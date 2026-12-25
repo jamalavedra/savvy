@@ -123,6 +123,8 @@ const MICROPHONE_FINAL_HOLD: Duration = Duration::from_millis(3_500);
 const ECHO_MATCH_WINDOW_MS: u64 = 4_500;
 const SHORT_ECHO_MATCH_WINDOW_MS: u64 = 1_500;
 const ECHO_HISTORY: Duration = Duration::from_millis(6_000);
+/// How long live text can wait for its final version. The supplier took older text back.
+const LIVE_TEXT_AGE: Duration = Duration::from_secs(4);
 
 #[derive(Debug)]
 struct TimedTranscript {
@@ -340,6 +342,8 @@ pub async fn assemble_transcripts(
     let mut reconciler = CrossStreamReconciler::new(system_available);
     let mut endpoint_timer = tokio::time::interval(std::time::Duration::from_millis(100));
     let mut stop_deadline = None;
+    // The live text of each source that has no final version yet.
+    let mut unfinished = [None, None];
     loop {
         if *stop.borrow() && stop_deadline.is_none() {
             stop_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
@@ -352,9 +356,14 @@ pub async fn assemble_transcripts(
             event = transcript_receiver.recv() => {
                 let Some(event) = event else { break };
                 if event.kind == TranscriptEventKind::Interim {
+                    unfinished[event.source as usize] = Some(TimedTranscript {
+                        transcript: event.clone(),
+                        received_at: std::time::Instant::now(),
+                    });
                     on_interim(event);
                     (Vec::new(), false)
                 } else {
+                    unfinished[event.source as usize] = None;
                     (assembler.push(event).into_iter().collect(), false)
                 }
             }
@@ -381,7 +390,7 @@ pub async fn assemble_transcripts(
             on_tick();
         }
     }
-    for transcript in assembler.flush_expired(std::time::Duration::ZERO) {
+    for transcript in assembler.finish_all(unfinished, std::time::Instant::now()) {
         for reconciled in reconciler.push(transcript, std::time::Instant::now()) {
             on_final(reconciled);
         }
@@ -479,6 +488,26 @@ impl TurnAssembler {
             confidence: pending.confidence_sum / pending.confidence_count.max(1) as f32,
         })
     }
+
+    /// Completes every turn once the streams have ended. Words still without a final text are kept
+    /// as they were last heard.
+    fn finish_all(
+        &mut self,
+        unfinished: [Option<TimedTranscript>; 2],
+        now: Instant,
+    ) -> Vec<LiveTranscript> {
+        let mut completed = Vec::new();
+        for heard in unfinished.into_iter().flatten() {
+            if now.duration_since(heard.received_at) < LIVE_TEXT_AGE {
+                completed.extend(self.push(LiveTranscript {
+                    kind: TranscriptEventKind::TurnFinal,
+                    ..heard.transcript
+                }));
+            }
+        }
+        completed.extend(self.flush_expired(Duration::ZERO));
+        completed
+    }
 }
 
 const STREAMING_CHUNK_BYTES: usize = 1_600;
@@ -560,20 +589,13 @@ async fn stream_provider_socket(
     keepalive.tick().await;
     let mut audio_buffer = Vec::with_capacity(STREAMING_CHUNK_BYTES * 2);
 
+    let result: Result<(), TranscriptionError> = async {
     loop {
         tokio::select! {
             changed = stop.changed() => {
                 if changed.is_ok() && !*stop.borrow() {
                     continue;
                 }
-                let close = match provider {
-                    StreamingProvider::Deepgram => r#"{"type":"CloseStream"}"#,
-                    StreamingProvider::AssemblyAi => r#"{"type":"Terminate"}"#,
-                };
-                let _ = tokio::time::timeout(Duration::from_millis(500), async {
-                    writer.send(Message::Text(close.into())).await?;
-                    writer.close().await
-                }).await;
                 return Ok(());
             }
             _ = keepalive.tick() => {
@@ -622,6 +644,51 @@ async fn stream_provider_socket(
             }
         }
     }
+    }.await;
+    result?;
+    let goodbye = match provider {
+        StreamingProvider::Deepgram => r#"{"type":"CloseStream"}"#,
+        StreamingProvider::AssemblyAi => r#"{"type":"Terminate"}"#,
+    };
+    finish_stopped_stream(
+        writer,
+        reader,
+        Message::Text(goodbye.into()),
+        &transcripts,
+        |message| {
+            parse_provider_message(provider, message, language, source)
+                .map(|transcript| rebase_transcript(transcript, connection_epoch))
+        },
+    )
+    .await;
+    Ok(())
+}
+
+/// Says goodbye after a stop and delivers what still arrives, because the supplier sends the final
+/// text of the last words only now. Stop and Pause wait for this, so a slow server is cut off.
+async fn finish_stopped_stream<W, R>(
+    mut writer: W,
+    mut reader: R,
+    goodbye: Message,
+    transcripts: &Sender<LiveTranscript>,
+    parse: impl Fn(&str) -> Option<LiveTranscript>,
+) where
+    W: futures_util::Sink<Message> + Unpin,
+    R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let _ = tokio::time::timeout(Duration::from_millis(750), async {
+        writer.send(goodbye).await.ok()?;
+        while let Some(Ok(message)) = reader.next().await {
+            let Message::Text(text) = message else {
+                continue;
+            };
+            if let Some(transcript) = parse(text.as_ref()) {
+                transcripts.send(transcript).await.ok()?;
+            }
+        }
+        Some(())
+    })
+    .await;
 }
 
 /// Managed transcription: the same PCM stream goes to Savvy's relay instead of
@@ -720,7 +787,6 @@ pub async fn stream_managed_transcription(
                 if changed.is_ok() && !*stop.borrow() {
                     continue;
                 }
-                let _ = tokio::time::timeout(Duration::from_millis(500),writer.close()).await;
                 return Ok(());
             }
             // Past half a second, audio waits in the capture queue instead of being thrown away.
@@ -789,6 +855,14 @@ pub async fn stream_managed_transcription(
         }
     }
     }.await;
+    if result.is_ok() {
+        // The relay forwards nothing more once it sees this, but a final text can be under way.
+        let parse = |message: &str| {
+            parse_provider_message(StreamingProvider::Deepgram, message, language, source)
+                .map(|transcript| rebase_transcript(transcript, connection_epoch))
+        };
+        finish_stopped_stream(writer, reader, Message::Close(None), &transcripts, parse).await;
+    }
     // Only timing and counts: never log tokens, URLs, audio, or supplier text.
     log::info!(
         "{}",
@@ -1563,6 +1637,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stopping_waits_for_the_final_text_of_the_last_words() {
+        let deepgram = r#"{"type":"Results","is_final":true,"channel":{"alternatives":[{"transcript":"on Friday"}]}}"#;
+        let assembly_ai = r#"{"type":"Turn","end_of_turn":true,"transcript":"on Friday"}"#;
+        for (provider, final_text) in [
+            (Some(StreamingProvider::Deepgram), deepgram),
+            (Some(StreamingProvider::AssemblyAi), assembly_ai),
+            (None, deepgram),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (_capture, frames) = flume::bounded(1);
+            let (stop_tx, stop) = watch::channel(false);
+            let (transcripts, mut words) = tokio::sync::mpsc::channel(4);
+            let source = AudioSource::Microphone;
+            let client = tokio::spawn(async move {
+                let Some(provider) = provider else {
+                    let url = format!("http://{address}");
+                    return stream_managed_transcription(
+                        &url,
+                        "id",
+                        "token",
+                        None,
+                        None,
+                        "en",
+                        1,
+                        frames,
+                        stop,
+                        transcripts,
+                        source,
+                    )
+                    .await;
+                };
+                let request = format!("ws://{address}").into_client_request().unwrap();
+                stream_provider_socket(request, provider, "en", frames, stop, transcripts, source)
+                    .await
+            });
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut server = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let live_text = final_text.replace("true", "false").replace(" Friday", "");
+            server.send(Message::Text(live_text.into())).await.unwrap();
+            assert_eq!(words.recv().await.unwrap().text, "on");
+            stop_tx.send(true).unwrap();
+            if provider.is_some() {
+                // A supplier finishes the last words when it is told that no more audio comes.
+                assert!(server.next().await.unwrap().unwrap().is_text());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = server.send(Message::Text(final_text.into())).await;
+            let _ = server.close(None).await;
+            let last = words.recv().await.map(|words| (words.text, words.kind));
+            assert!(
+                last.as_ref().is_some_and(
+                    |(text, kind)| text == "on Friday" && *kind != TranscriptEventKind::Interim
+                ),
+                "{provider:?} lost the last words: {last:?}"
+            );
+            client.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn both_transports_stop_during_stalled_handshakes_and_writes() {
         for (managed, handshake) in [(false, false), (false, true), (true, false), (true, true)] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2001,6 +2136,60 @@ mod tests {
                     .is_err());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn words_without_a_final_text_are_kept_when_the_meeting_stops() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(64);
+        let (_stop, stop) = watch::channel(true);
+        for (source, kind, text) in [
+            (AudioSource::System, TranscriptEventKind::Interim, "We"),
+            (
+                AudioSource::System,
+                TranscriptEventKind::TurnFinal,
+                "We agree",
+            ),
+            (
+                AudioSource::Microphone,
+                TranscriptEventKind::SegmentFinal,
+                "Let us sign",
+            ),
+            (AudioSource::Microphone, TranscriptEventKind::Interim, "on"),
+            (
+                AudioSource::Microphone,
+                TranscriptEventKind::Interim,
+                "on Friday",
+            ),
+        ] {
+            let event = LiveTranscript {
+                kind,
+                ..transcript(source, text, 0, 100)
+            };
+            sender.send(event).await.unwrap();
+        }
+        drop(sender);
+        let mut saved = Vec::new();
+        let save = |event| {
+            if let ReconciledTranscript::Emit(turn) = event {
+                saved.push(turn.text);
+            }
+        };
+        assemble_transcripts(receiver, stop, true, save, |_| {}, || {}).await;
+        assert_eq!(saved, ["We agree", "Let us sign on Friday"]);
+    }
+
+    #[test]
+    fn live_text_the_supplier_took_back_is_not_kept() {
+        let received_at = Instant::now();
+        let heard = || TimedTranscript {
+            transcript: transcript(AudioSource::Microphone, "a cough", 0, 100),
+            received_at,
+        };
+        let mut assembler = TurnAssembler::default();
+        let recent = assembler.finish_all([Some(heard()), None], received_at);
+        assert_eq!(recent.len(), 1);
+        let old = assembler.finish_all([Some(heard()), None], received_at + LIVE_TEXT_AGE);
+        assert!(old.is_empty());
     }
 
     #[test]
