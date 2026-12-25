@@ -126,6 +126,9 @@ pub enum TranscriptEventKind {
 const MICROPHONE_FINAL_HOLD: Duration = Duration::from_millis(3_500);
 const ECHO_MATCH_WINDOW_MS: u64 = 4_500;
 const SHORT_ECHO_MATCH_WINDOW_MS: u64 = 1_500;
+/// An echo of what they say after a question takes longer than this to arrive: a pause, the words,
+/// and the silence that ends the microphone's turn.
+const QUESTION_ALLOWANCE_MS: u64 = 400;
 const ECHO_HISTORY: Duration = Duration::from_millis(6_000);
 
 #[derive(Debug)]
@@ -209,10 +212,9 @@ impl CrossStreamReconciler {
                     if let Some((score, delta_ms)) = matched {
                         self.pending_microphone.remove(index);
                         output.push(ReconciledTranscript::Suppressed { score, delta_ms });
-                    } else if question_end_ms
-                        .is_some_and(|end_ms| self.pending_microphone[index].arrived_before(end_ms))
-                    {
-                        // Said before the question was over, so it can't echo what they say next.
+                    } else if question_end_ms.is_some_and(|end_ms| {
+                        self.question_releases(end_ms, &self.pending_microphone[index])
+                    }) {
                         if let Some(pending) = self.pending_microphone.remove(index) {
                             released.push(ReconciledTranscript::Emit(pending.transcript));
                         }
@@ -224,6 +226,14 @@ impl CrossStreamReconciler {
                 released
             }
         }
+    }
+
+    /// Whether a question that ended at `end_ms` lets a held turn go ahead. The turn has to be too
+    /// early to echo what they say next. It also can't be mostly what they just said, because
+    /// `echo_match` misses echoes that were heard badly.
+    fn question_releases(&self, end_ms: u64, held: &TimedTranscript) -> bool {
+        held.arrived_before(end_ms.saturating_add(QUESTION_ALLOWANCE_MS))
+            && echo_coverage(&held.transcript, &self.recent_system) <= 0.5
     }
 
     pub fn flush_due(&mut self, now: Instant) -> Vec<ReconciledTranscript> {
@@ -288,13 +298,21 @@ fn echo_match(
         .iter()
         .map(|candidate| interval_gap_ms(microphone, &candidate.transcript))
         .min()?;
-    let system_words = candidates
+    let score = echo_coverage(microphone, system);
+    (score >= 0.70).then_some((score, delta_ms))
+}
+
+/// The share of a microphone turn's words that they said around the same time, in the same order.
+fn echo_coverage(microphone: &LiveTranscript, system: &VecDeque<TimedTranscript>) -> f32 {
+    let system_words = system
         .iter()
+        .filter(|candidate| {
+            interval_gap_ms(microphone, &candidate.transcript) <= ECHO_MATCH_WINDOW_MS
+        })
         .flat_map(|candidate| normalized_words(&candidate.transcript.text))
         .take(MAX_TRANSCRIPT_WORDS * 4)
         .collect::<Vec<_>>();
-    let score = ordered_token_coverage(&microphone_words, &system_words);
-    (score >= 0.70).then_some((score, delta_ms))
+    ordered_token_coverage(&normalized_words(&microphone.text), &system_words)
 }
 
 fn normalized_words(text: &str) -> Vec<String> {
@@ -2336,6 +2354,45 @@ mod tests {
             assert_eq!(reconciler.push(reply, at(4_500)), expected);
             let due = reconciler.flush_due(at(2_700) + MICROPHONE_FINAL_HOLD);
             assert_eq!(due.len(), usize::from(!asks));
+        }
+    }
+
+    #[test]
+    fn a_question_also_releases_what_arrives_just_after_it() {
+        let at = |ms| *STREAM_EPOCH + Duration::from_millis(ms);
+        for (arrived, released) in [(4_400, 2), (4_401, 1)] {
+            let mut reconciler = CrossStreamReconciler::new(true);
+            let sentence = transcript(AudioSource::Microphone, "We could start in March", 0, 4_000);
+            assert!(reconciler.push(sentence, at(arrived)).is_empty());
+            let question = transcript(AudioSource::System, "And what would it cost?", 500, 4_000);
+            assert_eq!(reconciler.push(question, at(4_700)).len(), released);
+        }
+    }
+
+    #[test]
+    fn a_question_does_not_release_what_is_mostly_their_words() {
+        let at = |ms| *STREAM_EPOCH + Duration::from_millis(ms);
+        for (theirs, held, released) in [
+            // Four of six words: too few to be sure that it is an echo.
+            (
+                "Reason one you need answered to make.",
+                "Reason one need a to you.",
+                1,
+            ),
+            // One word only counts as an echo when it is all they said.
+            ("And after that. Correct?", "Correct?", 1),
+            (
+                "Is a standalone discount possible?",
+                "We could offer a standalone discount",
+                2,
+            ),
+        ] {
+            let mut reconciler = CrossStreamReconciler::new(true);
+            reconciler.push(transcript(AudioSource::System, theirs, 0, 2_000), at(2_400));
+            let held = transcript(AudioSource::Microphone, held, 100, 2_100);
+            assert!(reconciler.push(held, at(2_600)).is_empty());
+            let question = transcript(AudioSource::System, "How so?", 2_500, 3_000);
+            assert_eq!(reconciler.push(question, at(3_400)).len(), released);
         }
     }
 
