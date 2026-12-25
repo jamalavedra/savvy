@@ -43,18 +43,22 @@ pub fn find(name: &str) -> Result<PathBuf, String> {
 
 #[cfg(any(target_os = "windows", test))]
 fn find_windows(name: &str, directories: &[PathBuf]) -> Option<PathBuf> {
-    let entrypoint = match name {
-        "codex" => "node_modules/@openai/codex/bin/codex.js",
-        "claude" => "node_modules/@anthropic-ai/claude-code/cli.js",
+    let npm_installs: &[&str] = match name {
+        "codex" => &["node_modules/@openai/codex/bin/codex.js"],
+        // The package holds the program itself since 2.1.113, and a script before that.
+        "claude" => &[
+            "node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+            "node_modules/@anthropic-ai/claude-code/cli.js",
+        ],
         _ => return None,
     };
+    let native = format!("{name}.exe");
     directories
         .iter()
         .flat_map(|directory| {
-            [
-                directory.join(format!("{name}.exe")),
-                directory.join(entrypoint),
-            ]
+            std::iter::once(native.as_str())
+                .chain(npm_installs.iter().copied())
+                .map(|file| directory.join(file))
         })
         .find(|path| path.is_file())
 }
@@ -171,6 +175,14 @@ mod tests {
         assert_eq!(find_windows("codex", &directories), Some(native));
         std::fs::write(directory.join("claude.cmd"), "must not execute").unwrap();
         assert_eq!(find_windows("claude", &directories), None);
+        // Where npm puts Claude Code before and since version 2.1.113.
+        for file in ["cli.js", "bin/claude.exe"] {
+            let package = "node_modules/@anthropic-ai/claude-code";
+            let program = directory.join(package).join(file);
+            std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+            std::fs::write(&program, "").unwrap();
+            assert_eq!(find_windows("claude", &directories), Some(program));
+        }
         assert_eq!(find_windows("../codex", &directories), None);
         std::fs::remove_dir_all(directory).unwrap();
     }
