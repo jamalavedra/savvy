@@ -59,13 +59,17 @@ tags: two, to four, tags
 ---
 ```
 
+Every post also needs a cover and a figure. Draw them in
+`src/content/blog-art/<slug>.tsx`, starting from an existing file, and add the file to
+the list in `src/content/blog-art/index.ts`. The build fails while either is missing.
+
 The body supports `##` and `###` headings, paragraphs, `-` and `1.` lists, `>`
 quotes, `---` rules, `**bold**`, `` `code` `` and `[links](url)`. Internal links
 start with `/` and render as `next/link`; external links open in a new tab.
 Anything else renders as plain text. Keep to the voice of the existing posts:
 short sentences, no hype, no em dashes, straight quotes, nothing the root README
 does not support. The sitemap, blog index, JSON-LD and `/llms.txt` all read the
-directory, so nothing else needs editing. Reading time is words / 220, rounded up.
+directory. Reading time is words / 220, rounded up.
 Posts sort by `date` descending.
 
 ## Assets

@@ -52,7 +52,10 @@ if [[ -d "$installed_app" ]]; then
   mv "$installed_app" "$backup"
 fi
 if ! ditto "$built_app" "$installed_app"; then
-  [[ -n "$backup" ]] && mv "$backup" "$installed_app"
+  # A failed copy leaves part of the app behind, and mv would put the backup inside it.
+  [[ ! -e "$installed_app" ]] || mv "$installed_app" "$built_app.incomplete-$(date +%Y%m%d-%H%M%S)"
+  [[ -z "$backup" ]] || mv "$backup" "$installed_app"
+  echo "Could not copy the new Savvy to $installed_app. Any earlier version is back in place." >&2
   exit 1
 fi
 
@@ -69,4 +72,4 @@ done
 pgrep -f "$installed_app/Contents/MacOS/savvy" >/dev/null || { echo "Installed Savvy did not stay running." >&2; exit 1; }
 
 echo "Savvy installed and running: $installed_hash"
-[[ -n "$backup" ]] && echo "Previous bundle: $backup"
+[[ -z "$backup" ]] || echo "Previous bundle: $backup"

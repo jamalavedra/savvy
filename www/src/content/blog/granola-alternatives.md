@@ -19,7 +19,7 @@ If the actual requirement is "every call searchable by the whole team, with rete
 
 Granola has desktop, iOS, Android and Apple Watch apps, so the platform gap is smaller than it used to be. Its language coverage is still narrower than the big transcription products. If you need a language it does not handle, this is a hard constraint and no amount of feature comparison gets around it.
 
-Savvy is narrower still: released builds are for Apple Silicon Macs on macOS 13 or newer. A Windows 11 build is in preview but has no published release yet. If you are on Windows today, Savvy is not the answer.
+Savvy is narrower still: it runs on Apple Silicon Macs with macOS 13 or newer and on Windows 11 PCs. There is no phone or web version.
 
 ## Reason three: you want help during the call, not notes after it
 
@@ -69,7 +69,7 @@ Savvy is MIT-licensed, and the [source is on GitHub](https://github.com/jamalave
 
 ### Is there a Granola alternative for Windows?
 
-Granola itself has a desktop app, and Otter, Fathom and Fireflies all work from the browser through their bots. Savvy's Windows build is still a preview.
+Granola itself has a desktop app, and Otter, Fathom and Fireflies all work from the browser through their bots. Savvy runs on Windows 11 without a bot.
 
 ## Short version
 
