@@ -167,12 +167,23 @@ export default function ManagedAccount({
       operationPending.current = false;
       await refresh();
     } catch (reason) {
-      setError(String(reason));
+      setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
       operationPending.current = false;
       setBusy(false);
       setCode("");
     }
+  }
+  function openBilling() {
+    void run(() =>
+      managedBilling("portal").catch((reason) => {
+        // The service has no billing account before the first checkout.
+        if (!String(reason).includes("payment_pending")) throw reason;
+        throw new Error(
+          `You have not bought anything yet, so there is no billing to manage.${account?.organization ? " For seats, use Manage organization." : ""}`,
+        );
+      }),
+    );
   }
   const offers = account?.catalog ?? catalog;
   const unbilled = account?.catalog === null;
@@ -736,10 +747,7 @@ export default function ManagedAccount({
                   </Button>
                 </>
               )}
-              <Button
-                disabled={busy}
-                onClick={() => void run(() => managedBilling("portal"))}
-              >
+              <Button disabled={busy} onClick={openBilling}>
                 Manage billing
               </Button>
               {showUsage && (
@@ -853,10 +861,7 @@ export default function ManagedAccount({
             does not cancel your subscription.
           </p>
           {!unbilled && (
-            <Button
-              disabled={busy}
-              onClick={() => void run(() => managedBilling("portal"))}
-            >
+            <Button disabled={busy} onClick={openBilling}>
               Manage billing
             </Button>
           )}

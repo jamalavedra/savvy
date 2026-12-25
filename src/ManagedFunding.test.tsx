@@ -248,3 +248,30 @@ it("keeps legacy account responses personal without offering unsupported team co
     screen.queryByRole("region", { name: "Organization seat" }),
   ).not.toBeInTheDocument();
 });
+
+it("explains why there is no billing to manage before a first purchase", async () => {
+  const user = userEvent.setup();
+  const billing = vi
+    .spyOn(api, "managedBilling")
+    .mockRejectedValue("payment_pending: no billing account yet");
+  render(<ManagedAccount />);
+  await user.click(
+    await screen.findByRole("button", { name: "Manage billing" }),
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    /^You have not bought anything yet, .* For seats, use Manage organization\.$/,
+  );
+
+  api.setManagedDemoScenario("active");
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  await user.click(screen.getByRole("button", { name: "Sign out" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.click(dialog.getByRole("button", { name: "Manage billing" }));
+  expect(await dialog.findByRole("alert")).toHaveTextContent(
+    /^You have not bought anything yet, so there is no billing to manage\.$/,
+  );
+
+  billing.mockRejectedValue("provider_unavailable: billing lookup failed");
+  await user.click(dialog.getByRole("button", { name: "Manage billing" }));
+  expect(await dialog.findByText(/billing lookup failed/)).toBeVisible();
+});
