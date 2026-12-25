@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import sourceProviders from "./source-providers.json" with { type: "json" };
 import type { ServiceState } from "./state.js";
 import { withDeadline } from "./deadline.js";
-import { ApiError, readLimited } from "./errors.js";
+import { ApiError, errorName, readLimited } from "./errors.js";
 import { reserveAttempt } from "./billing.js";
 
 export const SOURCE_LIMIT = 256 * 1024;
@@ -143,6 +143,10 @@ function sourceText(value: string): string {
     );
   return value;
 }
+/** A title for a list. Half an emoji would make the answer unreadable for the app. */
+function listTitle(title: string): string {
+  return title.slice(0, 200).replace(/[\ud800-\udbff]$/, "");
+}
 function markdown(title: string, url: string, content: string): string {
   return sourceText(
     `# ${title.replace(/[\r\n]+/g, " ")}\n\nSource: ${url}\n\n${content}`,
@@ -158,22 +162,67 @@ function textFields(value: Record<string, unknown>): string {
     .map(([key, item]) => `**${key}:** ${String(item)}`)
     .join("\n\n");
 }
-function cleanHtml(value: string): string {
-  return value
-    .replace(/<br\s*\/?\s*>/gi, "\n")
-    .replace(/<\/p\s*>/gi, "\n\n")
-    .replace(/<[^>]+>/g, "")
-    .replace(
-      /&(?:amp|lt|gt|quot|#39);/g,
-      (match) =>
-        ({
-          "&amp;": "&",
-          "&lt;": "<",
-          "&gt;": ">",
-          "&quot;": '"',
-          "&#39;": "'",
-        })[match] ?? match,
-    );
+// HTML's names for the characters mail uses, each followed by its character.
+const ENTITIES = new Map(
+  (
+    "amp& lt< gt> quot\" apos' nbsp\u00a0 iexcl¡ cent¢ pound£ curren¤ yen¥ " +
+    "brvbar¦ sect§ uml¨ copy© ordfª laquo« not¬ shy\u00ad reg® macr¯ deg° " +
+    "plusmn± sup2² sup3³ acute´ microµ para¶ middot· cedil¸ sup1¹ ordmº " +
+    "raquo» frac14¼ frac12½ frac34¾ iquest¿ AgraveÀ AacuteÁ AcircÂ AtildeÃ " +
+    "AumlÄ AringÅ AEligÆ CcedilÇ EgraveÈ EacuteÉ EcircÊ EumlË IgraveÌ " +
+    "IacuteÍ IcircÎ IumlÏ ETHÐ NtildeÑ OgraveÒ OacuteÓ OcircÔ OtildeÕ " +
+    "OumlÖ times× OslashØ UgraveÙ UacuteÚ UcircÛ UumlÜ YacuteÝ THORNÞ " +
+    "szligß agraveà aacuteá acircâ atildeã aumlä aringå aeligæ ccedilç " +
+    "egraveè eacuteé ecircê eumlë igraveì iacuteí icircî iumlï ethð " +
+    "ntildeñ ograveò oacuteó ocircô otildeõ oumlö divide÷ oslashø ugraveù " +
+    "uacuteú ucircû uumlü yacuteý thornþ yumlÿ ndash– mdash— lsquo‘ rsquo’ " +
+    "sbquo‚ ldquo“ rdquo” bdquo„ bull• hellip… euro€ trade™ zwnj\u200c " +
+    "zwj\u200d"
+  )
+    .split(" ")
+    .map((entry) => [entry.slice(0, -1), entry.slice(-1)]),
+);
+const BLOCK_TAGS = new Set(
+  (
+    "address article aside blockquote center dd div dl dt fieldset figcaption " +
+    "figure footer form h1 h2 h3 h4 h5 h6 header hr li main nav ol p pre " +
+    "section table tr ul"
+  ).split(" "),
+);
+// Anyone can send a mail, and one slow match would stop the service for everybody.
+// So a comment, style or tag that never ends takes the rest of the text: a pattern
+// that gave up on it would scan that rest again from every later "<".
+const HIDDEN_HTML =
+  /<!--[\s\S]*?(?:-->|$)|<(script|style|title)\b(?:[^>]*\/>|[\s\S]*?(?:<\/\1\b[^>]*(?:>|$)|$))/gi;
+const SPACE_OR_PRE = /\s+|<pre\b[\s\S]*?(?:<\/pre\b|$)/gi;
+const TAG =
+  /<\/?([a-z][^\s/>]*)[^>=]*(?:=\s*(?:"[^"]*"|'[^']*')?[^>=]*)*(?:>|$)|<[!?/][^>]*(?:>|$)/gi;
+const ENTITY = /&(#\d+|#x[\da-f]+|[a-z][\da-z]*);/gi;
+
+function entityText(name: string): string | undefined {
+  if (!name.startsWith("#")) return ENTITIES.get(name);
+  const code = Number(name.slice(1).replace(/^x/i, "0x"));
+  const valid =
+    code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code < 0xe000);
+  return valid ? String.fromCodePoint(code) : "\ufffd";
+}
+/** The text a page or a fragment shows: blocks become paragraphs, breaks lines. */
+function cleanHtml(html: string): string {
+  return html
+    .replace(HIDDEN_HTML, "")
+    .replace(SPACE_OR_PRE, (match) => (match.startsWith("<") ? match : " "))
+    .replace(TAG, (_tag, name?: string) => {
+      const tag = name?.toLowerCase() ?? "";
+      if (tag === "br") return "\n";
+      if (tag === "td" || tag === "th") return " ";
+      return BLOCK_TAGS.has(tag) ? "\n\n" : "";
+    })
+    .replace(ENTITY, (entity, name: string) => entityText(name) ?? entity)
+    .split("\n")
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 function base64Text(value: string): string {
   return Buffer.from(
@@ -181,21 +230,31 @@ function base64Text(value: string): string {
     "base64",
   ).toString("utf8");
 }
-function gmailText(payload: Record<string, unknown>): string {
-  const parts = Array.isArray(payload.parts) ? list(payload.parts) : [];
-  const plain = [payload, ...parts].find(
-    (item) =>
-      item.mimeType === "text/plain" && str(record(item.body ?? {}).data),
-  );
-  if (plain) return base64Text(str(record(plain.body).data));
-  const html = [payload, ...parts].find(
-    (item) =>
-      item.mimeType === "text/html" && str(record(item.body ?? {}).data),
-  );
-  if (html) return cleanHtml(base64Text(str(record(html.body).data)));
-  if (str(record(payload.body ?? {}).data))
-    return base64Text(str(record(payload.body).data));
-  return parts.map(gmailText).find(Boolean) ?? "";
+function outlookText(message: Record<string, unknown>): string {
+  const { contentType, content } = record(message.body ?? {});
+  return contentType === "text" ? str(content) : cleanHtml(str(content));
+}
+/** A thread's messages. One without text, such as a lone attachment, is marked. */
+function threadText(messages: string[]): string {
+  if (!messages.some((text) => text.trim())) return "";
+  return messages
+    .map((text) => (text.trim() ? text : "(no text)"))
+    .join("\n\n---\n\n");
+}
+/** A message's text: its parts in order, but only one version of an alternative. */
+function gmailText(part: Record<string, unknown>): string {
+  if (Array.isArray(part.parts) && part.parts.length) {
+    const parts = list(part.parts)
+      .map((item) => ({ type: item.mimeType, text: gmailText(item) }))
+      .filter(({ text }) => text.trim());
+    if (part.mimeType !== "multipart/alternative")
+      return parts.map(({ text }) => text).join("\n\n");
+    const plain = parts.find(({ type }) => type === "text/plain");
+    return (plain ?? parts[0])?.text ?? "";
+  }
+  const text = base64Text(str(record(part.body ?? {}).data));
+  if (part.mimeType === "text/html") return cleanHtml(text);
+  return part.mimeType === "text/plain" ? text : "";
 }
 
 export class ComposioSources {
@@ -482,12 +541,8 @@ export class ComposioSources {
     const accountId = input(body.accountId, "account", 120);
     await this.active(account, name, accountId);
     let data: Record<string, unknown>;
-    const offset =
-      cursor && ["salesforce", "outlook"].includes(name) ? Number(cursor) : 0;
-    if (
-      ["salesforce", "outlook"].includes(name) &&
-      (!Number.isSafeInteger(offset) || offset < 0 || offset > 1980)
-    )
+    const offset = cursor && name === "salesforce" ? Number(cursor) : 0;
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > 1980)
       throw new ApiError(
         "invalid_request",
         "invalid search cursor",
@@ -562,8 +617,9 @@ export class ComposioSources {
           value: `"${query.replaceAll('"', "")}"`,
         },
         { in: "query", name: "$top", value: 20 },
-        ...(offset
-          ? [{ in: "query" as const, name: "$skip", value: offset }]
+        // Graph refuses $skip together with $search.
+        ...(cursor
+          ? [{ in: "query" as const, name: "$skiptoken", value: cursor }]
           : []),
       ]);
     } else if (name === "notion") {
@@ -666,7 +722,7 @@ export class ComposioSources {
           kind,
           accountId,
           recordId: name === "outlook" ? str(item.conversationId, id) : id,
-          title: title.slice(0, 200),
+          title: listTitle(title),
           url: str(
             item.webViewLink ?? item.webLink ?? item.url ?? metadata.url,
             "",
@@ -689,6 +745,10 @@ export class ComposioSources {
       paging.next && typeof paging.next === "object"
         ? record(paging.next).after
         : undefined;
+    // Microsoft Graph gives a link to the next page; only its token is new.
+    const graphCursor = new URLSearchParams(
+      str(data["@odata.nextLink"]).split("?")[1],
+    ).get("$skiptoken");
     const gongCursor =
       data.records &&
       typeof data.records === "object" &&
@@ -700,7 +760,7 @@ export class ComposioSources {
         ...new Map(records.map((item) => [item.recordId, item])).values(),
       ],
       nextCursor:
-        name === "salesforce" || name === "outlook"
+        name === "salesforce"
           ? items.length === 20 && offset < 1980
             ? String(offset + 20)
             : null
@@ -709,7 +769,8 @@ export class ComposioSources {
                 data.next_cursor ??
                 data.cursor ??
                 gongCursor ??
-                next,
+                next ??
+                graphCursor,
             ) || null,
     };
   }
@@ -778,6 +839,8 @@ export class ComposioSources {
         kind === "note" ? "HubSpot note" : title,
       );
       modifiedAt = str(data.updatedAt) || null;
+      if (typeof props.hs_note_body === "string")
+        props.hs_note_body = cleanHtml(props.hs_note_body);
       content = textFields(props);
       url = str(data.url ?? data.webUrl);
     } else if (name === "gong") {
@@ -842,9 +905,11 @@ export class ComposioSources {
       modifiedAt = messages.at(-1)?.internalDate
         ? new Date(Number(messages.at(-1)!.internalDate)).toISOString()
         : null;
-      content = messages
-        .map((message) => sourceText(gmailText(record(message.payload))))
-        .join("\n\n---\n\n");
+      content = sourceText(
+        threadText(
+          messages.map((message) => gmailText(record(message.payload))),
+        ),
+      );
       url = `https://mail.google.com/mail/u/0/#all/${encodeURIComponent(recordId)}`;
     } else if (name === "outlook") {
       const safeId = recordId.replaceAll("'", "''");
@@ -859,11 +924,7 @@ export class ComposioSources {
       const messages = list(data.value);
       title = str(messages[0]?.subject, "Outlook thread");
       modifiedAt = str(messages.at(-1)?.lastModifiedDateTime) || null;
-      content = messages
-        .map((message) =>
-          sourceText(cleanHtml(str(record(message.body ?? {}).content))),
-        )
-        .join("\n\n---\n\n");
+      content = sourceText(threadText(messages.map(outlookText)));
       url = str(messages[0]?.webLink);
       if (data["@odata.nextLink"])
         throw new ApiError(
@@ -942,7 +1003,10 @@ export class ComposioSources {
                   )
                   .join(" | "),
               );
-            else if (!["paragraph", "divider", "table"].includes(type))
+            else if (
+              !Array.isArray(inner.rich_text) &&
+              !["paragraph", "divider", "table"].includes(type)
+            )
               throw new ApiError(
                 "invalid_request",
                 `unsupported Notion block: ${type}`,
@@ -1012,11 +1076,7 @@ export class ComposioSources {
       ]);
       content = str(document.text);
     }
-    if (
-      title.length > 200 ||
-      url.length > 2048 ||
-      (url && !/^https?:\/\//.test(url))
-    )
+    if (url.length > 2048 || (url && !/^https?:\/\//.test(url)))
       throw new ApiError(
         "provider_unavailable",
         "connected source returned invalid metadata",
@@ -1026,7 +1086,7 @@ export class ComposioSources {
       kind,
       accountId,
       recordId,
-      title,
+      title: listTitle(title),
       url,
       modifiedAt,
       content: markdown(title, url, content),
@@ -1049,12 +1109,22 @@ export function sources(state: ServiceState): ComposioSources {
   return instance;
 }
 
-export async function sourceResult<T>(operation: () => Promise<T>): Promise<T> {
+export async function sourceResult<T>(
+  route: string,
+  provider: unknown,
+  operation: () => Promise<T>,
+): Promise<T> {
   try {
     return await operation();
   } catch (error) {
     if (error instanceof ApiError) throw error;
-    console.error("connected source request failed");
+    const { status, statusCode } = Object(error) as Record<string, unknown>;
+    console.error("connected source request failed", {
+      route,
+      provider: KNOWN_PROVIDERS.find((name) => name === provider),
+      error: errorName(error),
+      status: [status, statusCode].find((code) => typeof code === "number"),
+    });
     throw new ApiError(
       "provider_unavailable",
       "connected source is unavailable",

@@ -25,6 +25,7 @@ async function fixture(
     forwarded = 0;
   const supplier = createServer();
   const rawSupplierSockets = new Set<Duplex>();
+  const stalled: (() => void)[] = [];
   const supplierSockets = new WebSocketServer({ noServer: true });
   supplier.on("upgrade", (req, socket, head) => {
     rawSupplierSockets.add(socket);
@@ -34,7 +35,10 @@ async function fixture(
     const url = new URL(req.url!, "http://supplier");
     assert.equal(url.searchParams.get("model"), "nova-3");
     assert.equal(url.searchParams.get("mip_opt_out"), "true");
-    if (rejectSupplier === "stall") return;
+    if (rejectSupplier === "stall") {
+      stalled.push(() => supplier.emit("upgrade", req, socket, head));
+      return;
+    }
     if (rejectSupplier) {
       socket.end("HTTP/1.1 503 Unavailable\r\nConnection: close\r\n\r\n");
       return;
@@ -146,6 +150,10 @@ async function fixture(
       closeAudio = attachAudio(server, state);
     },
     supplierSockets,
+    acceptStalled() {
+      rejectSupplier = false;
+      for (const retry of stalled) retry();
+    },
     advance(ms: bigint) {
       now += ms;
     },
@@ -177,8 +185,20 @@ test("audio upgrade rejects unauthorized and stale leases before supplier connec
   assert.equal(h.calls(), 0);
 });
 
+test("an unexpected failure while audio connects is logged with its cause", async (t) => {
+  const errors = t.mock.method(console, "error", () => {});
+  const h = await fixture(t);
+  h.db.exec("DROP TABLE attempt_counters");
+  await assert.rejects(once(h.connect(), "open"), /500/);
+  assert.match(
+    errors.mock.calls.map((call) => call.arguments.join(" ")).join(),
+    /^audio upgrade failed .*no such table: attempt_counters$/,
+  );
+});
+
 test("supplier handshake failure delivers typed control and never charges", async (t) => {
   const warnings = t.mock.method(console, "warn", () => {});
+  const logs = t.mock.method(console, "info", () => {});
   const h = await fixture(t, true),
     ws = h.connect();
   const message = once(ws, "message");
@@ -195,6 +215,13 @@ test("supplier handshake failure delivers typed control and never charges", asyn
   assert.deepEqual(
     warnings.mock.calls.map((call) => call.arguments),
     [["transcription provider unavailable"]],
+  );
+  const { reason, supplierStatus } = JSON.parse(
+    String(logs.mock.calls[0]!.arguments),
+  );
+  assert.deepEqual(
+    [reason, supplierStatus],
+    ["supplier_handshake_failed", 503],
   );
 });
 
@@ -448,6 +475,7 @@ test("idle and disabled accounts close supplier work without charging a silent t
         "upstreamState",
         "clientCloseCode",
         "supplierCloseCode",
+        "supplierStatus",
         "upstreamBufferedBytes",
         "upstreamWriteFailure",
       ].sort(),
@@ -479,14 +507,44 @@ test("a live stream ends when the service drains, assistance pauses or its token
   }
 });
 
-test("a stalled supplier handshake cannot buffer more than one second of client audio", async (t) => {
+test(
+  "audio sent while a slow supplier accepts is held, then delivered and charged",
+  { timeout: 10_000 },
+  async (t) => {
+    const h = await fixture(t, "stall"),
+      ws = h.connect();
+    await once(ws, "open");
+    // Eight seconds of speech: more than an open stream may queue.
+    for (let i = 0; i < 160; i++) ws.send(Buffer.alloc(1600));
+    const heard = once(ws, "message");
+    ws.send(JSON.stringify({ type: "SavvyAuth", token: "valid" }));
+    await heard;
+    let received = 0;
+    ws.on("message", () => {
+      received++;
+      h.advance(50n);
+    });
+    h.acceptStalled();
+    await waitFor(() => received >= 5);
+    ws.send(Buffer.alloc(1600));
+    await waitFor(() => received >= 10);
+    assert.equal(ws.readyState, WebSocket.OPEN);
+    const closed = once(ws, "close");
+    ws.close();
+    await closed;
+    await waitFor(() => h.supplierSockets.clients.size === 0);
+    assert.equal(h.view().state, "paused");
+    assert.equal(h.view().settledMs, BigInt(h.forwarded() / 32));
+  },
+);
+
+test("a stalled supplier handshake cannot buffer more than 15 seconds of client audio", async (t) => {
   const h = await fixture(t, "stall"),
     ws = h.connect();
   await once(ws, "open");
   await waitFor(() => h.calls() === 1);
   const closed = once(ws, "close");
-  ws.send(Buffer.alloc(16000));
-  ws.send(Buffer.alloc(16000));
+  for (let i = 0; i < 15; i++) ws.send(Buffer.alloc(32_000));
   ws.send(Buffer.alloc(2));
   await closed;
   await waitFor(() => h.view().state === "paused");

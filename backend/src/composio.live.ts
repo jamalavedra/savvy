@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { openServiceDatabase } from "./db.js";
 import { ComposioSources, PROVIDERS, SOURCE_LIMIT } from "./composio.js";
-import { ApiError } from "./errors.js";
+import { ApiError, errorName } from "./errors.js";
 import type { ServiceState } from "./state.js";
 
 const expected = [
@@ -26,24 +26,38 @@ type Case = {
   expectedText: string;
 };
 
+/** The messages written here name cases and fields only; any other can quote the fixture. */
+function reason(error: unknown) {
+  if (error instanceof ApiError) return error.code;
+  return error instanceof assert.AssertionError && !error.generatedMessage
+    ? error.message
+    : errorName(error);
+}
+
 function fixture(value: unknown): {
   issuer: string;
   accountId: bigint;
   cases: Case[];
 } {
-  assert.ok(value && typeof value === "object" && !Array.isArray(value));
+  assert.ok(
+    value && typeof value === "object" && !Array.isArray(value),
+    "the fixture must be a JSON object",
+  );
   const data = value as Record<string, unknown>;
   const issuer = data.issuer;
-  assert.ok(typeof issuer === "string" && issuer.startsWith("https://"));
-  assert.equal(
-    new URL(issuer).origin,
-    issuer,
+  assert.ok(
+    typeof issuer === "string" &&
+      issuer.startsWith("https://") &&
+      URL.canParse(issuer) &&
+      new URL(issuer).origin === issuer,
     "use the backend's exact HTTPS issuer origin",
   );
   const accountId = data.accountId;
-  assert.ok(typeof accountId === "string");
-  assert.match(accountId, /^[1-9]\d*$/);
-  assert.ok(Array.isArray(data.cases));
+  assert.ok(
+    typeof accountId === "string" && /^[1-9]\d*$/.test(accountId),
+    "accountId must be the numeric account ID in quotes",
+  );
+  assert.ok(Array.isArray(data.cases), "cases must be a list");
   const cases = data.cases as Case[];
   assert.deepEqual(
     cases.map((item) => `${item.provider}:${item.kind}`).sort(),
@@ -93,11 +107,7 @@ async function main() {
       process.stderr.write(
         `Disconnected: ${missing.map((connection) => `${connection.provider} (${connection.status})`).join(", ")}\n`,
       );
-    assert.equal(
-      missing.length,
-      0,
-      "all seven test connections must be active",
-    );
+    assert.equal(missing.length, 0, "every test connection must be active");
     let passed = 0;
     for (const item of cases) {
       const label = `${item.provider}:${item.kind}`;
@@ -117,20 +127,23 @@ async function main() {
         assert.ok(preview, "fixture record missing from search results");
         const source = await service.fetch(accountId, preview);
         assert.equal(source.recordId, item.recordId);
-        assert.ok(source.title && source.url.startsWith("https://"));
+        assert.ok(
+          source.title && source.url.startsWith("https://"),
+          "missing title or HTTPS link",
+        );
         assert.ok(source.modifiedAt, "missing modification time");
-        assert.ok(source.content.includes(item.expectedText));
-        assert.ok(Buffer.byteLength(source.content) <= SOURCE_LIMIT);
+        assert.ok(
+          source.content.includes(item.expectedText),
+          "expected text missing from the record",
+        );
+        assert.ok(
+          Buffer.byteLength(source.content) <= SOURCE_LIMIT,
+          "record over the size limit",
+        );
         passed++;
         process.stdout.write(`${label}: passed\n`);
       } catch (error) {
-        const reason =
-          error instanceof ApiError
-            ? error.code
-            : error instanceof Error
-              ? error.name
-              : "unknown error";
-        process.stderr.write(`${label}: failed (${reason})\n`);
+        process.stderr.write(`${label}: failed (${reason(error)})\n`);
       }
     }
     assert.equal(
@@ -145,7 +158,7 @@ async function main() {
 
 main().catch((error: unknown) => {
   process.stderr.write(
-    `Live connected-source check stopped: ${error instanceof ApiError ? error.code : error instanceof Error ? error.name : "unknown error"}\n`,
+    `Live connected-source check stopped: ${reason(error)}\n`,
   );
   process.exitCode = 1;
 });
