@@ -1212,6 +1212,10 @@ function App() {
                   setPendingRemoval({ kind: "client", client });
                 }}
                 onSelectionChange={saveContextSelection}
+                onRetryFolder={() => {
+                  setPreparation(null);
+                  setPreparationRevision((value) => value + 1);
+                }}
                 sourceRefreshes={sourceRefreshes}
                 onClientChange={(updated) => {
                   setDashboard((current) =>
@@ -1383,6 +1387,7 @@ function PrepareView({
   onToggleSources,
   onRemoveClient,
   onSelectionChange,
+  onRetryFolder,
   sourceRefreshes,
   onClientChange,
   objective,
@@ -1418,6 +1423,7 @@ function PrepareView({
     clientId: string,
     excludedPaths: string[],
   ) => Promise<void>;
+  onRetryFolder: () => void;
   sourceRefreshes: SourceRefresh[];
   onClientChange: (client: ClientWorkspace) => void;
   objective: string;
@@ -1503,6 +1509,18 @@ function PrepareView({
               </Button>
             )}
           </div>
+          {/* The dashboard's copy of the client is older than the scan that just ran. */}
+          {preparation?.client?.indexStatus === "failed" && (
+            <Alert variant="warning" className="prepare-card-alert">
+              <p>
+                Savvy could not read this folder, so it has not picked up recent
+                changes. {preparation.client.indexProblem}
+              </p>
+              <Button disabled={busy || settingsBusy} onClick={onRetryFolder}>
+                Retry reading folder
+              </Button>
+            </Alert>
+          )}
           {activeClient && documentsOpen && (
             <div id="client-documents-panel" className="prepare-card-body">
               <ClientDocumentList

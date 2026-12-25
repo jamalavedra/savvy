@@ -1657,6 +1657,7 @@ fn commit_client_scan(
         .find(|client| client.id == client_id)
         .ok_or_else(|| "client was removed while its documents were being scanned".to_owned())?;
     client.index_status = readiness.index_status;
+    client.index_problem = readiness.index_problem.clone();
     let succeeded = readiness.index_status == IndexStatus::Ready;
     if succeeded {
         client.document_count = readiness.document_count;
@@ -1692,21 +1693,22 @@ impl SourceListing {
 fn list_source_scope(root: &Path, scope_id: Uuid) -> SourceListing {
     let checked_at = Some(Utc::now());
     let started = std::time::Instant::now();
-    let (index_status, documents) = match scan_folder(scope_id, root) {
+    let (index_status, index_problem, documents) = match scan_folder(scope_id, root) {
         Ok(mut report) => {
             report
                 .documents
                 .retain(|document| !is_generated_brief(&document.relative_path));
-            (IndexStatus::Ready, report.documents)
+            (IndexStatus::Ready, None, report.documents)
         }
         Err(error) => {
             log::warn!("source scan failed for {}: {error}", root.display());
-            (IndexStatus::Failed, Vec::new())
+            (IndexStatus::Failed, Some(error.explain(root)), Vec::new())
         }
     };
     SourceListing {
         readiness: SourceReadiness {
             index_status,
+            index_problem,
             document_count: documents.len(),
             checked_at,
         },
@@ -1735,6 +1737,9 @@ fn read_source_scope(
         (
             SourceReadiness {
                 index_status: IndexStatus::Failed,
+                index_problem: Some(
+                    "The folder has too much text or takes too long to read.".into(),
+                ),
                 document_count: 0,
                 checked_at: listing.readiness.checked_at,
             },
@@ -1757,7 +1762,9 @@ fn read_source_scope(
             Ok(sections) => sections,
             Err(error) => {
                 log::warn!("source extraction failed for {}: {error}", path.display());
-                return failed();
+                let (mut readiness, chunks) = failed();
+                readiness.index_problem = Some(error.explain(&document.relative_path));
+                return (readiness, chunks);
             }
         };
         for section in sections {
@@ -2128,7 +2135,10 @@ async fn add_client_folder(
 
     let (readiness, chunks) = scan_source_scope(&canonical, ContextSourceKind::Client, client.id);
     if readiness.index_status != IndexStatus::Ready {
-        return Err("selected client folder could not be indexed".into());
+        let problem = readiness.index_problem.unwrap_or_default();
+        return Err(format!(
+            "The selected client folder could not be indexed. {problem}"
+        ));
     }
     client.index_status = readiness.index_status;
     client.document_count = readiness.document_count;
@@ -2151,8 +2161,8 @@ async fn list_client_documents(
 ) -> Result<Vec<savvy_domain::ClientDocument>, String> {
     let client = find_client(&state, &client_id)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let report =
-            scan_folder(client.id, &client.folder_path).map_err(|error| error.to_string())?;
+        let report = scan_folder(client.id, &client.folder_path)
+            .map_err(|error| error.explain(&client.folder_path))?;
         let excluded = client.excluded_paths.iter().collect::<HashSet<_>>();
         let mut documents = report
             .documents
@@ -2387,7 +2397,10 @@ fn reindex_client(
     let (readiness, chunks) =
         read_source_scope(root, ContextSourceKind::Client, client_id, listing);
     if readiness.index_status != IndexStatus::Ready {
-        return Err("client folder could not be indexed after source refresh".into());
+        let problem = readiness.index_problem.unwrap_or_default();
+        return Err(format!(
+            "The client folder could not be indexed after source refresh. {problem}"
+        ));
     }
     commit_read_documents(state, client_id, documents, &readiness, &chunks)
 }
@@ -2500,11 +2513,15 @@ fn save_connected_source(
         let (readiness, chunks) =
             scan_source_scope(&client.folder_path, ContextSourceKind::Client, client.id);
         if readiness.index_status != IndexStatus::Ready {
-            return Err("client folder could not be indexed after source import".to_owned());
+            let problem = readiness.index_problem.unwrap_or_default();
+            return Err(format!(
+                "The client folder could not be indexed after source import. {problem}"
+            ));
         }
         client.document_count = readiness.document_count;
         client.last_indexed_at = readiness.checked_at;
         client.index_status = readiness.index_status;
+        client.index_problem = readiness.index_problem;
         storage
             .save_client_source_scope(&client, &chunks)
             .map_err(|error| error.to_string())?;
@@ -3107,7 +3124,12 @@ fn collect_brief_evidence_for_job(
         job.check()?;
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let report = scan_folder(client_id, root).map_err(|error| error.to_string())?;
+    // A brief can read two folders, so say which one the problem is in.
+    let unreadable = |problem: String| {
+        let folder = root.file_name().unwrap_or_default().to_string_lossy();
+        format!("The folder {folder} could not be read. {problem}")
+    };
+    let report = scan_folder(client_id, root).map_err(|error| unreadable(error.explain(root)))?;
     let excluded = excluded_paths.iter().collect::<HashSet<_>>();
     let is_skipped =
         |path: &Path| is_generated_brief(path) || excluded.contains(&path.to_path_buf());
@@ -3136,7 +3158,7 @@ fn collect_brief_evidence_for_job(
             document.kind,
             Some(&document.content_hash),
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| unreadable(error.explain(&document.relative_path)))?;
         let mut document_chars = 0;
         for section in sections {
             if let Some(job) = job {
@@ -3939,7 +3961,8 @@ fn current_guideline_sources(root: Option<&Path>) -> Result<Vec<SourceReference>
     let root = root.canonicalize().map_err(|_| "The guidance folder is unavailable. Choose an accessible folder or remove it in settings.".to_owned())?;
     let (readiness, chunks) = scan_source_scope(&root, ContextSourceKind::Guideline, Uuid::nil());
     if readiness.index_status != IndexStatus::Ready {
-        return Err("The guidance folder could not be read. Fix its documents or remove it in settings before starting.".into());
+        let problem = readiness.index_problem.unwrap_or_default();
+        return Err(format!("The guidance folder could not be read. {problem} Fix this or remove the folder in settings before starting."));
     }
     Ok(chunks.into_iter().map(|chunk| chunk.source).collect())
 }
@@ -9387,6 +9410,25 @@ mod tests {
             self.storage().save_client(&client).unwrap();
         }
 
+        /// Adds an empty file, which stops every scan of the folder.
+        fn add_unreadable_file(&self) {
+            fs::create_dir(self.client.folder_path.join("Notes")).unwrap();
+            fs::write(self.unreadable_file(), "").unwrap();
+        }
+
+        fn unreadable_file(&self) -> PathBuf {
+            self.client.folder_path.join("Notes").join("empty.txt")
+        }
+
+        /// A message has to name the file and the reason, but not where the folder is.
+        fn assert_names_unreadable_file(&self, message: &str) {
+            let file = Path::new("Notes").join("empty.txt");
+            let problem = format!("{} has no readable text", file.display());
+            assert!(message.contains(&problem), "{message}");
+            let location = self.root.file_name().unwrap().to_str().unwrap();
+            assert!(!message.contains(location), "{message}");
+        }
+
         fn refresh(
             &self,
             fetch: impl Fn(&SourceRecord) -> Result<FetchedSource, String> + Sync,
@@ -9550,6 +9592,90 @@ mod tests {
     }
 
     #[test]
+    fn adding_a_folder_names_the_file_it_cannot_read() {
+        let scanned = ScannedClient::new();
+        scanned.add_unreadable_file();
+        let state = scanned.app.state::<AppState>();
+        let folder = scanned.client.folder_path.canonicalize().unwrap();
+        state.granted_paths.lock().unwrap().insert(folder.clone());
+        let added = add_client_folder(folder.to_string_lossy().into_owned(), state.clone());
+        let error = tauri::async_runtime::block_on(added).unwrap_err();
+        assert!(error.contains("could not be indexed"), "{error}");
+        scanned.assert_names_unreadable_file(&error);
+        scanned.remove();
+    }
+
+    #[test]
+    fn opening_a_client_names_the_file_it_cannot_read_until_it_is_gone() {
+        let scanned = ScannedClient::new();
+        scanned.add_unreadable_file();
+        scanned.assert_names_unreadable_file(&scanned.scan().index_problem.unwrap());
+        fs::remove_file(scanned.unreadable_file()).unwrap();
+        assert_eq!(scanned.scan().index_problem, None);
+        scanned.remove();
+    }
+
+    #[test]
+    fn importing_a_record_names_the_file_it_cannot_read() {
+        let scanned = ScannedClient::new();
+        scanned.add_unreadable_file();
+        scanned.scan();
+        let record = SourceRecord {
+            provider: "notion".into(),
+            kind: "page".into(),
+            account_id: "account-1".into(),
+            record_id: "1".into(),
+        };
+        let import = || {
+            let mut storage = scanned.storage();
+            let client = storage.list_clients().unwrap().remove(0);
+            let record = page(&record, "Two-week pilot");
+            save_connected_source(&mut storage, client, "savvy-source.md".into(), record)
+        };
+        let error = import().unwrap_err();
+        assert!(error.contains("could not be indexed"), "{error}");
+        scanned.assert_names_unreadable_file(&error);
+        fs::remove_file(scanned.unreadable_file()).unwrap();
+        // An import scans the folder too, so it also clears the problem of an earlier scan.
+        assert_eq!(import().unwrap().index_problem, None);
+        scanned.remove();
+    }
+
+    #[test]
+    fn refreshing_records_names_the_file_it_cannot_read() {
+        let scanned = ScannedClient::new();
+        scanned.connect(1);
+        scanned.add_unreadable_file();
+        let refreshed = scanned.refresh(|record| Ok(page(record, "Changed")));
+        let error = refreshed.err().unwrap();
+        assert!(error.contains("could not be indexed"), "{error}");
+        scanned.assert_names_unreadable_file(&error);
+        scanned.remove();
+    }
+
+    #[test]
+    fn starting_with_guidance_names_the_file_it_cannot_read() {
+        let scanned = ScannedClient::new();
+        scanned.add_unreadable_file();
+        let error = current_guideline_sources(Some(&scanned.client.folder_path)).unwrap_err();
+        assert!(error.starts_with("The guidance folder"), "{error}");
+        scanned.assert_names_unreadable_file(&error);
+        scanned.remove();
+    }
+
+    #[test]
+    fn preparing_a_brief_names_the_folder_and_the_file_it_cannot_read() {
+        let scanned = ScannedClient::new();
+        scanned.add_unreadable_file();
+        let folder = &scanned.client.folder_path;
+        let evidence = collect_brief_evidence(folder, scanned.client.id, 10_000, &[]);
+        let error = evidence.err().unwrap();
+        assert!(error.starts_with("The folder client "), "{error}");
+        scanned.assert_names_unreadable_file(&error);
+        scanned.remove();
+    }
+
+    #[test]
     fn client_documents_are_read_again_only_after_a_change() {
         let scanned = ScannedClient::new();
         let file = |name: &str| scanned.client.folder_path.join(name);
@@ -9615,6 +9741,9 @@ mod tests {
         assert_eq!(scanned.scan().index_status, IndexStatus::Ready);
         fs::remove_dir(folder).unwrap();
         assert_eq!(scanned.scan().index_status, IndexStatus::Failed);
+        let listed = list_client_documents(scanned.client.id.to_string(), scanned.app.state());
+        let error = tauri::async_runtime::block_on(listed).unwrap_err();
+        assert_eq!(error, "The folder is missing or cannot be opened.");
         scanned.remove();
     }
 
@@ -9894,6 +10023,10 @@ mod tests {
         let missing = std::env::temp_dir().join(format!("savvy-missing-{}", Uuid::new_v4()));
         let readiness = scan_readiness(&missing, Uuid::nil());
         assert_eq!(readiness.index_status, IndexStatus::Failed);
+        assert_eq!(
+            readiness.index_problem.as_deref(),
+            Some("The folder is missing or cannot be opened.")
+        );
         assert_eq!(readiness.document_count, 0);
         assert!(readiness.checked_at.is_some());
         let folder = std::env::temp_dir().join(format!("savvy-partial-{}", Uuid::new_v4()));
