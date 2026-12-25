@@ -20,6 +20,11 @@ pnpm deploy:check
 Wrangler serves `out/` as Worker static assets. `worker.js` redirects
 `savvycopilot.com` to `www.savvycopilot.com` with a 308 and serves everything else
 from the assets.
+
+On every page it also adds a `Link` header that names the page's own styles and fonts,
+so a browser can ask for them before it reads the page. Keep Cloudflare's Early Hints
+setting off: it caches that header and could name files that a later deploy removed.
+
 The CLI version is pinned in the scripts and downloaded by pnpm when needed.
 
 ```sh

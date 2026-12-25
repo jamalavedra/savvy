@@ -163,6 +163,40 @@ test("worker caches hashed files for good but never an error or a page", async (
   }
 });
 
+test("worker names exactly the styles and fonts each page uses in a Link header", async () => {
+  const send = async (body, type = "text/html; charset=utf-8", status = 200) => {
+    const asset = new Response(body, { status, headers: { "content-type": type } });
+    return worker.fetch(new Request(`${SITE_URL}/`), { ASSETS: { fetch: () => asset } });
+  };
+  const pages = (await readdir("out", { recursive: true })).filter((file) =>
+    file.endsWith(".html"),
+  );
+  assert.ok(pages.length > 0);
+  for (const file of pages) {
+    const page = await readFile(`out/${file}`);
+    const expected = page
+      .toString()
+      .match(/<link\b[^>]*>/g)
+      .filter((tag) => /rel="stylesheet"|as="font"/.test(tag))
+      .map((tag) => {
+        const kind = tag.includes('as="font"') ? "as=font; crossorigin" : "as=style";
+        return `<${/href="([^"]+)"/.exec(tag)[1]}>; rel=preload; ${kind}`;
+      });
+    assert.ok(expected.length > 0, file);
+    const response = await send(page);
+    assert.deepEqual(response.headers.get("link")?.split(", ").sort(), expected.sort(), file);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), page, file);
+  }
+  const page = '<link rel="stylesheet" href="/a.css"/>';
+  for (const response of [
+    await send("<p>No styles or fonts</p>"),
+    await send(page, "text/plain"),
+    await send(null, "text/html", 304),
+  ]) {
+    assert.equal(response.headers.get("link"), null);
+  }
+});
+
 test("no page preloads more than the site's own fonts, and the tab icon stays small", async () => {
   for (const page of [
     "index.html",
