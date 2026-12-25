@@ -1554,12 +1554,6 @@ async fn get_preparation_snapshot(
     let client_id = client_id
         .map(|id| Uuid::parse_str(&id).map_err(|error| error.to_string()))
         .transpose()?;
-    let guidance_folder = state
-        .settings
-        .lock()
-        .map_err(|_| "settings lock poisoned")?
-        .guidance_folder
-        .clone();
     let (client, brief) = {
         let storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
         let client = client_id
@@ -1578,20 +1572,14 @@ async fn get_preparation_snapshot(
         (client, brief)
     };
     let client_to_scan = client.clone();
-    let (guidelines, client_index) = tauri::async_runtime::spawn_blocking(move || {
-        let (guidelines, _) = scan_source_scope(
-            guidance_folder.as_deref().map(Path::new),
-            ContextSourceKind::Guideline,
-            Uuid::nil(),
-        );
-        let client_index = client_to_scan.as_ref().map(|client| {
+    let client_index = tauri::async_runtime::spawn_blocking(move || {
+        client_to_scan.as_ref().map(|client| {
             scan_source_scope(
                 Some(client.folder_path.as_path()),
                 ContextSourceKind::Client,
                 client.id,
             )
-        });
-        (guidelines, client_index)
+        })
     })
     .await
     .map_err(|error| error.to_string())?;
@@ -1611,11 +1599,7 @@ async fn get_preparation_snapshot(
             _ => None,
         }
     };
-    Ok(PreparationSnapshot {
-        guidelines,
-        client,
-        brief,
-    })
+    Ok(PreparationSnapshot { client, brief })
 }
 
 // The caller holds the same storage mutex used by removal and selection changes.
@@ -9116,6 +9100,89 @@ mod tests {
             .source_references_for_scope(ContextSourceKind::Client, client.id, 100)
             .unwrap()
             .is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preparation_scan_reads_only_the_client_folder() {
+        struct Warnings(Mutex<Vec<String>>);
+        impl log::Log for Warnings {
+            fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record<'_>) {
+                self.0.lock().unwrap().push(record.args().to_string());
+            }
+            fn flush(&self) {}
+        }
+        static WARNINGS: Warnings = Warnings(Mutex::new(Vec::new()));
+        log::set_logger(&WARNINGS).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+
+        let root = std::env::temp_dir().join(format!("savvy-client-scan-{}", Uuid::new_v4()));
+        let client = ClientWorkspace::new("Client", root.join("client"));
+        fs::create_dir_all(&client.folder_path).unwrap();
+        fs::write(client.folder_path.join("notes.md"), "Renewal terms.").unwrap();
+        // Missing on purpose: any attempt to open it leaves a warning that names it.
+        let guidance = root.join("guidance");
+        let mut storage = Storage::in_memory().unwrap();
+        storage.save_client(&client).unwrap();
+        // Older versions kept the shared guidelines as rows, which must not survive.
+        let (_, old_rows) = scan_source_scope(
+            Some(&client.folder_path),
+            ContextSourceKind::Guideline,
+            Uuid::nil(),
+        );
+        assert!(!old_rows.is_empty());
+        storage
+            .replace_source_scope(ContextSourceKind::Guideline, Uuid::nil(), &old_rows)
+            .unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(AppState {
+            storage: Mutex::new(storage),
+            live_meeting: Mutex::new(None),
+            settings: Mutex::new(AppSettings {
+                guidance_folder: Some(guidance.to_string_lossy().into_owned()),
+                ..AppSettings::default()
+            }),
+            app_gate: AppGate::new(),
+            meeting_control: Mutex::new(()),
+            settings_path: root.join("settings.json"),
+            provider_health: Mutex::new(Vec::new()),
+            granted_paths: Mutex::default(),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            codex_server: Mutex::new(None),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            claude_child: Mutex::new(None),
+        });
+        let state = app.state::<AppState>();
+
+        let snapshot = tauri::async_runtime::block_on(get_preparation_snapshot(
+            Some(client.id.to_string()),
+            state.clone(),
+        ))
+        .unwrap();
+
+        let scanned = snapshot.client.unwrap();
+        assert_eq!(scanned.index_status, IndexStatus::Ready);
+        assert_eq!(scanned.document_count, 1);
+        let storage = state.storage.lock().unwrap();
+        let rows = |kind, scope| {
+            storage
+                .source_references_for_scope(kind, scope, 10)
+                .unwrap()
+        };
+        assert_eq!(rows(ContextSourceKind::Client, client.id).len(), 1);
+        assert!(rows(ContextSourceKind::Guideline, Uuid::nil()).is_empty());
+        let guidance_opened = || {
+            let path = guidance.to_string_lossy();
+            let warnings = WARNINGS.0.lock().unwrap();
+            warnings.iter().any(|warning| warning.contains(&*path))
+        };
+        assert!(!guidance_opened());
+        // Scanning the folder directly proves that the check above would have noticed.
+        scan_source_scope(Some(&guidance), ContextSourceKind::Guideline, Uuid::nil());
+        assert!(guidance_opened());
         fs::remove_dir_all(root).unwrap();
     }
 

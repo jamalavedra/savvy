@@ -232,7 +232,6 @@ pub struct SourceReadiness {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparationSnapshot {
-    pub guidelines: SourceReadiness,
     pub client: Option<ClientWorkspace>,
     pub brief: Option<NegotiationBrief>,
 }

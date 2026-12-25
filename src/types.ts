@@ -86,14 +86,7 @@ export type NegotiationBrief = {
   approvedAt: string | null;
 };
 
-export type SourceReadiness = {
-  indexStatus: IndexStatus;
-  documentCount: number;
-  checkedAt: string | null;
-};
-
 export type PreparationSnapshot = {
-  guidelines: SourceReadiness;
   client: ClientWorkspace | null;
   brief: NegotiationBrief | null;
 };

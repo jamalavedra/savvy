@@ -1044,6 +1044,19 @@ describe("App", () => {
     view.unmount();
   });
 
+  it.each([false, true])(
+    "scans documents at launch from the main window only, overlay=%s",
+    async (overlay) => {
+      await stubTauri();
+      if (overlay) window.history.replaceState({}, "", "/?overlay=1");
+      await act(async () => {
+        render(<App />);
+      });
+      expect(screen.queryByLabelText("Loading")).not.toBeInTheDocument();
+      expect(api.getPreparationSnapshot).toHaveBeenCalledTimes(overlay ? 0 : 1);
+    },
+  );
+
   it("clears only the recovered stream warning for the current meeting", async () => {
     const { session } = await stubTauri();
     render(<App />);
