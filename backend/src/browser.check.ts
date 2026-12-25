@@ -81,8 +81,15 @@ test(
     const server = spawn(
       process.execPath,
       ["--import", "tsx", "src/server.ts"],
-      { env, stdio: "ignore" },
+      { env, stdio: ["ignore", "pipe", "pipe"] },
     );
+    let logs = "";
+    for (const stream of [server.stdout, server.stderr])
+      stream.on("data", (chunk) => {
+        logs = (logs + chunk).slice(-16000);
+      });
+    // Waited for from the start, because the server can stop before the clean-up.
+    const stopped = new Promise((done) => server.once("exit", done));
     // Backdates the server's saved email limits. It still enforces the real ones.
     const age = (ms: number) => {
       const db = new Database(env.SAVVY_AUTH_DATABASE);
@@ -99,6 +106,7 @@ test(
           : {}),
       });
       for (let i = 0; i < 100; i++) {
+        assert.equal(server.exitCode, null, logs);
         if (
           await fetch(env.BETTER_AUTH_URL + "/configuration")
             .then((r) => r.ok)
@@ -272,6 +280,9 @@ test(
         const page = await browser.newPage({
           viewport: { width: 375, height: 812 },
           colorScheme,
+          ...(colorScheme === "dark"
+            ? { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" }
+            : {}),
         });
         await page.clock.install();
         const errors: string[] = [];
@@ -293,9 +304,31 @@ test(
           url.searchParams.set(key, value);
         if (colorScheme === "light") url.searchParams.set("prompt", "create");
         await page.goto(url.href);
+        // Canceling at Google must keep the app's request, which the rest of this uses.
+        await page.route("https://accounts.google.com/**", (route) => {
+          const { searchParams } = new URL(route.request().url());
+          const back = new URL(
+            env.BETTER_AUTH_URL + "/api/auth/callback/google",
+          );
+          back.searchParams.set("error", "access_denied");
+          back.searchParams.set("state", searchParams.get("state")!);
+          return route.fulfill({
+            status: 302,
+            headers: { location: back.href },
+          });
+        });
+        const google = page.getByRole("button", {
+          name: "Sign in with Google",
+          exact: true,
+        });
+        await google.click();
         await page
-          .getByRole("button", { name: "Sign in with Google", exact: true })
+          .getByRole("alert")
+          .filter({ hasText: "Google sign-in was not completed." })
           .waitFor();
+        await page.reload();
+        await google.waitFor();
+        assert.equal(await page.getByRole("alert").count(), 0);
         await page
           .getByLabel("Email", { exact: true })
           .fill(`browser-${colorScheme}@example.test`);
@@ -419,6 +452,12 @@ test(
         });
         const open = page.getByRole("link", { name: "Open Savvy" });
         await open.waitFor();
+        assert.match(
+          await page.locator("main").innerText(),
+          colorScheme === "dark"
+            ? /select Savvy in your Start menu\./
+            : /select Savvy in your Dock or Applications folder\./,
+        );
         const callback = new URL((await open.getAttribute("href"))!);
         assert.equal(callback.searchParams.get("state"), "browser-state");
         assert.equal(callback.searchParams.get("iss"), env.BETTER_AUTH_URL);
@@ -496,7 +535,7 @@ test(
       await browser?.close();
       await supplier?.close();
       server.kill("SIGTERM");
-      await new Promise<void>((done) => server.once("exit", () => done()));
+      await stopped;
       await new Promise<void>((done) => smtp.close(done));
       await rm(directory, { recursive: true, force: true });
     }

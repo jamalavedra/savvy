@@ -4,20 +4,21 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { WebSocket } from "ws";
 import {
+  server,
   FRAME,
   PACING_TOLERANCE_MS,
-  assertDebits,
-  connect,
-  deepgram,
-  diagnostic,
-  eventually,
-  meeting,
   probe,
-  row,
-  server,
+  deepgram,
   sql,
-  stream,
+  eventually,
+  stop,
+  meeting,
   type Meeting,
+  connect,
+  stream,
+  row,
+  diagnostic,
+  assertDebits,
 } from "./audio-fixture.ts";
 
 test("a stream delivers transcripts and settles on client close", async () => {
@@ -34,7 +35,13 @@ test("a stream delivers transcripts and settles on client close", async () => {
     is_final: true,
     speech_final: true,
     channel: {
-      alternatives: [{ transcript: "Synthetic transcript", confidence: 0.9 }],
+      alternatives: [
+        {
+          transcript: "Synthetic transcript",
+          confidence: 0.9,
+          languages: [],
+        },
+      ],
     },
   });
   const supplier = await deepgram("stats");
@@ -69,6 +76,38 @@ test("rejections before upgrade answer with the JSON error body", async () => {
     ((await unsigned.json()) as { code: string }).code,
     "sign_in_required",
   );
+});
+
+test("an unexpected failure before the upgrade is logged with its cause", async () => {
+  const m = await meeting("broken-user");
+  await sql("ALTER TABLE attempt_counters RENAME TO misplaced");
+  try {
+    const failed = await server.fetch(
+      `/v1/sessions/${m.id}/audio/microphone?leaseVersion=${m.leaseVersion}`,
+      {
+        headers: {
+          upgrade: "websocket",
+          connection: "Upgrade",
+          authorization: `Bearer ${m.token}`,
+        },
+      },
+    );
+    assert.equal(failed.status, 500);
+    assert.deepEqual(await failed.json(), {
+      code: "internal",
+      message: "audio upgrade failed",
+    });
+  } finally {
+    await sql("ALTER TABLE misplaced RENAME TO attempt_counters");
+  }
+  await eventually(
+    async () =>
+      /audio upgrade failed.*no such table: attempt_counters/.test(
+        JSON.stringify(server.getLogs()),
+      ),
+    3000,
+  );
+  await stop(m);
 });
 
 test(

@@ -9,7 +9,7 @@ import { TwoLineHeading } from "@/components/sections/primitives";
 import { DownloadButtons } from "@/components/ui/DownloadCTA";
 import { getArt } from "@/content/blog-art";
 import { formatDate, getAllPosts, getPost } from "@/lib/blog";
-import { COMPANY_NAME, REQUIREMENTS, SITE_URL } from "@/lib/constants";
+import { COMPANY_NAME, OPEN_GRAPH, REQUIREMENTS, SITE_URL } from "@/lib/constants";
 import { caveat } from "@/lib/fonts";
 
 type Params = { params: Promise<{ slug: string }> };
@@ -31,6 +31,7 @@ export async function generateMetadata({ params }: Params): Promise<Metadata> {
     description: post.description,
     alternates: { canonical: `/blog/${slug}/` },
     openGraph: {
+      ...OPEN_GRAPH,
       title: post.title,
       description: post.description,
       url,

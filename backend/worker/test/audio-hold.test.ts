@@ -5,15 +5,15 @@ import { test } from "node:test";
 import { WebSocket } from "ws";
 import {
   PACING_TOLERANCE_MS,
-  assertDebits,
-  connect,
+  probe,
   deepgram,
-  diagnostic,
   eventually,
   meeting,
-  probe,
-  row,
+  connect,
   stream,
+  row,
+  diagnostic,
+  assertDebits,
 } from "./audio-fixture.ts";
 
 test(

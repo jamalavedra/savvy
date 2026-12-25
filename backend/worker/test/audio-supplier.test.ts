@@ -2,16 +2,16 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { test } from "node:test";
 import {
-  MAX_QUEUED_AUDIO,
-  connect,
-  deepgram,
-  diagnostic,
-  eventually,
-  meeting,
-  row,
   server,
+  MAX_QUEUED_AUDIO,
+  deepgram,
+  eventually,
   stop,
+  meeting,
+  connect,
   stream,
+  row,
+  diagnostic,
 } from "./audio-fixture.ts";
 import { ADMIN_TOKEN } from "./seal.ts";
 
@@ -93,7 +93,8 @@ test(
     const started = performance.now();
     const { ws, messages } = connect(m);
     await once(ws, "open");
-    await once(ws, "close");
+    // The app sends audio as soon as its own socket opens.
+    await stream(ws, 15_000);
     const elapsed = performance.now() - started;
     assert.ok(elapsed >= 10_000 && elapsed < 12_000, String(elapsed));
     assert.deepEqual(
@@ -103,7 +104,22 @@ test(
     const failed = await diagnostic(m.id);
     assert.equal(failed.reason, "supplier_handshake_failed");
     assert.equal(failed.supplierFailure, true);
+    assert.equal(failed.supplierStatus, null);
+    assert.equal((await row(m.id)).state, "active");
     await deepgram("reset");
     await stop(m);
   },
 );
+
+test("a supplier that refuses the connection is logged with its status", async () => {
+  await deepgram("reset");
+  await deepgram("refuse");
+  const m = await meeting("refused-user");
+  const { ws } = connect(m);
+  await once(ws, "close");
+  const refused = await diagnostic(m.id);
+  assert.equal(refused.reason, "supplier_handshake_failed");
+  assert.equal(refused.supplierStatus, 402);
+  await deepgram("reset");
+  await stop(m);
+});

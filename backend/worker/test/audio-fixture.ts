@@ -31,6 +31,7 @@ type Row = Record<string, unknown>;
 interface Diagnostic {
   reason: string;
   supplierFailure: boolean;
+  supplierStatus: number | null;
   clientCloseCode: number | null;
   upstreamBufferedBytes: number | null;
   upstreamWriteFailure: string | null;

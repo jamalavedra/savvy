@@ -555,18 +555,20 @@ struct RecommendationWork {
     running: bool,
     active: Option<GenerationToken>,
     latest: Option<(PendingGeneration, String)>,
+    /// Wakes the worker when `latest` changes.
+    queued: std::sync::Arc<tokio::sync::Notify>,
     cancellation: Option<tauri::async_runtime::JoinHandle<()>>,
     managed_not_before: Option<tokio::time::Instant>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 impl RecommendationWork {
+    /// Only a managed background scan waits out the gap after the last answer. Someone is
+    /// waiting on every other request.
     fn next_start(&self, earliest: tokio::time::Instant) -> tokio::time::Instant {
-        if self
-            .latest
-            .as_ref()
-            .is_some_and(|(_, provider)| provider == "managed")
-        {
+        if self.latest.as_ref().is_some_and(|(pending, provider)| {
+            provider == "managed" && pending.request.trigger == Trigger::Opportunity
+        }) {
             earliest.max(self.managed_not_before.unwrap_or(earliest))
         } else {
             earliest
@@ -575,6 +577,7 @@ impl RecommendationWork {
 
     fn enqueue(&mut self, pending: PendingGeneration, provider: String) -> bool {
         self.latest = Some((pending, provider));
+        self.queued.notify_one();
         let start_worker = !self.running;
         self.running = true;
         start_worker
@@ -6201,6 +6204,22 @@ fn prepare_providers(app: &AppHandle, state: &AppState, session_id: Uuid) {
     });
 }
 
+/// Waits until the queued request may be sent. Each arrival restarts the wait, because a
+/// question can go sooner than the scan it replaced.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+async fn wait_for_start(work: &Mutex<RecommendationWork>, earliest: tokio::time::Instant) {
+    loop {
+        let (start, queued) = {
+            let work = work.lock().unwrap_or_else(|error| error.into_inner());
+            (work.next_start(earliest), work.queued.clone())
+        };
+        tokio::select! {
+            () = tokio::time::sleep_until(start) => return,
+            () = queued.notified() => {}
+        }
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn spawn_provider_enhancement(app: AppHandle, pending: PendingGeneration, provider: String) {
     {
@@ -6227,11 +6246,7 @@ fn spawn_provider_enhancement(app: AppHandle, pending: PendingGeneration, provid
         let mut next_start = tokio::time::Instant::now();
         loop {
             // Coalesce bursts during the gap instead of allocating a task per turn.
-            next_start = RECOMMENDATION_WORK
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .next_start(next_start);
-            tokio::time::sleep_until(next_start).await;
+            wait_for_start(&RECOMMENDATION_WORK, next_start).await;
             let next = {
                 let mut work = RECOMMENDATION_WORK
                     .lock()
@@ -6258,7 +6273,8 @@ fn spawn_provider_enhancement(app: AppHandle, pending: PendingGeneration, provid
                     .unwrap_or_else(|error| error.into_inner());
                 work.active = None;
                 if managed {
-                    // The service requires five seconds between advice requests; retain the gap across worker restarts.
+                    // The service refuses a scan within five seconds of the last request.
+                    // Retain the gap across worker restarts.
                     work.managed_not_before =
                         Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
                 }
@@ -8422,11 +8438,60 @@ mod tests {
             work.next_start(managed_deadline + std::time::Duration::from_secs(1)),
             managed_deadline + std::time::Duration::from_secs(1)
         );
+        for trigger in [Trigger::Question, Trigger::Risk, Trigger::Manual] {
+            let mut asked = pending(10_002);
+            asked.request.trigger = trigger;
+            assert!(!work.enqueue(asked, "managed".into()));
+            assert_eq!(work.next_start(now), now, "{trigger:?}");
+        }
         work.next();
         assert!(work.next().is_none());
         assert!(work.enqueue(pending(10_001), "codex".into()));
         assert_eq!(work.next_start(now), now);
         assert_eq!(work.next().unwrap().0.token.generation_id, 10_001);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[tokio::test(start_paused = true)]
+    async fn question_does_not_sit_out_the_gap_of_the_scan_it_replaces() {
+        let pending = |trigger| {
+            let mut request = synthetic_opportunity_request(&["What is the price?"]);
+            request.trigger = trigger;
+            PendingGeneration {
+                token: GenerationToken {
+                    session_id: request.session_id,
+                    generation_id: 1,
+                    transcript_revision: 1,
+                },
+                recommendation_id: Uuid::new_v4(),
+                request,
+                local: None,
+            }
+        };
+        // The scan may start after 5 s. Any request still waits for 1 s after the last one.
+        for (asked_ms, sent_ms) in [(500, 1_000), (2_000, 2_000)] {
+            let start = tokio::time::Instant::now();
+            let at = |ms| start + std::time::Duration::from_millis(ms);
+            let work = Mutex::new(RecommendationWork {
+                managed_not_before: Some(at(5_000)),
+                ..RecommendationWork::default()
+            });
+            let enqueue = |trigger| {
+                work.lock()
+                    .unwrap()
+                    .enqueue(pending(trigger), "managed".into())
+            };
+            enqueue(Trigger::Opportunity);
+            tokio::join!(wait_for_start(&work, at(1_000)), async {
+                tokio::time::sleep_until(at(asked_ms)).await;
+                enqueue(Trigger::Question);
+            });
+            assert_eq!(
+                tokio::time::Instant::now(),
+                at(sent_ms),
+                "asked at {asked_ms} ms"
+            );
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
