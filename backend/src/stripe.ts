@@ -27,6 +27,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
 const DAY_MS = 86_400_000n;
 const SWEEP_OVERLAP_MS = 3_600_000n;
+const EVENT_RETENTION_MS = 30n * DAY_MS;
 // Webhooks, the event sweep and an account's own reads report changes first.
 // These re-reads only catch what all three missed.
 export const RECHECK_MS = 3_600_000n;
@@ -64,6 +65,13 @@ export function stripeBilling(state: ServiceState) {
   if (!state.config.billing)
     throw new Error("Stripe billing is not configured");
   return state.config.billing;
+}
+
+/** Stripe's definite answer that it has no such object, which an outage never gives. */
+class MissingObject extends ApiError {
+  constructor(readonly path: string) {
+    super("provider_unavailable", "billing lookup failed");
+  }
 }
 
 async function request(
@@ -105,7 +113,7 @@ async function request(
     } catch {
       throw new ApiError("provider_unavailable", "billing service unavailable");
     }
-    if (!form && !response.ok) {
+    if (!form && !response.ok && response.status !== 404) {
       await response.body?.cancel();
       throw new ApiError("provider_unavailable", "billing lookup failed");
     }
@@ -124,6 +132,10 @@ async function request(
     }
     checkDeadline();
     if (response.ok) return value;
+    if (!form)
+      throw stripeObject(value.error).code === "resource_missing"
+        ? new MissingObject(path)
+        : new ApiError("provider_unavailable", "billing lookup failed");
     // Only these explicit rejections establish that creation did not happen.
     if (
       [400, 401, 402, 403, 404, 422].includes(response.status) &&
@@ -548,6 +560,41 @@ function eventObjectId(event: StripeObject, kind: string) {
     : "";
 }
 
+function eventObjectPath(kind: string, objectId: string) {
+  return !objectId
+    ? ""
+    : kind.startsWith("checkout.session.")
+      ? `checkout/sessions/${objectId}?expand[]=line_items`
+      : kind.startsWith("invoice.")
+        ? `invoices/${objectId}`
+        : kind.startsWith("customer.subscription.")
+          ? `subscriptions/${objectId}`
+          : kind === "charge.refunded"
+            ? `charges/${objectId}`
+            : kind.startsWith("charge.dispute.")
+              ? `disputes/${objectId}`
+              : "";
+}
+
+/**
+ * Whether a bank holds or took back the money of a disputed charge. A dispute that
+ * is won and a bank inquiry that closes clear only themselves, not another dispute.
+ */
+async function chargeDisputed(state: ServiceState, dispute: StripeObject) {
+  const holdsMoney = (value: unknown) =>
+    !["won", "warning_closed"].includes(String(field(value, "status")));
+  if (holdsMoney(dispute)) return true;
+  const { data } = await get(
+    state,
+    `disputes?charge=${stripeId(dispute.charge)}&limit=100`,
+  );
+  if (!Array.isArray(data))
+    throw new ApiError("provider_unavailable", "invalid dispute list");
+  return data.some(
+    (other) => field(other, "id") !== dispute.id && holdsMoney(other),
+  );
+}
+
 async function fetchEventObject(
   state: ServiceState,
   path: string,
@@ -555,7 +602,7 @@ async function fetchEventObject(
 ) {
   let object = await get(state, path);
   if (kind.startsWith("charge.dispute.")) {
-    const disputed = object.status !== "won";
+    const disputed = await chargeDisputed(state, object);
     object = await get(state, `charges/${stripeId(object.charge)}`);
     object.savvy_disputed = disputed;
   }
@@ -630,19 +677,7 @@ async function processEventInner(
       "INSERT OR IGNORE INTO billing_events(stripe_event_id,event_type,status,related_ids,created_at_ms) VALUES(?,?,'pending',?,?)",
     ).run(eventId, kind, objectId, state.clock());
   }
-  const path = !objectId
-    ? ""
-    : kind.startsWith("checkout.session.")
-      ? `checkout/sessions/${objectId}?expand[]=line_items`
-      : kind.startsWith("invoice.")
-        ? `invoices/${objectId}`
-        : kind.startsWith("customer.subscription.")
-          ? `subscriptions/${objectId}`
-          : kind === "charge.refunded"
-            ? `charges/${objectId}`
-            : kind.startsWith("charge.dispute.")
-              ? `disputes/${objectId}`
-              : "";
+  const path = eventObjectPath(kind, objectId);
   if (!path) {
     if (record) settleEvent(db, eventId, "processed");
     return;
@@ -988,7 +1023,7 @@ function reconciliationEvent(
   };
 }
 
-function logRetry(phase: string, error: unknown) {
+export function logRetry(phase: string, error: unknown) {
   console.warn(
     `billing ${phase} requires retry code=${error instanceof ApiError ? error.code : "internal"}`,
   );
@@ -1015,10 +1050,61 @@ export async function reconcile(state: ServiceState) {
   }
 }
 
+/**
+ * Processes an event Stripe itself returned. One whose object Stripe has dropped,
+ * like a deleted draft invoice, has nothing left to apply. A webhook cannot end an
+ * event this way: with another account's key, every object looks dropped.
+ */
+async function sweepEvent(
+  state: ServiceState,
+  event: StripeObject,
+  phase: string,
+) {
+  try {
+    await processEvent(state, event);
+  } catch (error) {
+    const kind = String(event.type);
+    if (
+      error instanceof MissingObject &&
+      error.path === eventObjectPath(kind, eventObjectId(event, kind))
+    )
+      settleEvent(state.db, stripeId(event.id), "ignored");
+    else logRetry(phase, error);
+  }
+}
+
+interface PendingEvent {
+  stripe_event_id: string;
+  event_type: string;
+  related_ids: string | null;
+  created_at_ms: bigint;
+}
+
+/** Reads a pending event again, or rebuilds it once Stripe has dropped it for its age. */
+async function pendingEvent(
+  state: ServiceState,
+  row: PendingEvent,
+): Promise<StripeObject> {
+  try {
+    return await get(state, `events/${stripeId(row.stripe_event_id)}`);
+  } catch (error) {
+    if (
+      !(error instanceof MissingObject) ||
+      state.clock() - row.created_at_ms < EVENT_RETENTION_MS
+    )
+      throw error;
+    return {
+      id: row.stripe_event_id,
+      type: row.event_type,
+      data: { object: { id: row.related_ids } },
+    };
+  }
+}
+
 async function reconcilePending(state: ServiceState) {
   const rows = state.db
-    .prepare<[], { stripe_event_id: string }>(
-      "SELECT stripe_event_id FROM billing_events WHERE status='pending' ORDER BY checked_at_ms,id LIMIT 100",
+    .prepare<[], PendingEvent>(
+      "SELECT stripe_event_id,event_type,related_ids,created_at_ms FROM billing_events WHERE status='pending' ORDER BY checked_at_ms,id LIMIT 100",
     )
     .all();
   for (const row of rows) {
@@ -1028,14 +1114,14 @@ async function reconcilePending(state: ServiceState) {
         "UPDATE billing_events SET checked_at_ms=? WHERE stripe_event_id=?",
       )
       .run(state.clock(), row.stripe_event_id);
+    let event: StripeObject;
     try {
-      await processEvent(
-        state,
-        await get(state, `events/${stripeId(row.stripe_event_id)}`),
-      );
+      event = await pendingEvent(state, row);
     } catch (error) {
       logRetry("pending event", error);
+      continue;
     }
+    await sweepEvent(state, event, "pending event");
   }
 }
 
@@ -1141,11 +1227,7 @@ async function recordEvents(state: ServiceState, page: unknown[]) {
     // A known event is settled or left to reconcilePending. Trying it again here
     // would let a page of failing lookups use up every sweep.
     if (rejected || changes === 0) continue;
-    try {
-      await processEvent(state, event);
-    } catch (error) {
-      logRetry("event", error);
-    }
+    await sweepEvent(state, event, "event");
   }
   return last;
 }
