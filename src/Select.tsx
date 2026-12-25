@@ -46,6 +46,7 @@ export function Select({
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
+  const refocus = useRef(false);
   const listId = useId();
   const valueId = useId();
   const selected = options.find((option) => option.value === selectedValue);
@@ -111,6 +112,16 @@ export function Select({
         ));
     target?.focus();
   }, [open, disabled, searchable]);
+  // Browsers take focus from a control that becomes disabled, as this one does
+  // while a choice is saved. Take it back unless it has moved elsewhere.
+  useLayoutEffect(() => {
+    if (disabled) {
+      refocus.current = document.activeElement === trigger.current;
+    } else if (refocus.current) {
+      refocus.current = false;
+      if (document.activeElement === document.body) trigger.current?.focus();
+    }
+  }, [disabled]);
   useEffect(() => {
     if (!open) return;
     const outside = (event: MouseEvent) => {
