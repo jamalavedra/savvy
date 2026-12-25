@@ -3,7 +3,7 @@ use savvy_domain::{
     ClientWorkspace, ContextSourceKind, EntityId, IndexedSourceChunk, MeetingSession,
     NegotiationBrief, Recommendation, SourceReference, TranscriptTurn,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -19,6 +19,9 @@ pub enum StorageError {
 
 pub struct Storage {
     connection: Connection,
+    // In memory only: an update may extract text differently, so rows written before this
+    // launch never count as current.
+    indexed_documents: HashMap<EntityId, Vec<EntityId>>,
 }
 
 impl Storage {
@@ -29,14 +32,18 @@ impl Storage {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         }
-        let storage = Self { connection };
-        storage.migrate()?;
-        Ok(storage)
+        Self::new(connection)
     }
 
     pub fn in_memory() -> Result<Self, StorageError> {
-        let connection = Connection::open_in_memory()?;
-        let storage = Self { connection };
+        Self::new(Connection::open_in_memory()?)
+    }
+
+    fn new(connection: Connection) -> Result<Self, StorageError> {
+        let storage = Self {
+            connection,
+            indexed_documents: HashMap::new(),
+        };
         storage.migrate()?;
         Ok(storage)
     }
@@ -108,7 +115,8 @@ impl Storage {
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
-    pub fn delete_client(&self, client_id: EntityId) -> Result<bool, StorageError> {
+    pub fn delete_client(&mut self, client_id: EntityId) -> Result<bool, StorageError> {
+        self.indexed_documents.remove(&client_id);
         let client_id = client_id.to_string();
         let transaction = self.connection.unchecked_transaction()?;
         transaction.execute(
@@ -355,6 +363,7 @@ impl Storage {
         scope_id: EntityId,
         chunks: &[IndexedSourceChunk],
     ) -> Result<(), StorageError> {
+        self.indexed_documents.remove(&scope_id);
         let transaction = self.connection.transaction()?;
         replace_source_scope_rows(&transaction, kind, scope_id, chunks)?;
         transaction.commit()?;
@@ -366,11 +375,28 @@ impl Storage {
         client: &ClientWorkspace,
         chunks: &[IndexedSourceChunk],
     ) -> Result<(), StorageError> {
+        self.indexed_documents.remove(&client.id);
         let transaction = self.connection.transaction()?;
         replace_source_scope_rows(&transaction, ContextSourceKind::Client, client.id, chunks)?;
         save_client_row(&transaction, client)?;
         transaction.commit()?;
         Ok(())
+    }
+
+    /// The documents a client's rows were extracted from, if that is known.
+    ///
+    /// Only [`Self::set_indexed_documents`] records them, and every change to the rows
+    /// forgets them, so a match means that extracting them again would write the same rows.
+    pub fn indexed_documents(&self, client_id: EntityId) -> Option<&[EntityId]> {
+        self.indexed_documents.get(&client_id).map(Vec::as_slice)
+    }
+
+    /// Records the documents behind the rows just saved, or forgets them after a failed scan.
+    pub fn set_indexed_documents(&mut self, client_id: EntityId, documents: Option<Vec<EntityId>>) {
+        self.indexed_documents.remove(&client_id);
+        if let Some(documents) = documents {
+            self.indexed_documents.insert(client_id, documents);
+        }
     }
 
     pub fn source_scope_revision(
@@ -559,6 +585,39 @@ mod tests {
     use std::path::PathBuf;
     use uuid::Uuid;
 
+    #[test]
+    fn every_change_to_a_clients_rows_forgets_the_documents_behind_them() {
+        let mut storage = Storage::in_memory().expect("storage");
+        let client = ClientWorkspace::new("Acme", PathBuf::from("/tmp/acme"));
+        let other = Uuid::new_v4();
+        let documents = [Uuid::new_v4(), Uuid::new_v4()];
+        storage.set_indexed_documents(other, Some(documents.to_vec()));
+        let changes: [fn(&mut Storage, &ClientWorkspace); 4] = [
+            |storage, client| {
+                let kind = ContextSourceKind::Client;
+                storage
+                    .replace_source_scope(kind, client.id, &[])
+                    .expect("replace rows");
+            },
+            |storage, client| {
+                storage
+                    .save_client_source_scope(client, &[])
+                    .expect("save rows");
+            },
+            |storage, client| storage.set_indexed_documents(client.id, None),
+            |storage, client| assert!(storage.delete_client(client.id).expect("delete client")),
+        ];
+        for change in changes {
+            storage.set_indexed_documents(client.id, Some(documents.to_vec()));
+            // Selecting documents saves the client alone, which leaves its rows as they are.
+            storage.save_client(&client).expect("save client");
+            assert_eq!(storage.indexed_documents(client.id), Some(&documents[..]));
+            change(&mut storage, &client);
+            assert_eq!(storage.indexed_documents(client.id), None);
+        }
+        assert_eq!(storage.indexed_documents(other), Some(&documents[..]));
+    }
+
     fn brief(client_id: Option<EntityId>, version: u32) -> NegotiationBrief {
         use chrono::Utc;
         use savvy_domain::BriefStatus;
@@ -592,7 +651,7 @@ mod tests {
 
     #[test]
     fn clients_round_trip_without_touching_source_folder() {
-        let storage = Storage::in_memory().expect("storage");
+        let mut storage = Storage::in_memory().expect("storage");
         let folder = std::env::temp_dir().join(format!("savvy-client-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&folder).expect("client folder");
         let client = ClientWorkspace::new("Acme", PathBuf::from(&folder));
@@ -609,7 +668,7 @@ mod tests {
 
     #[test]
     fn standalone_briefs_version_and_survive_client_deletion() {
-        let storage = Storage::in_memory().expect("storage");
+        let mut storage = Storage::in_memory().expect("storage");
         let client = ClientWorkspace::new("Acme", PathBuf::from("/tmp/acme"));
         storage.save_client(&client).expect("save client");
         storage.save_brief(&brief(None, 1)).expect("standalone v1");
