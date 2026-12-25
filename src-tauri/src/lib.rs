@@ -719,23 +719,40 @@ async fn get_recommendation_provider_status(
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn recommendation_provider_status() -> Vec<ProviderHealth> {
+    provider_status(provider_process::find, |binary| {
+        provider_process::command(binary)
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn provider_status(
+    find: impl Fn(&str) -> Result<PathBuf, String>,
+    command: impl Fn(&Path) -> Result<std::process::Command, String>,
+) -> Vec<ProviderHealth> {
     [
         ("codex", "Codex CLI", &["login", "status"][..]),
         ("claude", "Claude Code", &["auth", "status", "--json"][..]),
     ]
     .into_iter()
     .map(|(provider, display_name, auth_args)| {
-        let Ok(binary) = provider_process::find(provider) else {
-            return ProviderHealth {
-                provider: provider.into(),
-                available: false,
-                credential_present: false,
-                message: format!("{display_name} is not installed or not on PATH"),
-            };
+        let unavailable = |message| ProviderHealth {
+            provider: provider.into(),
+            available: false,
+            credential_present: false,
+            message,
         };
-        let version = provider_process::command(&binary)
+        let Ok(binary) = find(provider) else {
+            return unavailable(format!("{display_name} is not installed or not on PATH"));
+        };
+        let mut version = match command(&binary) {
+            Ok(command) => command,
+            // Signing in does not help a CLI that cannot start.
+            Err(error) => return unavailable(format!("{display_name} · {error}")),
+        };
+        let version = version
+            .arg("--version")
+            .output()
             .ok()
-            .and_then(|mut command| command.arg("--version").output().ok())
             .filter(|output| output.status.success())
             .and_then(|output| {
                 String::from_utf8_lossy(&output.stdout)
@@ -743,7 +760,7 @@ fn recommendation_provider_status() -> Vec<ProviderHealth> {
                     .find(|part| part.chars().next().is_some_and(char::is_numeric))
                     .map(str::to_owned)
             });
-        let auth = provider_process::command(binary)
+        let auth = command(&binary)
             .ok()
             .and_then(|mut command| command.args(auth_args).output().ok());
         let authenticated = auth.as_ref().is_some_and(|output| {
@@ -10329,6 +10346,18 @@ mod tests {
         // Someone who only has Claude does not have to change the default first.
         assert_eq!(replacement("codex", false).as_deref(), Some("claude"));
         assert_eq!(replacement("claude", true), None);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn a_cli_that_cannot_start_is_not_called_signed_out() {
+        let missing = "Node.js is required";
+        let status = provider_status(|name| Ok(name.into()), |_| Err(missing.into()));
+        assert_eq!(status.len(), 2);
+        for health in status {
+            assert!(!health.available && !health.credential_present);
+            assert!(health.message.ends_with(missing), "{}", health.message);
+        }
     }
 
     #[test]
