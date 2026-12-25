@@ -198,8 +198,12 @@ function gmailText(payload: Record<string, unknown>): string {
   return parts.map(gmailText).find(Boolean) ?? "";
 }
 
+/** About 5 MB of session handles. An evicted one costs its account one lookup. */
+const MAX_HANDLES = 1000;
+
 export class ComposioSources {
   private client: Composio;
+  private handles = new Map<string, ReturnType<Composio["sessions"]["use"]>>();
   constructor(
     private state: ServiceState,
     apiKey: string,
@@ -226,6 +230,25 @@ export class ComposioSources {
       )
       .immediate();
   }
+  /**
+   * The handle for a stored session. Calls through it send only the session ID, and
+   * Composio applies the session's toolkits and picks the connected account each time,
+   * so one lookup serves every read. A failed lookup or call drops the handle.
+   */
+  private reopen(id: string) {
+    const kept = this.handles.get(id);
+    if (kept) return kept;
+    // Reads that arrive together share this lookup. It ends before the 15 seconds the
+    // desktop waits, so a stuck one cannot also hold up the reads that follow.
+    const handle = withDeadline(10_000, (signal) =>
+      this.client.sessions.use(id, undefined, { signal }),
+    );
+    if (this.handles.size >= MAX_HANDLES)
+      this.handles.delete(this.handles.keys().next().value!);
+    this.handles.set(id, handle);
+    handle.catch(() => this.handles.delete(id));
+    return handle;
+  }
   private async session(account: bigint) {
     const user = this.user(account);
     const row = this.state.db
@@ -233,7 +256,7 @@ export class ComposioSources {
         "SELECT session_id FROM composio_sessions WHERE account_id=? AND user_id=?",
       )
       .get(account, user);
-    if (row) return this.client.sessions.use(row.session_id);
+    if (row) return this.reopen(row.session_id);
     // shortcut: Composio disables proxy reads with a tool list; use session.execute
     // once the project key can list and execute tools. Search/fetch fix the read endpoints.
     const session = await this.client.sessions.create(user, {
@@ -256,7 +279,7 @@ export class ComposioSources {
       .get(account, user);
     return !saved || saved.session_id === session.sessionId
       ? session
-      : this.client.sessions.use(saved.session_id);
+      : this.reopen(saved.session_id);
   }
   private async accounts(account: bigint, name?: Provider, activeOnly = true) {
     const items = [];
@@ -342,7 +365,10 @@ export class ComposioSources {
         await this.client.connectedAccounts.delete(item.id);
     }
     const session = await this.session(account);
-    const link = await session.authorize(name);
+    const link = await session.authorize(name).catch((error: unknown) => {
+      this.handles.delete(session.sessionId);
+      throw error;
+    });
     if (!link.redirectUrl?.startsWith("https://"))
       throw new ApiError(
         "provider_unavailable",
@@ -387,8 +413,7 @@ export class ComposioSources {
     }>,
     body?: unknown,
   ) {
-    const session = await this.session(account);
-    const result = await session.proxyExecute({
+    const request = {
       toolkit: name,
       endpoint,
       method,
@@ -409,7 +434,14 @@ export class ComposioSources {
           }
         : {}),
       ...(body ? { body } : {}),
-    });
+    };
+    const session = await this.session(account);
+    const result = await session
+      .proxyExecute(request)
+      .catch((error: unknown) => {
+        this.handles.delete(session.sessionId);
+        throw error;
+      });
     if (result.status === 429)
       throw new ApiError("rate_limited", "connected source is rate limited");
     if (result.status < 200 || result.status >= 300)
