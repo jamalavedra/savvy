@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import ConnectedSources from "./ConnectedSources";
 import * as api from "./lib/api";
@@ -370,3 +376,41 @@ it.each(["Disconnect is pressed", "the connection expires"])(
     expect(screen.queryByText(/No records found/)).not.toBeInTheDocument();
   },
 );
+
+it("removes a loading error once the list loads and keeps errors of actions until the app changes", async () => {
+  let failLate!: (reason: Error) => void;
+  const connections = vi
+    .spyOn(api, "sourceConnections")
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockReturnValueOnce(new Promise((_, reject) => (failLate = reject)))
+    .mockResolvedValue([
+      { provider: "salesforce", accountId: "account-1", connected: true },
+    ]);
+  vi.spyOn(api, "sourceSearch").mockRejectedValue(new Error("rate limited"));
+  render(
+    <ConnectedSources
+      client={(await api.getDashboard()).clients[0]}
+      disabled={false}
+      refreshes={[]}
+      onClientChange={vi.fn()}
+    />,
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent("offline");
+  fireEvent.focus(window);
+  fireEvent.focus(window);
+  const input = await screen.findByRole("textbox", { name: "Search records" });
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  // The second request was sent before the network came back and ends last.
+  await act(async () => failLate(new Error("timed out")));
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  fireEvent.change(input, { target: { value: "Acme" } });
+  fireEvent.submit(input.closest("form")!);
+  expect(await screen.findByRole("alert")).toHaveTextContent("rate limited");
+  await act(async () => fireEvent.focus(window));
+  expect(connections).toHaveBeenCalledTimes(4);
+  expect(screen.getByRole("alert")).toHaveTextContent("rate limited");
+  fireEvent.click(screen.getByRole("button", { name: "App" }));
+  fireEvent.click(screen.getByRole("option", { name: "Gmail" }));
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});

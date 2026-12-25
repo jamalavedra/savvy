@@ -43,6 +43,7 @@ export default function ConnectedSources({
   const [searching, setSearching] = useState(false);
   const [searched, setSearched] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [connectUrl, setConnectUrl] = useState("");
   const connection = connections.find((item) => item.provider === provider);
   const accountId = connection?.accountId ?? null;
@@ -53,6 +54,7 @@ export default function ConnectedSources({
     setRecords([]);
     setSearched(false);
     setCursor(null);
+    setError(null);
   }
   // Results and their next page belong to the account that was searched.
   const [resultsAccount, setResultsAccount] = useState(accountId);
@@ -62,19 +64,23 @@ export default function ConnectedSources({
   }
 
   useEffect(() => {
-    let mounted = true;
-    const reload = () =>
+    let latest = 0;
+    const reload = () => {
+      const request = ++latest;
       void sourceConnections()
         .then((items) => {
-          if (mounted) setConnections(items);
+          if (request !== latest) return;
+          setConnections(items);
+          setLoadError(null);
         })
         .catch((reason) => {
-          if (mounted) setError(String(reason));
+          if (request === latest) setLoadError(String(reason));
         });
+    };
     reload();
     window.addEventListener("focus", reload);
     return () => {
-      mounted = false;
+      latest += 1;
       window.removeEventListener("focus", reload);
     };
   }, []);
@@ -84,6 +90,7 @@ export default function ConnectedSources({
     operationPending.current = true;
     setWorking(true);
     setError(null);
+    setLoadError(null);
     try {
       await action();
     } catch (reason) {
@@ -349,7 +356,7 @@ export default function ConnectedSources({
           </ul>
         </>
       )}
-      {error && <Alert role="alert">{error}</Alert>}
+      {(error ?? loadError) && <Alert role="alert">{error ?? loadError}</Alert>}
     </section>
   );
 }
