@@ -203,7 +203,7 @@ const browserSettings: AppSettings = {
   selectedSystemOutputDevice: null,
   audioFeedbackVolume: 0.5,
   recommendationProvider: "codex",
-  codexModel: "gpt-5.6-sol",
+  codexModel: "gpt-6.2-sol",
   codexServiceTier: "default",
   claudeModel: "claude-sonnet-5",
   claudeContextWindow: "200k",

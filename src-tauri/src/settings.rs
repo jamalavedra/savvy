@@ -75,7 +75,7 @@ impl Default for AppSettings {
             selected_system_output_device: None,
             audio_feedback_volume: 0.5,
             recommendation_provider: "codex".into(),
-            codex_model: "gpt-5.6-sol".into(),
+            codex_model: "gpt-6.2-sol".into(),
             codex_service_tier: "default".into(),
             claude_model: "claude-sonnet-5".into(),
             claude_context_window: "200k".into(),
@@ -134,6 +134,12 @@ fn normalize(mut settings: AppSettings) -> AppSettings {
         settings.transcription_model = "u3-rt-pro".into();
         settings.transcription_language = "multi".into();
     }
+    // OpenAI retired these in Codex on 23 December 2026 in favor of these successors.
+    settings.codex_model = match settings.codex_model.as_str() {
+        "gpt-5.6-sol" => "gpt-6.2-sol".into(),
+        "gpt-5.6-terra" => "gpt-6.1-terra".into(),
+        _ => settings.codex_model,
+    };
     settings
 }
 

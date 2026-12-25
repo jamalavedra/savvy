@@ -236,7 +236,7 @@ describe("App", () => {
     render(<App />);
     expect(
       await screen.findByRole("button", { name: "Reasoning model" }),
-    ).toHaveTextContent("GPT-5.6 Sol");
+    ).toHaveTextContent("GPT-6.2 Sol");
   });
 
   it.each([false, true])(
@@ -2167,7 +2167,12 @@ describe("App", () => {
     ).toHaveTextContent("Deepgram");
     expect(
       screen.getAllByRole("button", { name: "Reasoning model" })[0],
-    ).toHaveTextContent("GPT-5.6 Sol");
+    ).toHaveTextContent("GPT-6.2 Sol");
+    fireEvent.click(screen.getByRole("button", { name: "Reasoning Model" }));
+    expect(
+      screen.getAllByRole("option").map((option) => option.textContent),
+    ).toEqual(["Codex default", "GPT-6.2 Sol", "GPT-6.1 Terra"]);
+    fireEvent.keyDown(document, { key: "Escape" });
     expect(
       screen.getByRole("button", { name: "Service Tier" }),
     ).toHaveTextContent("Standard");

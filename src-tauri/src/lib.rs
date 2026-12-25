@@ -1390,7 +1390,7 @@ fn validate_settings(settings: &AppSettings) -> Result<(), String> {
     if !["codex", "claude"].contains(&settings.recommendation_provider.as_str()) {
         return Err("unsupported recommendation provider".into());
     }
-    if !["default", "gpt-5.6-sol", "gpt-5.6-terra"].contains(&settings.codex_model.as_str()) {
+    if !["default", "gpt-6.2-sol", "gpt-6.1-terra"].contains(&settings.codex_model.as_str()) {
         return Err("unsupported Codex model".into());
     }
     if !["default", "priority"].contains(&settings.codex_service_tier.as_str()) {
