@@ -2400,10 +2400,8 @@ struct SourceProviderEntry {
 
 static SOURCE_PROVIDERS: std::sync::LazyLock<Vec<SourceProviderEntry>> =
     std::sync::LazyLock::new(|| {
-        serde_json::from_str(include_str!(
-            "../../backend/src/source-providers.json"
-        ))
-        .expect("valid source provider catalog")
+        serde_json::from_str(include_str!("../../backend/src/source-providers.json"))
+            .expect("valid source provider catalog")
     });
 
 fn source_filename(source: &SourceRecord) -> Result<PathBuf, String> {

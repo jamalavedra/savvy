@@ -434,8 +434,12 @@ mod tests {
     fn non_utf8_paths_are_ignored_instead_of_lossily_identified() {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
         assert!(safe_relative_path(Path::new("notes/brief.md")));
-        assert!(!safe_relative_path(Path::new(OsStr::from_bytes(b"a\xff.md"))));
-        assert!(!safe_relative_path(Path::new(OsStr::from_bytes(b".p\xff/notes.md"))));
+        assert!(!safe_relative_path(Path::new(OsStr::from_bytes(
+            b"a\xff.md"
+        ))));
+        assert!(!safe_relative_path(Path::new(OsStr::from_bytes(
+            b".p\xff/notes.md"
+        ))));
     }
 
     #[test]
