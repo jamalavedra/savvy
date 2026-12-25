@@ -2814,6 +2814,20 @@ test("a team read that fails is logged with its team and cause and fails the hea
   const line = `billing read of team ${h.org} (invoice is not an eligible organization payment) requires retry code=invalid_request`;
   assert.deepEqual(lines, [line, line]);
   assert.equal(recentErrors().billing_retries_5m - counted, 2);
+  // A ledger that does not add up is a fault of ours, so its cause is in no fixed text.
+  const faults: unknown[] = [];
+  t.mock.method(console, "error", (...parts: unknown[]) =>
+    faults.push(...parts),
+  );
+  h.objects.set("/v1/invoices/in_org", h.makeInvoice());
+  await processEvent(h.state, event("evt_paid", "invoice.paid", "in_org"));
+  h.db
+    .transaction(() => assignSeat(h.db, 1n, h.org, 1n, h.state.clock(), 1n))
+    .immediate();
+  h.db.prepare("UPDATE seat_periods SET budget_ms=1").run();
+  h.advance(6_000n);
+  await refreshOrganizationForAccount(h.state, 1n);
+  assert.match(faults.join(" "), /team \d+ .*allowance conservation failed/);
 });
 
 test("teams with nothing to read or whose reads hang do not hold back a team that is due", async (t) => {

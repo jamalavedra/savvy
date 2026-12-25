@@ -660,6 +660,7 @@ const NEEDS_READ = `((s.organization_id IS NOT NULL AND COALESCE(s.checked_at_ms
 function logTeamRetry(org: bigint, error: unknown) {
   const cause = error instanceof ApiError ? ` (${error.message})` : "";
   logRetry(`read of team ${org}${cause}`, error);
+  if (!cause) console.error(`billing read of team ${org} failed`, error);
 }
 
 /**
