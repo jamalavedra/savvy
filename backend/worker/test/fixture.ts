@@ -56,7 +56,8 @@ function value(table: string, sql: string, column: Column, k: number) {
   if (/int/i.test(column.type)) return integer(column.name, k);
   if (/date/i.test(column.type))
     return new Date(Number(BASE_MS) + k * 1000).toISOString();
-  return `Zoë 🎙️ ${table}.${column.name} #${k} — 東京`;
+  // U+2028 and U+2029 are line ends to some readers, though not in JSON.
+  return `Zoë\u2028🎙️\u2029${table}.${column.name} #${k} — 東京`;
 }
 
 function order(db: Db, tables: string[]) {

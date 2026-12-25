@@ -1,6 +1,5 @@
 import Database from "better-sqlite3";
 import { createReadStream, existsSync, realpathSync, rmSync } from "node:fs";
-import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { assertDistinctDatabases, openPrivateDatabase } from "./db.js";
 import {
@@ -199,6 +198,20 @@ export async function restoreExport(file: string, paths: Paths) {
   }
 }
 
+/**
+ * An export's lines, which end at "\n" only. JSON leaves U+2028 and U+2029 as they
+ * are inside text, and `readline` would split a row there.
+ */
+async function* exportLines(file: string) {
+  let rest = "";
+  for await (const chunk of createReadStream(file, "utf8")) {
+    const lines = (rest + chunk).split("\n");
+    rest = lines.pop()!;
+    yield* lines;
+  }
+  if (rest) yield rest;
+}
+
 async function writeExport(file: string, paths: Paths) {
   const dbs: Partial<Record<Role, Database.Database>> = {};
   let insert: Database.Statement | undefined;
@@ -211,9 +224,7 @@ async function writeExport(file: string, paths: Paths) {
       db.exec("BEGIN");
     }
     const target = dbs as Record<Role, Database.Database>;
-    for await (const text of createInterface({
-      input: createReadStream(file),
-    })) {
+    for await (const text of exportLines(file)) {
       const line = JSON.parse(text) as Line;
       if (Array.isArray(line)) insert!.run(...line.map(nodeValue));
       else if ("schema" in line)
