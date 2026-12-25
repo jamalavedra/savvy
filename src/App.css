@@ -2674,7 +2674,7 @@ button.shortcut-chip {
   transform: scale(1.05);
 }
 
-.sx:active {
+.sx:active:not(:disabled) {
   transform: scale(0.95);
 }
 
