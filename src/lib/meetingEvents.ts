@@ -298,7 +298,10 @@ function reduceEvent(state: MeetingState, event: MeetingEvent) {
         cursor: effect.cursor,
         thinking: effect.thinking,
         recommendation:
-          effect.card === undefined ? state.recommendation : effect.card,
+          effect.card === undefined ||
+          isSameWarning(effect.card, state.recommendation)
+            ? state.recommendation
+            : effect.card,
       };
     case "phase":
       return {
@@ -317,6 +320,22 @@ function reduceEvent(state: MeetingState, event: MeetingEvent) {
         recommendation: effect.recommendation ?? state.recommendation,
       };
   }
+}
+
+/**
+ * A question sends the red-line warning it interrupts again. The card on screen
+ * stays as it is, so one the user pinned or dismissed doesn't start over.
+ */
+function isSameWarning(
+  next: Recommendation | null,
+  shown: Recommendation | null,
+) {
+  return (
+    next?.lifecycle === "local" &&
+    shown?.lifecycle === "local" &&
+    next.trigger === shown.trigger &&
+    next.sourceTurnIds[0] === shown.sourceTurnIds[0]
+  );
 }
 
 export function mergeTranscriptTurn(

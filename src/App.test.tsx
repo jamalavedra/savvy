@@ -1813,6 +1813,42 @@ describe("App", () => {
     window.history.replaceState({}, "", "/");
   });
 
+  it("leaves a pinned or dismissed warning alone when questions repeat it", async () => {
+    const { snapshot, session } = await stubTauri();
+    window.history.replaceState({}, "", "/?overlay=1");
+    render(<App />);
+    await emitTauri("meeting://session", session);
+    const start = (generationId: number, trigger: "risk" | "question") =>
+      emitTauri("meeting://event", {
+        type: "recommendationStarted",
+        sessionId: session.id,
+        sequence: generationId,
+        generationId,
+        transcriptRevision: generationId,
+        trigger,
+        local: {
+          ...snapshot.latestRecommendation!,
+          id: `warning-${generationId}`,
+          sessionId: session.id,
+          trigger: "risk",
+          sourceTurnIds: ["red-line-turn"],
+          lifecycle: "local",
+        },
+      } satisfies MeetingEvent);
+
+    await start(1, "risk");
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Keep recommendation open" }),
+    );
+    await start(2, "question");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Dismiss recommendation" }),
+    );
+    await start(3, "question");
+    expect(document.querySelector(".recommendation-card")).toBeNull();
+    window.history.replaceState({}, "", "/");
+  });
+
   it("keeps history and its modal available after local file or deletion failure", async () => {
     vi.spyOn(api, "openMeetingTranscript").mockRejectedValue(
       new Error("Transcript file is missing"),
