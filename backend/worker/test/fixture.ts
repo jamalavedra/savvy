@@ -118,7 +118,7 @@ function fill(db: Db, skip: string[] = []) {
   }
 }
 
-/** Both VPS databases, built by the real migrations, with rows in every table. */
+/** Both Node databases, built by the real migrations, with rows in every table. */
 export async function buildFixture(paths: { auth: string; service: string }) {
   const env = {
     BETTER_AUTH_URL: "http://127.0.0.1:8788",

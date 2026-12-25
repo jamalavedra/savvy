@@ -70,7 +70,7 @@ function merge(parts: { role: Role; manifest: Manifest }[]): Manifest {
   };
 }
 
-/** The manifest of the two VPS files, after refusing integers beyond ±2^53. */
+/** The manifest of the two database files, after refusing integers beyond ±2^53. */
 export function sourceManifest(paths: Paths): Manifest {
   const { sources, close } = openSources(paths);
   try {
@@ -114,7 +114,7 @@ async function pushRows(query: Query, send: Send) {
 }
 
 /**
- * Copies both VPS files into an empty, unsealed object and seals it. The
+ * Copies both database files into an empty, unsealed object and seals it. The
  * object seals only when its own manifest matches this one, so success means
  * every table, row and schema statement arrived unchanged.
  */
@@ -178,7 +178,7 @@ type Line =
   | Value[];
 
 /**
- * Writes an object export back into the two-file VPS layout: auth tables into
+ * Writes an object export back into the Node backend's two files: auth tables into
  * `paths.auth`, service tables into `paths.service`. Both files must not exist,
  * and on any failure both are removed again with their -wal and -shm files.
  * Each is checked against the export's manifest before this returns.
