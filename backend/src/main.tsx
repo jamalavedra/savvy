@@ -255,8 +255,11 @@ function SignIn() {
               Open Savvy
             </a>
             <p>
-              If nothing opens, select Savvy in your Dock or Applications
-              folder. Your meeting stays paused.
+              If nothing opens, select Savvy in your{" "}
+              {navigator.userAgent.includes("Windows")
+                ? "Start menu"
+                : "Dock or Applications folder"}
+              . Your meeting stays paused.
             </p>
           </>
         ) : (

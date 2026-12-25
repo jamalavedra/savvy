@@ -280,6 +280,9 @@ test(
         const page = await browser.newPage({
           viewport: { width: 375, height: 812 },
           colorScheme,
+          ...(colorScheme === "dark"
+            ? { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" }
+            : {}),
         });
         await page.clock.install();
         const errors: string[] = [];
@@ -427,6 +430,12 @@ test(
         });
         const open = page.getByRole("link", { name: "Open Savvy" });
         await open.waitFor();
+        assert.match(
+          await page.locator("main").innerText(),
+          colorScheme === "dark"
+            ? /select Savvy in your Start menu\./
+            : /select Savvy in your Dock or Applications folder\./,
+        );
         const callback = new URL((await open.getAttribute("href"))!);
         assert.equal(callback.searchParams.get("state"), "browser-state");
         assert.equal(callback.searchParams.get("iss"), env.BETTER_AUTH_URL);
