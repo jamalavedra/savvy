@@ -2788,6 +2788,20 @@ describe("App", () => {
     ).toBeVisible();
   });
 
+  it("names the preferred microphone while it is unplugged", async () => {
+    vi.spyOn(api, "getAppSettings").mockResolvedValue({
+      ...(await api.getAppSettings()),
+      selectedMicrophone: "USB microphone",
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "General" }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Microphone" }),
+      ).toHaveTextContent("USB microphone (disconnected)"),
+    );
+  });
+
   it("disables setting switches while their save is pending", async () => {
     const settings = await api.getAppSettings();
     let finish!: (value: typeof settings) => void;

@@ -3557,6 +3557,21 @@ function languageOptions(
   );
 }
 
+/** The listed devices, and the saved one when it is not among them. */
+function deviceOptions(devices: AudioDevice[], saved: string | null) {
+  const options = devices.map((device) => ({
+    value: device.isDefault ? "" : device.name,
+    label: device.name,
+  }));
+  if (!devices.length) options.push({ value: "", label: "System default" });
+  if (saved && !devices.some((device) => device.name === saved))
+    options.push({
+      value: saved,
+      label: devices.length ? `${saved} (disconnected)` : saved,
+    });
+  return options;
+}
+
 function SettingsView({
   section,
   settings,
@@ -3706,10 +3721,7 @@ function SettingsView({
             detail="Uses the system default if your preferred microphone is disconnected."
             value={settings.selectedMicrophone ?? ""}
             disabled={saving}
-            options={inputs.map((device) => ({
-              value: device.isDefault ? "" : device.name,
-              label: device.name,
-            }))}
+            options={deviceOptions(inputs, settings.selectedMicrophone)}
             onChange={(value) =>
               onSave({
                 selectedMicrophone: value || null,
@@ -3744,10 +3756,10 @@ function SettingsView({
               detail="Choose the playback device your meeting app uses. Stop the meeting before changing it."
               value={settings.selectedSystemOutputDevice ?? ""}
               disabled={saving}
-              options={outputs.map((device) => ({
-                value: device.isDefault ? "" : device.name,
-                label: device.name,
-              }))}
+              options={deviceOptions(
+                outputs,
+                settings.selectedSystemOutputDevice,
+              )}
               onChange={(value) =>
                 onSave({ selectedSystemOutputDevice: value || null })
               }
@@ -3765,10 +3777,7 @@ function SettingsView({
             detail="Select the output device for listening cues."
             value={settings.selectedOutputDevice ?? ""}
             disabled={saving || !settings.audioFeedback}
-            options={outputs.map((device) => ({
-              value: device.isDefault ? "" : device.name,
-              label: device.name,
-            }))}
+            options={deviceOptions(outputs, settings.selectedOutputDevice)}
             onChange={(value) =>
               onSave({ selectedOutputDevice: value || null })
             }
