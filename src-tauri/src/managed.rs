@@ -2484,10 +2484,7 @@ mod issuer_tests {
         assert!(callback_parameters(callback.as_str(), &browser).is_err());
         // An expired token is refreshed once, however many callers ask for it.
         store_refresh_token("refresh-one").unwrap();
-        *ACCESS_TOKEN.lock().unwrap() = Some(CachedToken {
-            access_token: "access-expired".into(),
-            expires_at: Instant::now(),
-        });
+        *ACCESS_TOKEN.lock().unwrap() = CachedToken::new("access-expired".into(), Duration::ZERO);
         let threads = (0..4)
             .map(|_| {
                 let context = context.clone();
