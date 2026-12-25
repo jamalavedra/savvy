@@ -479,6 +479,24 @@ describe("App", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
+  it("explains that an empty brief prompt has to be filled in", async () => {
+    const generate = vi.spyOn(api, "generateBriefDraft");
+    render(<App />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Brief prompt/ }),
+    );
+    fireEvent.change(screen.getByLabelText("Generation prompt"), {
+      target: { value: "" },
+    });
+    const prepare = screen.getByRole("button", { name: "Prepare brief" });
+    await waitFor(() => expect(prepare).toBeEnabled());
+    fireEvent.click(prepare);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The brief prompt is empty.",
+    );
+    expect(generate).not.toHaveBeenCalled();
+  });
+
   it("announces document read failure and retries without losing keyboard focus", async () => {
     const dashboard = await api.getDashboard();
     const documents = await api.listClientDocuments(dashboard.clients[0].id);

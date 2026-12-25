@@ -651,8 +651,13 @@ function App() {
   async function prepareBrief(
     instructions = appSettings?.briefGenerationPrompt,
   ) {
-    if (!instructions || contextSelection || contextSelectionInFlight.current)
+    if (contextSelection || contextSelectionInFlight.current) return;
+    if (!instructions?.trim()) {
+      setError(
+        "The brief prompt is empty. Write one under Meeting options, then prepare the brief again.",
+      );
       return;
+    }
     setBusy(true);
     setError(null);
     try {
