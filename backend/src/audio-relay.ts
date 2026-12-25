@@ -23,6 +23,11 @@ import {
 export const MAX_AUDIO = 32_000;
 // A network stall shorter than the idle timeout can bunch up paced audio.
 export const MAX_QUEUED_AUDIO = Number(AUDIO_IDLE_MS) * 32;
+/** How long a supplier may take to accept a connection. */
+export const HANDSHAKE_MS = 10_000;
+// Audio waits here until the supplier accepts. An app that sends in real time
+// cannot fill it before the handshake times out, so only a flood overflows it.
+const MAX_HELD_AUDIO = HANDSHAKE_MS * 32 + MAX_QUEUED_AUDIO;
 export const MAX_TRANSCRIPT = 1_048_576;
 export const AUDIO_PATH = /^\/v1\/sessions\/([^/]+)\/audio\/([^/]+)$/;
 export const CONNECTING = 0;
@@ -262,6 +267,7 @@ class Relay {
   supplierFailure = false;
   pumping = false;
   queuedBytes = 0;
+  queueLimit = MAX_HELD_AUDIO;
   outputBytes = 0;
   clientCloseCode: number | null = null;
   supplierCloseCode: number | null = null;
@@ -589,10 +595,7 @@ class Relay {
       this.droppedBytes += chunk.length;
       return;
     }
-    if (
-      this.queuedBytes + chunk.length >
-      (this.upstreamOpened ? MAX_QUEUED_AUDIO : MAX_AUDIO)
-    ) {
+    if (this.queuedBytes + chunk.length > this.queueLimit) {
       void this.finish("invalid_or_overflowing_audio");
       return;
     }
@@ -738,6 +741,9 @@ class Relay {
       upstream.listen({
         open: () => {
           this.upstreamOpened = true;
+          // Held audio goes out late, at the pace new audio comes in, so it
+          // stays queued. A stall needs its room on top of that.
+          this.queueLimit = this.queuedBytes + MAX_QUEUED_AUDIO;
           resolve();
         },
         error: () => {

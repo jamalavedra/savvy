@@ -5,6 +5,7 @@ import type { ServiceState } from "./state.js";
 import { ApiError, json } from "./errors.js";
 import {
   AudioRelay,
+  HANDSHAKE_MS,
   MAX_AUDIO,
   MAX_TRANSCRIPT,
   byteLength,
@@ -90,7 +91,7 @@ function nodeSocket(socket: WebSocket, limit: number): RelaySocket {
 function connectSupplier(url: string, authorization: string) {
   const socket = new WebSocket(url, {
     headers: { Authorization: authorization },
-    handshakeTimeout: 10_000,
+    handshakeTimeout: HANDSHAKE_MS,
     perMessageDeflate: false,
     maxPayload: MAX_TRANSCRIPT,
     followRedirects: false,

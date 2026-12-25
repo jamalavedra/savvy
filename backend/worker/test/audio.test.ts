@@ -372,7 +372,8 @@ test(
     const started = performance.now();
     const { ws, messages } = connect(m);
     await once(ws, "open");
-    await once(ws, "close");
+    // The app sends audio as soon as its own socket opens.
+    await stream(ws, 15_000);
     const elapsed = performance.now() - started;
     assert.ok(elapsed >= 10_000 && elapsed < 12_000, String(elapsed));
     assert.deepEqual(
@@ -382,6 +383,8 @@ test(
     const failed = await diagnostic(m.id);
     assert.equal(failed.reason, "supplier_handshake_failed");
     assert.equal(failed.supplierFailure, true);
+    assert.equal(failed.supplierStatus, null);
+    assert.equal((await row(m.id)).state, "active");
     await deepgram("reset");
     await stop(m);
   },

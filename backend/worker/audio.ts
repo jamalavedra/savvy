@@ -3,6 +3,7 @@ import {
   AudioRelay,
   CLOSED,
   CONNECTING,
+  HANDSHAKE_MS,
   MAX_QUEUED_AUDIO,
   MAX_TRANSCRIPT,
   OPEN,
@@ -14,8 +15,6 @@ import {
 } from "../src/audio-relay.ts";
 import { json } from "../src/errors.ts";
 import type { ServiceState } from "../src/state.ts";
-
-const HANDSHAKE_MS = 10_000;
 
 /**
  * A Workers WebSocket behind the relay's socket contract. Workers expose no
