@@ -149,6 +149,8 @@ export type MeetingState = {
   turns: TranscriptTurn[];
   thinking: ThinkingState | null;
   recommendation: Recommendation | null;
+  /** Managed time left, while the overlay says so. */
+  minutesLeft: number | null;
 };
 
 export type MeetingAction =
@@ -160,6 +162,7 @@ export type MeetingAction =
       recommendation: Recommendation | null;
     }
   | { type: "stopped"; sessionId: string }
+  | { type: "timeLeft"; sessionId: string; minutesLeft: number | null }
   | { type: "event"; event: MeetingEvent }
   | { type: "recommendationRequested" }
   | { type: "recommendationRequestFailed" }
@@ -178,6 +181,7 @@ export const idleMeeting: MeetingState = {
   turns: [],
   thinking: null,
   recommendation: null,
+  minutesLeft: null,
 };
 
 /**
@@ -206,6 +210,15 @@ export function reduceMeeting(
     case "stopped":
       if (state.session?.id !== action.sessionId) return state;
       return { ...state, stopped: true, thinking: null };
+    case "timeLeft":
+      // One that arrives just after a mute would otherwise appear on the resume.
+      if (
+        state.session?.id !== action.sessionId ||
+        state.session.state !== "recording"
+      ) {
+        return state;
+      }
+      return { ...state, minutesLeft: action.minutesLeft };
     case "event":
       return reduceEvent(state, action.event);
     case "recommendationRequested":
@@ -236,8 +249,10 @@ function reduceSession(state: MeetingState, session: MeetingSession) {
     }
     return { ...idleMeeting, endedSessionId: session.id };
   }
-  const thinking = session.state === "paused" ? null : state.thinking;
-  if (current) return { ...state, session, thinking };
+  const paused = session.state === "paused";
+  const thinking = paused ? null : state.thinking;
+  const minutesLeft = paused ? null : state.minutesLeft;
+  if (current) return { ...state, session, thinking, minutesLeft };
   return {
     ...idleMeeting,
     session,

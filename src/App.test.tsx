@@ -1694,6 +1694,31 @@ describe("App", () => {
     expect(screen.getByText("Checking notes")).toBeVisible();
   });
 
+  it("says how much managed time is left, once and only while listening", async () => {
+    const { session } = await stubTauri({ serviceMode: "managed" });
+    window.history.replaceState({}, "", "/?overlay=1");
+    render(<App />);
+    await emitTauri("meeting://session", session);
+    const status = await screen.findByRole("status");
+    const timeLeft = (minutesLeft: number | null, sessionId = session.id) =>
+      emitTauri("meeting://time-left", { sessionId, minutesLeft });
+    expect(status).toHaveTextContent(/^Savvy is listening$/);
+    await timeLeft(10);
+    expect(status).toHaveTextContent(/^Savvy is listening · 10 min left$/);
+    await timeLeft(null);
+    expect(status).toHaveTextContent(/^Savvy is listening$/);
+    await timeLeft(2, "another-meeting");
+    expect(status).toHaveTextContent(/^Savvy is listening$/);
+
+    await timeLeft(2);
+    expect(status).toHaveTextContent(/^Savvy is listening · 2 min left$/);
+    await emitTauri("meeting://session", { ...session, state: "paused" });
+    await timeLeft(2);
+    expect(status).toHaveTextContent(/^Savvy is muted$/);
+    await emitTauri("meeting://session", session);
+    expect(status).toHaveTextContent(/^Savvy is listening$/);
+  });
+
   it("starts a meeting with general guidelines and no client brief", async () => {
     render(<App />);
     const context = await screen.findByRole("button", {
