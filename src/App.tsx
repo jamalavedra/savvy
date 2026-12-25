@@ -457,6 +457,10 @@ function App() {
           listen<string>("meeting://provider-error", (event) =>
             setError(event.payload),
           ),
+          listen<{ sessionId: string; minutesLeft: number | null }>(
+            "meeting://time-left",
+            (event) => dispatchMeeting({ type: "timeLeft", ...event.payload }),
+          ),
           listen<{ sessionId: string; message: string }>(
             "meeting://stream-recovered",
             ({ payload }) => {
@@ -1019,6 +1023,7 @@ function App() {
             appSettings?.guidanceFolder,
           )}
           thinking={meeting.thinking}
+          minutesLeft={meeting.minutesLeft}
         />
       )
     );
@@ -2724,6 +2729,7 @@ export function MeetingOverlay({
   showTranscript,
   thinking,
   hasNotes,
+  minutesLeft = null,
 }: {
   session: MeetingSession | null;
   stopped?: boolean;
@@ -2739,6 +2745,7 @@ export function MeetingOverlay({
   showTranscript: boolean;
   thinking: ThinkingDisplay;
   hasNotes: boolean;
+  minutesLeft?: number | null;
 }) {
   const [elapsed, setElapsed] = useState(0);
   const [audioLevel, setAudioLevel] = useState(0);
@@ -2962,6 +2969,12 @@ export function MeetingOverlay({
                   : paused
                     ? "Savvy is muted"
                     : "Savvy is listening"}
+              {mascot.state === "listening" && minutesLeft !== null && (
+                <>
+                  <span className="time-left-dot"> · </span>
+                  {minutesLeft} min left
+                </>
+              )}
             </span>
           </span>
           {lastTurn && (

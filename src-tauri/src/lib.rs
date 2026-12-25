@@ -77,6 +77,8 @@ mod provider_process;
 #[cfg(target_os = "macos")]
 mod relaunch;
 mod settings;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod time_left;
 mod transcription_key;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod tray;
@@ -3926,6 +3928,7 @@ fn start_meeting_inner(
         if let Err(error) = app.emit("meeting://session", &session) {
             log::warn!("could not emit committed meeting state: {error}");
         }
+        time_left::watch(app, session_id);
         Ok(session)
     }
 }
@@ -5473,7 +5476,7 @@ fn resume_live_meeting(
         log::warn!("could not emit listening state: {error}");
     }
     match outcome? {
-        ResumeOutcome::Recording => {}
+        ResumeOutcome::Recording => time_left::watch(app, session_id),
         ResumeOutcome::StreamUnavailable(error) => {
             log::warn!("transcription could not reattach: {error}");
             report_stream_unavailable(app, mode, session_id, &error);
