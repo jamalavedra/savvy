@@ -24,8 +24,12 @@ test(
       evidence = resolve("../target/check-evidence/team");
     await mkdir(evidence, { recursive: true });
     const messages: { email: string; raw: string }[] = [];
+    let refuseMail = false;
     const smtp = new SMTPServer({
       disabledCommands: ["AUTH", "STARTTLS"],
+      onRcptTo(_address, _session, done) {
+        done(refuseMail ? new Error("Mailbox unavailable") : null);
+      },
       onData(stream, session, done) {
         let raw = "";
         stream.on("data", (chunk) => {
@@ -417,6 +421,29 @@ test(
           });
         }
       await owner.setViewportSize({ width: 1024, height: 850 });
+      refuseMail = true;
+      await owner
+        .getByLabel("Member email", { exact: true })
+        .fill("bounced@example.test");
+      await owner
+        .getByRole("button", { name: "Send invitation", exact: true })
+        .click();
+      const undelivered =
+        "Email delivery failed. Use Resend below to try again.";
+      await alert(undelivered);
+      const resend = owner
+        .locator(".team-item", { hasText: "bounced@example.test" })
+        .getByRole("button", { name: "Resend", exact: true });
+      await owner.getByRole("button", { name: "Refresh", exact: true }).click();
+      await owner.getByRole("alert").waitFor({ state: "detached" });
+      await resend.click();
+      await alert(undelivered);
+      refuseMail = false;
+      await resend.click();
+      await owner
+        .getByRole("status")
+        .filter({ hasText: "Invitation sent. It expires in 7 days." })
+        .waitFor();
       const reloadLink = await invite("reload@example.test"),
         reloadContext = await context(),
         reload = await reloadContext.newPage();

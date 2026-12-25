@@ -421,6 +421,11 @@ export function Team({ onSignOut }: { onSignOut: () => Promise<void> }) {
     0,
     seats.filter((s) => s.status !== "retired").length - quantityValue,
   );
+  function reportDelivery({ deliveryState }: { deliveryState: string }) {
+    if (deliveryState !== "sent")
+      throw new Error("Email delivery failed. Use Resend below to try again.");
+    setMessage("Invitation sent. It expires in 7 days.");
+  }
   const signIn = `/sign-in?returnTo=${encodeURIComponent(join ? "/team/join" : "/team")}`;
   return (
     <main className="team-page">
@@ -860,11 +865,7 @@ export function Team({ onSignOut }: { onSignOut: () => Promise<void> }) {
                               { email, assignSeat: autoAssign },
                             );
                             setEmail("");
-                            setMessage(
-                              result.deliveryState === "sent"
-                                ? "Invitation sent. It expires in 7 days."
-                                : "Email delivery failed. Use Resend below to try again.",
-                            );
+                            reportDelivery(result);
                           });
                         }}
                       >
@@ -908,10 +909,12 @@ export function Team({ onSignOut }: { onSignOut: () => Promise<void> }) {
                           <Button
                             disabled={busy || !summary.teamPurchaseEnabled}
                             onClick={() =>
-                              void run(() =>
-                                api(
-                                  `/v1/org/invitations/${invitation.id}/resend`,
-                                  {},
+                              void run(async () =>
+                                reportDelivery(
+                                  await api(
+                                    `/v1/org/invitations/${invitation.id}/resend`,
+                                    {},
+                                  ),
                                 ),
                               )
                             }
