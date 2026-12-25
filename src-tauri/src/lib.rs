@@ -1073,7 +1073,7 @@ async fn managed_sign_in_cancel() -> Result<(), String> {
 /// Signing out removes the account credential only; billing, keys, documents,
 /// and history are untouched, and cancellation happens in the billing portal.
 #[tauri::command]
-fn managed_sign_out(state: State<'_, AppState>) -> Result<(), String> {
+async fn managed_sign_out(state: State<'_, AppState>) -> Result<(), String> {
     let _operation = state.app_gate.try_begin()?;
     if state
         .live_meeting
@@ -1083,7 +1083,10 @@ fn managed_sign_out(state: State<'_, AppState>) -> Result<(), String> {
     {
         return Err("End the meeting before signing out.".into());
     }
-    managed::sign_out()
+    // Keep the UI responsive while sign-out waits for a token refresh on a slow network.
+    tauri::async_runtime::spawn_blocking(managed::sign_out)
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 /// Current account summary from the service, or null when signed out.
@@ -9298,7 +9301,10 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    fn app_with(storage: Storage, directory: &Path) -> tauri::App<tauri::test::MockRuntime> {
+    pub(crate) fn app_with(
+        storage: Storage,
+        directory: &Path,
+    ) -> tauri::App<tauri::test::MockRuntime> {
         let app = tauri::test::mock_app();
         app.manage(AppState {
             storage: Mutex::new(storage),
