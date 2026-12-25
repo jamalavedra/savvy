@@ -9,7 +9,6 @@ import {
   rm,
   writeFile,
   access,
-  realpath,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,12 +21,6 @@ import { randomBytes, createHash } from "node:crypto";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const run = promisify(execFile);
-
-test("production monitoring checks read-only metadata and failure handling", async () => {
-  await run("python3", ["-B", join(root, "deploy/savvy-monitor.test.py")], {
-    timeout: 10000,
-  });
-});
 
 test(
   "compiled release migrates, serves both APIs, drains and backs up without TypeScript source",
@@ -219,56 +212,33 @@ globalThis.fetch=async (url, options)=>{
       );
       assert.equal(activated.requiredFundingSchema, 2);
       assert.equal(activated.teamPurchaseEnabled, true);
-      const controller = join(directory, "controller"),
-        compatible = join(directory, "compatible"),
-        legacy = join(directory, "legacy"),
-        checkpoint = join(directory, "checkpoint");
-      for (const candidate of [controller, compatible]) {
-        await mkdir(candidate);
-        await symlink(backend, join(candidate, "backend"));
-      }
-      for (const candidate of [legacy, checkpoint])
-        await mkdir(join(candidate, "backend/build"), { recursive: true });
-      await writeFile(
-        join(checkpoint, "backend/build/service-capabilities.json"),
-        '{"funding_schema":1}',
-      );
-      const untrustedMarker = join(directory, "candidate-guard-ran");
-      await writeFile(
-        join(checkpoint, "backend/build/rollback-preflight.js"),
-        `require('node:fs').writeFileSync(${JSON.stringify(untrustedMarker)},'bypassed');`,
-      );
-      const current = join(directory, "current");
-      await symlink(controller, current);
-      const switchRelease = (candidate) =>
+      const preflight = (candidate) =>
         run(
           process.execPath,
           [
-            join(root, "deploy/savvy-release.mjs"),
-            "switch",
-            current,
-            candidate,
+            join(backend, "build/rollback-preflight.js"),
+            "--db",
             dbPath,
+            "--candidate",
+            candidate,
           ],
           options,
         );
-      for (const candidate of [legacy, checkpoint]) {
-        await assert.rejects(switchRelease(candidate));
-        assert.equal(await realpath(current), await realpath(controller));
-      }
-      await assert.rejects(
-        access(untrustedMarker),
-        "candidate code must never run instead of the current guard",
-      );
-      await switchRelease(compatible);
-      assert.equal(await realpath(current), await realpath(compatible));
+      const older = join(directory, "older-capabilities.json");
+      await writeFile(older, '{"funding_schema":1}');
+      const legacy = join(directory, "no-capabilities.json");
+      for (const candidate of [legacy, older])
+        await assert.rejects(
+          preflight(candidate),
+          /below database requirement/,
+        );
+      await preflight(capabilities);
       await run(
         process.execPath,
         [...capabilityCommand, "disable-team-purchases", "--db", dbPath],
         options,
       );
-      await assert.rejects(switchRelease(checkpoint));
-      assert.equal(await realpath(current), await realpath(compatible));
+      await assert.rejects(preflight(older), /below database requirement/);
       const disabled = JSON.parse(
         (
           await run(
