@@ -12,7 +12,9 @@ import { openServiceDatabase, type Db } from "./db.js";
 import { createAuthorizer, type Authorizer } from "./authorize.js";
 import { ServiceState } from "./state.js";
 import { configuration } from "./config.js";
+import { withDeadline } from "./deadline.js";
 import { ApiError } from "./errors.js";
+import { recentErrors } from "./recent-errors.js";
 import { insertGrant, balance } from "./billing.js";
 import { managedRequest } from "./api.js";
 import { reconcile, bindCustomer } from "./stripe.js";
@@ -63,6 +65,46 @@ test("provider failure logs contain only the HTTP status", async (t) => {
     errors.mock.calls.map((call) => call.arguments),
     [["reasoning provider returned 401"]],
   );
+});
+
+test("an unreachable or stalled supplier is logged and counted, a canceled request is not", async (t) => {
+  const h = await fixture(t, { env: { SAVVY_FIREWORKS_API_KEY: "synthetic" } });
+  const errors = t.mock.method(console, "error", () => {});
+  const supplier = t.mock.method(globalThis, "fetch");
+  const ask = (signal: AbortSignal) =>
+    assert.rejects(
+      generate(
+        h.state,
+        requestBody(h.state, "invented", contracts.adviceSchema),
+        { maxTokens: 1024, account: 1n, key: "unreachable", signal },
+      ),
+      { code: "provider_unavailable" },
+    );
+  const before = recentErrors().reasoning_http_errors_5m;
+  supplier.mock.mockImplementation(async () => {
+    throw new TypeError("fetch failed for private-context");
+  });
+  await ask(new AbortController().signal);
+  supplier.mock.mockImplementation(
+    (_url, init) =>
+      new Promise((_resolve, reject) => {
+        const { signal } = init!;
+        signal!.addEventListener("abort", () => reject(signal!.reason));
+      }),
+  );
+  await withDeadline(10, ask);
+  const caller = new AbortController();
+  const canceled = ask(caller.signal);
+  caller.abort();
+  await canceled;
+  assert.deepEqual(
+    errors.mock.calls.map((call) => call.arguments),
+    [
+      ["reasoning provider unreachable: TypeError"],
+      ["reasoning provider unreachable: TimeoutError"],
+    ],
+  );
+  assert.equal(recentErrors().reasoning_http_errors_5m, before + 2);
 });
 
 test("Fireworks uses Messages without count_tokens or fallbacks and accounts for cached input", async (t) => {
