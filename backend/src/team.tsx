@@ -380,6 +380,9 @@ export function Team({ onSignOut }: { onSignOut: () => Promise<void> }) {
           ? caught.message
           : "Could not update your team.",
       );
+      // Only the server knows whether a purchase is still pending. If it is not,
+      // this drops its key, so that the next try starts a new one.
+      await refresh().catch(() => {});
     } finally {
       pending.current = false;
       setBusy(false);

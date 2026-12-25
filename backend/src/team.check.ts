@@ -50,6 +50,10 @@ test(
     let checkout: Record<string, unknown> | null = null,
       subscription: Record<string, unknown> | null = null,
       invoice: Record<string, unknown> | null = null;
+    const failures = new Map([
+      ["GET /v1/prices/price_monthly", 503],
+      ["POST /v1/checkout/sessions", 400],
+    ]);
     const supplier = createServer(async (req, res) => {
       const url = new URL(req.url!, "http://fixture");
       let raw = "";
@@ -127,6 +131,14 @@ test(
         return;
       }
       assert.equal(req.headers["stripe-version"], "2025-06-30.basil");
+      const call = `${req.method} ${url.pathname}`,
+        failure = failures.get(call);
+      if (failure) {
+        failures.delete(call);
+        res.writeHead(failure, { "content-type": "application/json" });
+        res.end('{"error":{"type":"invalid_request_error"}}');
+        return;
+      }
       if (url.pathname === "/v1/prices/price_monthly")
         value = {
           id: "price_monthly",
@@ -313,10 +325,18 @@ test(
           body: `<html><body><h1>Synthetic Stripe Checkout</h1><a href="${stripe}/pay">Pay fixture invoice</a></body></html>`,
         }),
       );
-      await owner.getByLabel("Seats to buy").fill("2");
-      await owner
-        .getByRole("button", { name: "Continue to checkout", exact: true })
-        .click();
+      const buy = async (seats: string) => {
+        await owner.getByLabel("Seats to buy").fill(seats);
+        await owner
+          .getByRole("button", { name: "Continue to checkout", exact: true })
+          .click();
+      };
+      // Neither attempt is pending, so neither may block another quantity or a retry.
+      await buy("3");
+      await alert("billing lookup failed");
+      await buy("2");
+      await alert("billing rejected this attempt; retry the purchase");
+      await buy("2");
       await owner.getByRole("link", { name: "Pay fixture invoice" }).click();
       await owner.getByText(/2 seats paid through/).waitFor();
       async function invite(email: string) {
