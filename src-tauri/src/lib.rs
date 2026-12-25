@@ -202,7 +202,8 @@ struct CodexAppServer {
     stdin: Mutex<std::process::ChildStdin>,
     lines: flume::Receiver<String>,
     next_request_id: std::sync::atomic::AtomicU64,
-    threads: Mutex<HashMap<Uuid, String>>,
+    /// One for each meeting and model, because a thread keeps the model it started with.
+    threads: Mutex<HashMap<(Uuid, String), String>>,
     active_turn: Mutex<Option<(String, String)>>,
     run_lock: Mutex<()>,
     temp_dir: PathBuf,
@@ -6045,11 +6046,12 @@ impl CodexAppServer {
         model: &str,
         service_tier: &str,
     ) -> Result<String, String> {
+        let key = (session_id, model.to_owned());
         if let Some(thread_id) = self
             .threads
             .lock()
             .map_err(|_| "Codex thread lock poisoned")?
-            .get(&session_id)
+            .get(&key)
             .cloned()
         {
             return Ok(thread_id);
@@ -6078,7 +6080,7 @@ impl CodexAppServer {
         self.threads
             .lock()
             .map_err(|_| "Codex thread lock poisoned")?
-            .insert(session_id, thread_id.clone());
+            .insert(key, thread_id.clone());
         Ok(thread_id)
     }
 
@@ -10394,6 +10396,20 @@ for line in sys.stdin:
             assert!(!matches!(failure, CodexFailure::Fatal(_)));
         }
         ask(&server, session_id, "default", "answer").unwrap();
+    }
+
+    #[test]
+    fn a_model_picked_during_a_meeting_answers_the_next_request() {
+        let server = fake_codex().unwrap();
+        let session_id = Uuid::new_v4();
+        server
+            .prepare_session(session_id, "gpt-5.6-sol", "default")
+            .unwrap();
+        for picked in ["gpt-5.6-sol", "gpt-5.6-terra", "default", "gpt-5.6-sol"] {
+            let answer = ask(&server, session_id, picked, "answer").unwrap();
+            // Codex takes the model of the user's own configuration if it gets none.
+            assert_eq!(answer["model"].as_str().unwrap_or("default"), picked);
+        }
     }
 }
 
