@@ -985,6 +985,37 @@ test("CRM, mail, page and Drive adapters retain provider text", async (t) => {
   }
 });
 
+test("a title over 200 characters is cut for the list and kept in the copy", async (t) => {
+  const h = fixture(t);
+  const long = `Acme ${"x".repeat(194)}\u{1f600} and the rest`;
+  h.setResponse(({ endpoint }: { endpoint: string }) => {
+    const page = {
+      id: "page-1",
+      properties: { Name: { title: [{ plain_text: long }] } },
+      url: "https://notion.so/page-1",
+    };
+    if (endpoint === "/v1/search") return { results: [page] };
+    return endpoint.includes("/blocks/")
+      ? {
+          results: [
+            { type: "quote", quote: { rich_text: [{ plain_text: "Hello" }] } },
+          ],
+        }
+      : page;
+  });
+  const { records } = await h.service.search(1n, {
+    provider: "notion",
+    kind: "page",
+    accountId: "account-one",
+    query: "Acme",
+  });
+  const source = await h.service.fetch(1n, records[0]);
+  // Half an emoji would make the whole answer unreadable for the desktop.
+  assert.equal(records[0].title, `Acme ${"x".repeat(194)}`);
+  assert.equal(source.title, records[0].title);
+  assert.ok(source.content.startsWith(`# ${long}\n`));
+});
+
 test("Drive download stops at the source limit without a content-length header", async (t) => {
   const h = fixture(t);
   const session = await h.client.sessions.use();

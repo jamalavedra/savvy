@@ -143,6 +143,10 @@ function sourceText(value: string): string {
     );
   return value;
 }
+/** A title for a list. Half an emoji would make the answer unreadable for the app. */
+function listTitle(title: string): string {
+  return title.slice(0, 200).replace(/[\ud800-\udbff]$/, "");
+}
 function markdown(title: string, url: string, content: string): string {
   return sourceText(
     `# ${title.replace(/[\r\n]+/g, " ")}\n\nSource: ${url}\n\n${content}`,
@@ -666,7 +670,7 @@ export class ComposioSources {
           kind,
           accountId,
           recordId: name === "outlook" ? str(item.conversationId, id) : id,
-          title: title.slice(0, 200),
+          title: listTitle(title),
           url: str(
             item.webViewLink ?? item.webLink ?? item.url ?? metadata.url,
             "",
@@ -1012,11 +1016,7 @@ export class ComposioSources {
       ]);
       content = str(document.text);
     }
-    if (
-      title.length > 200 ||
-      url.length > 2048 ||
-      (url && !/^https?:\/\//.test(url))
-    )
+    if (url.length > 2048 || (url && !/^https?:\/\//.test(url)))
       throw new ApiError(
         "provider_unavailable",
         "connected source returned invalid metadata",
@@ -1026,7 +1026,7 @@ export class ComposioSources {
       kind,
       accountId,
       recordId,
-      title,
+      title: listTitle(title),
       url,
       modifiedAt,
       content: markdown(title, url, content),
