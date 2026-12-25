@@ -688,8 +688,10 @@ pub async fn stream_managed_transcription(
     let mut audio_buffer = Vec::with_capacity(STREAMING_CHUNK_BYTES * 2);
     // Capture callbacks can bunch up after scheduling or socket delays. Send
     // each 50 ms chunk at real time instead of uploading the backlog in a burst.
+    // Only chunks that a stall held up follow at once, or every stall would add to
+    // the delay. The relay accepts that: it is still no faster than real time.
     let mut pacing = tokio::time::interval(Duration::from_millis(50));
-    pacing.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    pacing.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
 
     let started = Instant::now();
     let mut captured_frames = 0_u64;
@@ -721,7 +723,8 @@ pub async fn stream_managed_transcription(
                 let _ = tokio::time::timeout(Duration::from_millis(500),writer.close()).await;
                 return Ok(());
             }
-            frame = frames.recv_async() => {
+            // Past half a second, audio waits in the capture queue instead of being thrown away.
+            frame = frames.recv_async(), if audio_buffer.len() < 16_000 => {
                 let frame = frame.map_err(|_| TranscriptionError::Failed("capture stream ended".into()))?;
                 captured_frames += 1;
                 last_frame = Some(Instant::now());
@@ -730,7 +733,7 @@ pub async fn stream_managed_transcription(
                 if audio_buffer.len()+pcm.len()>32_000 {discarded_bytes += audio_buffer.len(); audio_buffer.clear();}
                 audio_buffer.extend(pcm);
             }
-            _ = pacing.tick() => {
+            _ = pacing.tick(), if audio_buffer.len() >= STREAMING_CHUNK_BYTES => {
                 if let Some(chunk) = take_streaming_chunk(&mut audio_buffer) {
                     tokio::select! {
                         result=tokio::time::timeout(Duration::from_secs(2),writer.send(Message::Binary(chunk.into())))=>{
@@ -1419,16 +1422,15 @@ mod tests {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
+            let opened = std::time::Instant::now();
             let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
             ready_tx.send(()).unwrap();
-            let mut first = None;
             for _ in 0..20 {
                 let message = socket.next().await.unwrap().unwrap();
                 assert!(message.is_binary());
                 assert_eq!(message.len(), 1600);
-                first.get_or_insert_with(std::time::Instant::now);
             }
-            assert!(first.unwrap().elapsed() >= std::time::Duration::from_millis(900));
+            assert!(opened.elapsed() >= std::time::Duration::from_millis(900));
             socket
         });
         let (frames_tx, frames_rx) = flume::bounded(2);
@@ -1471,6 +1473,93 @@ mod tests {
             .unwrap()
             .unwrap();
         drop(socket);
+    }
+
+    /// Connects a managed stream to a local relay that accepts it after `opening`, which gets the
+    /// capture queue first. Returns the queue, the relay's socket and the stop signal.
+    async fn managed_call(
+        opening: impl FnOnce(&flume::Sender<AudioFrame>),
+    ) -> (
+        flume::Sender<AudioFrame>,
+        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        watch::Sender<bool>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (capture, frames) = flume::bounded(64);
+        let (stop_tx, stop) = watch::channel(false);
+        tokio::spawn(async move {
+            let (transcripts, _) = tokio::sync::mpsc::channel(4);
+            let url = format!("http://{address}");
+            let source = AudioSource::System;
+            stream_managed_transcription(
+                &url,
+                "id",
+                "token",
+                None,
+                None,
+                "en",
+                1,
+                frames,
+                stop,
+                transcripts,
+                source,
+            )
+            .await
+        });
+        let (stream, _) = listener.accept().await.unwrap();
+        opening(&capture);
+        let relay = tokio_tungstenite::accept_async(stream).await.unwrap();
+        (capture, relay, stop_tx)
+    }
+
+    fn captured_audio(milliseconds: usize) -> AudioFrame {
+        AudioFrame {
+            source: AudioSource::System,
+            samples: vec![0.0; milliseconds * 16],
+            sample_rate: 16_000,
+            channels: 1,
+            timestamp_ms: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_audio_catches_up_after_a_stall() {
+        let (capture, mut relay, _stop) = managed_call(|_| {}).await;
+        for busy_computer in [true, false] {
+            capture.send(captured_audio(50)).unwrap();
+            assert!(relay.next().await.unwrap().unwrap().is_binary());
+            // Either nothing runs for 600 ms, or only the capture device is late.
+            let stall = Duration::from_millis(600);
+            if busy_computer {
+                std::thread::sleep(stall);
+            } else {
+                tokio::time::sleep(stall).await;
+            }
+            for _ in 0..12 {
+                capture.send(captured_audio(50)).unwrap();
+            }
+            let resumed = Instant::now();
+            for _ in 0..12 {
+                assert!(relay.next().await.unwrap().unwrap().is_binary());
+            }
+            let behind = resumed.elapsed();
+            assert!(behind < Duration::from_millis(300), "{behind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_audio_captured_while_connecting_is_not_thrown_away() {
+        let (_capture, mut relay, _stop) = managed_call(|capture| {
+            for _ in 0..64 {
+                capture.send(captured_audio(20)).unwrap();
+            }
+        })
+        .await;
+        for chunk in 0..64 * 20 / 50 {
+            let sent = tokio::time::timeout(Duration::from_secs(1), relay.next()).await;
+            assert!(sent.is_ok(), "only {chunk} chunks were sent");
+        }
     }
 
     #[tokio::test]
