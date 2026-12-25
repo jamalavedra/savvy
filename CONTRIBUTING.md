@@ -4,11 +4,13 @@
 
 Build prerequisites are in the [README](README.md#building-from-source). Run `pnpm verify` before
 opening a pull request — it runs formatting, typecheck, lint, the frontend and Rust test suites,
-a production build, and Clippy with warnings denied. CI runs the same command.
+a production build, and Clippy with warnings denied.
 
-CI runs the full test suite on macOS and Windows, produces a Windows preview installer, and
-runs `cargo check` on Linux. Native audio and window behavior require testing on the target
-OS. Complete the Windows release acceptance checklist in the README before publishing.
+CI runs the same checks: Rust tests and Clippy on macOS and Windows, and everything that does
+not depend on the platform on Linux. Pull requests that cannot change the desktop app skip
+macOS. CI also produces a Windows preview installer. Native audio and window behavior require
+testing on the target OS. Complete the Windows release acceptance checklist in the README before
+publishing.
 
 ## Implementation rules
 

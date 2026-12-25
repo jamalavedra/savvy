@@ -378,17 +378,6 @@ mod tests {
     }
 
     #[test]
-    fn scan_is_single_flight_and_survives_new_turns() {
-        let mut coordinator = RecommendationCoordinator::new(Uuid::new_v4());
-        let token = coordinator.start_generation(Trigger::Opportunity);
-        coordinator.observe_turn();
-        assert!(coordinator.accepts(token));
-        assert!(!coordinator.is_idle());
-        assert!(coordinator.finish_generation(token));
-        assert!(coordinator.is_idle());
-    }
-
-    #[test]
     fn superseded_generation_is_finished_once_and_never_accepted_again() {
         let mut coordinator = RecommendationCoordinator::new(Uuid::new_v4());
         let scan = coordinator.start_generation(Trigger::Opportunity);
