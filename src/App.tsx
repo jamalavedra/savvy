@@ -764,6 +764,22 @@ function App() {
     }
   }
 
+  function openBrief(briefId: string) {
+    setError(null);
+    void openBriefDocument(briefId).catch((reason) =>
+      setError(reason instanceof Error ? reason.message : String(reason)),
+    );
+  }
+
+  function openFolder(path: string) {
+    setError(null);
+    void revealPath(path).catch(() =>
+      setError(
+        `The folder is missing or cannot be opened: ${path}. Check that it was not moved and that its drive is connected.`,
+      ),
+    );
+  }
+
   async function replaceCurrentBrief() {
     const brief = preparation?.brief;
     if (!brief) return;
@@ -1166,13 +1182,7 @@ function App() {
                 brief={reviewedBrief}
                 clientName={activeClient?.name ?? "General meeting"}
                 busy={busy}
-                onOpen={() =>
-                  void openBriefDocument(reviewedBrief.id).catch((reason) =>
-                    setError(
-                      reason instanceof Error ? reason.message : String(reason),
-                    ),
-                  )
-                }
+                onOpen={() => openBrief(reviewedBrief.id)}
                 onRefresh={() => void refreshCurrentBrief()}
                 onEdit={() => {
                   setReviewBriefId(null);
@@ -1229,6 +1239,7 @@ function App() {
                 onAddClient={addClient}
                 sourcesOpen={sourcesOpen}
                 onToggleSources={() => setSourcesOpen((open) => !open)}
+                onOpenFolder={openFolder}
                 onRemoveClient={(client) => {
                   setError(null);
                   setPendingRemoval({ kind: "client", client });
@@ -1275,7 +1286,7 @@ function App() {
                 onPrepareBrief={prepareBrief}
                 onImportBrief={importCurrentBrief}
                 onReplaceBrief={replaceCurrentBrief}
-                onOpenBrief={(briefId) => void openBriefDocument(briefId)}
+                onOpenBrief={openBrief}
                 onReviewBrief={() =>
                   setReviewBriefId(preparation?.brief?.id ?? null)
                 }
@@ -1307,6 +1318,7 @@ function App() {
               version={version}
               saving={settingsBusy}
               fundingBusy={busy || !!briefProgress || !!meeting.session}
+              onOpenFolder={openFolder}
               onSave={saveAppSettings}
             />
           )}
@@ -1407,6 +1419,7 @@ function PrepareView({
   onAddClient,
   sourcesOpen,
   onToggleSources,
+  onOpenFolder,
   onRemoveClient,
   onSelectionChange,
   onRetryFolder,
@@ -1440,6 +1453,7 @@ function PrepareView({
   onAddClient: () => void;
   sourcesOpen: boolean;
   onToggleSources: () => void;
+  onOpenFolder: (path: string) => void;
   onRemoveClient: (client: ClientWorkspace) => void;
   onSelectionChange: (
     clientId: string,
@@ -1556,7 +1570,7 @@ function PrepareView({
                   variant="secondary"
 
                   disabled={busy || settingsBusy}
-                  onClick={() => void revealPath(activeClient.folderPath)}
+                  onClick={() => onOpenFolder(activeClient.folderPath)}
                 >
                   <FolderOpen /> Open client folder
                 </Button>
@@ -1657,6 +1671,7 @@ function PrepareView({
               <GuidanceFolderSetting
                 path={guidanceFolder}
                 disabled={busy || settingsBusy}
+                onOpen={onOpenFolder}
                 onSave={onSaveSettings}
               />
             </div>
@@ -3528,6 +3543,7 @@ function SettingsView({
   version,
   saving,
   fundingBusy,
+  onOpenFolder,
   onSave,
 }: {
   section: View;
@@ -3535,6 +3551,7 @@ function SettingsView({
   version: string;
   saving: boolean;
   fundingBusy: boolean;
+  onOpenFolder: (path: string) => void;
   onSave: (patch: Partial<AppSettings>) => Promise<boolean>;
 }) {
   const [configureProviders, setConfigureProviders] = useState(false);
@@ -4174,12 +4191,14 @@ function SettingsView({
           detail="Location where Savvy stores its data."
           path={paths?.appDataDirectory ?? "Loading…"}
           disabled={!paths}
+          onOpen={onOpenFolder}
         />
         <DirectorySetting
           title="Log Directory"
           detail="Location where Savvy stores its log files."
           path={paths?.logDirectory ?? "Loading…"}
           disabled={!paths}
+          onOpen={onOpenFolder}
         />
       </SettingsGroup>
     </div>
@@ -4213,11 +4232,13 @@ function DirectorySetting({
   detail,
   path,
   disabled,
+  onOpen,
 }: {
   title: string;
   detail: string;
   path: string;
   disabled: boolean;
+  onOpen: (path: string) => void;
 }) {
   return (
     <div
@@ -4233,7 +4254,7 @@ function DirectorySetting({
           variant="plain"
           type="button"
           disabled={disabled}
-          onClick={() => void revealPath(path)}
+          onClick={() => onOpen(path)}
         >
           Open
         </Button>
@@ -4245,10 +4266,12 @@ function DirectorySetting({
 function GuidanceFolderSetting({
   path,
   disabled,
+  onOpen,
   onSave,
 }: {
   path: string | null;
   disabled: boolean;
+  onOpen: (path: string) => void;
   onSave: (patch: Partial<AppSettings>) => Promise<boolean>;
 }) {
   const name = path?.split(/[\\/]/).pop() ?? null;
@@ -4264,7 +4287,7 @@ function GuidanceFolderSetting({
           className="folder-row-path"
           disabled={disabled}
           title={`${path} — Reveal in Finder`}
-          onClick={() => void revealPath(path)}
+          onClick={() => onOpen(path)}
         >
           <strong>{name}</strong>
           <small>{abbreviatePath(path)}</small>

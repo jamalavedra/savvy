@@ -413,6 +413,10 @@ describe("App", () => {
         screen.getByRole("heading", { name: "Prepare for your meeting" }),
       ).toHaveFocus(),
     );
+    fireEvent.click(screen.getByRole("button", { name: "Open in editor" }));
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent("File is missing"),
+    );
   });
 
   it("uses the meeting objective for this brief without changing the reusable prompt", async () => {
@@ -447,6 +451,32 @@ describe("App", () => {
     await waitFor(() => expect(generate).toHaveBeenCalledTimes(2));
     expect(generate.mock.calls[1][1]).toBe(generate.mock.calls[0][1]);
     expect(start).not.toHaveBeenCalled();
+  });
+
+  it("says when a folder cannot be opened", async () => {
+    const open = vi
+      .spyOn(api, "revealPath")
+      .mockRejectedValue("No such file or directory (os error 2)");
+    render(<App />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Show documents" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open client folder" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The folder is missing or cannot be opened: /Clients/Northstar Health.",
+    );
+    fireEvent.click(screen.getByRole("button", { name: /General guidelines/ }));
+    fireEvent.click(screen.getByTitle(/^\/Guidance/));
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent("opened: /Guidance."),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "About" }));
+    open.mockResolvedValue();
+    fireEvent.click(
+      (await screen.findAllByRole("button", { name: "Open" }))[0],
+    );
+    expect(open).toHaveBeenCalledTimes(3);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("announces document read failure and retries without losing keyboard focus", async () => {
