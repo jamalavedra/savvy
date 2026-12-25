@@ -1241,7 +1241,7 @@ fn update_settings(
     {
         return Err("Stop the meeting before changing audio or assistance settings.".into());
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let (ServiceMode::Managed, ServiceMode::Byok) =
         (previous.service_mode, settings.service_mode)
     {
