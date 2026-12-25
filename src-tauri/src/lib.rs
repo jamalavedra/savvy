@@ -1480,9 +1480,10 @@ fn validate_shortcut(raw: &str) -> Result<(), String> {
         return Err("shortcut must contain a modifier and a main key".into());
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    raw.parse::<Shortcut>()
-        .map(|_| ())
-        .map_err(|error| format!("invalid shortcut: {error}"))?;
+    raw.parse::<Shortcut>().map(|_| ()).map_err(|error| {
+        log::warn!("rejected the shortcut {raw}: {error}");
+        "Savvy cannot use this key in a shortcut. Choose a different one.".to_owned()
+    })?;
     Ok(())
 }
 
@@ -8713,6 +8714,17 @@ mod tests {
     fn default_listening_shortcut_is_valid() {
         assert!(validate_shortcut(&AppSettings::default().start_listening_shortcut).is_ok());
         assert!(validate_shortcut("M").is_err());
+        // The names that the shortcut field in the window gives to these keys.
+        for key in [
+            "K", "1", "`", "\\", "[", "]", ",", "=", "-", ".", "'", ";", "/", "F5", "Space",
+            "ArrowUp", "Numpad1",
+        ] {
+            assert!(validate_shortcut(&format!("Shift+{key}")).is_ok(), "{key}");
+        }
+        assert_eq!(
+            validate_shortcut("Option+˚").unwrap_err(),
+            "Savvy cannot use this key in a shortcut. Choose a different one."
+        );
 
         let settings = AppSettings {
             overlay_position: "middle".into(),

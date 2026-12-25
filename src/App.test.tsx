@@ -2067,6 +2067,53 @@ describe("App", () => {
     await waitFor(() => expect(restores()).toHaveLength(1));
   });
 
+  const command = { metaKey: true, shiftKey: true };
+  const control = { ctrlKey: true, shiftKey: true };
+  it.each([
+    ["macos", "Option+K", { key: "˚", code: "KeyK", altKey: true }],
+    ["macos", "Command+Shift+/", { key: "?", code: "Slash", ...command }],
+    ["macos", "Command+Shift+F5", { key: "F5", code: "F5", ...command }],
+    // A French keyboard types A where a US keyboard has Q. macOS registers the place.
+    ["macos", "Command+Shift+Q", { key: "A", code: "KeyQ", ...command }],
+    [
+      "windows",
+      "Control+Shift+1",
+      { key: "!", code: "Digit1", keyCode: 49, ...control },
+    ],
+    // Windows registers the letter, and on a Spanish keyboard the code of its Ñ key.
+    [
+      "windows",
+      "Control+Shift+A",
+      { key: "A", code: "KeyQ", keyCode: 65, ...control },
+    ],
+    [
+      "windows",
+      "Control+Shift+`",
+      { key: "Ñ", code: "Semicolon", keyCode: 192, ...control },
+    ],
+  ])(
+    "records the pressed key on %s as %s",
+    async (platform, shortcut, press) => {
+      vi.mocked(listen).mockResolvedValue(vi.fn());
+      vi.spyOn(api, "getAppStatus").mockResolvedValue({ version, platform });
+      const save = vi.spyOn(api, "updateAppSettings");
+      render(<App />);
+      fireEvent.click(await screen.findByRole("button", { name: "General" }));
+      const chip = await screen.findByRole("button", {
+        name: "Change start listening shortcut",
+      });
+      fireEvent.click(chip);
+      await waitFor(() => expect(chip).toHaveTextContent("Press keys…"));
+      fireEvent.keyDown(window, press);
+      fireEvent.keyUp(window, press);
+      await waitFor(() =>
+        expect(save).toHaveBeenCalledWith(
+          expect.objectContaining({ startListeningShortcut: shortcut }),
+        ),
+      );
+    },
+  );
+
   it("restores the shortcut once when capture is cancelled with Escape", async () => {
     vi.mocked(listen).mockResolvedValue(vi.fn());
     const capture = vi

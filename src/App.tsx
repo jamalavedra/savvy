@@ -105,6 +105,7 @@ import {
   isWindows,
   defaultListeningShortcut,
   formatShortcut,
+  shortcutKey,
 } from "./lib/platform";
 import { requestPermissionDecision } from "./lib/permissions";
 import {
@@ -4503,11 +4504,7 @@ function ShortcutEditor({
         event.ctrlKey ? "Control" : "",
         event.altKey ? (isWindows() ? "Alt" : "Option") : "",
         event.shiftKey ? "Shift" : "",
-        event.key === " "
-          ? "Space"
-          : event.key.length === 1
-            ? event.key.toUpperCase()
-            : event.key,
+        shortcutKey(event),
       ]
         .filter(Boolean)
         .join("+");
