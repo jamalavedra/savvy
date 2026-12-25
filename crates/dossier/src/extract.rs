@@ -1,13 +1,13 @@
-use calamine::{open_workbook_auto, Data, Reader};
+use calamine::{Data, Reader, Xlsx};
 use quick_xml::{events::Event, Reader as XmlReader};
 use savvy_domain::{DocumentKind, SourceLocator};
 use std::{
     fs::{self, File},
-    io::Read,
+    io::{Cursor, Read, Write},
     path::{Path, PathBuf},
 };
 use thiserror::Error;
-use zip::ZipArchive;
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExtractedSection {
@@ -191,9 +191,6 @@ pub fn extraction_worker() -> Option<i32> {
 }
 
 fn extract_raw(path: &Path, kind: DocumentKind) -> Result<Vec<ExtractedSection>, ExtractionError> {
-    if matches!(kind, DocumentKind::Xlsx) {
-        open_zip(path)?;
-    }
     if fs::metadata(path).map_err(|e| read_error(path, e))?.len() > 8 * 1024 * 1024
         && matches!(
             kind,
@@ -329,11 +326,30 @@ fn tabular_section(
     }
 }
 
+/// Whether a part of a workbook can hold its cells. Pictures, embedded files and the copies of
+/// data behind pivot tables and links to other workbooks do not, and they can be large.
+fn is_workbook_part(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    (name.ends_with(".xml") || name.ends_with(".rels"))
+        && !name.contains("/pivotcache/")
+        && !name.contains("/externallinks/")
+}
+
 fn extract_xlsx(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionError> {
-    let mut workbook = open_workbook_auto(path).map_err(|error| ExtractionError::Read {
-        path: path.to_path_buf(),
-        message: error.to_string(),
-    })?;
+    // calamine opens whatever part the workbook names as a sheet, so it gets a copy that holds
+    // only the parts whose size was checked.
+    let mut checked = ZipWriter::new(Cursor::new(Vec::new()));
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    for (name, content) in read_zip_parts(path, is_workbook_part)? {
+        checked
+            .start_file(name, stored)
+            .map_err(|error| read_error(path, error))?;
+        checked
+            .write_all(&content)
+            .map_err(|error| read_error(path, error))?;
+    }
+    let checked = checked.finish().map_err(|error| read_error(path, error))?;
+    let mut workbook = Xlsx::new(checked).map_err(|error| read_error(path, error))?;
     let mut sections = Vec::new();
     for sheet_name in workbook.sheet_names().to_vec() {
         let range =
@@ -415,24 +431,25 @@ fn extract_pdf(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionError> {
 }
 
 fn extract_docx(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionError> {
-    let mut archive = open_zip(path)?;
-    let xml = read_zip_entry(path, &mut archive, "word/document.xml")?;
+    let parts = read_zip_parts(path, |name| name == "word/document.xml")?;
+    let (_, xml) = parts
+        .first()
+        .ok_or_else(|| ExtractionError::Malformed(path.into()))?;
     Ok(vec![ExtractedSection {
-        text: extract_markup_text(&xml, path)?,
+        text: extract_markup_text(xml, path)?,
         locator: SourceLocator::document("Document body"),
     }])
 }
 
 fn extract_pptx(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionError> {
-    let mut archive = open_zip(path)?;
-    let mut slides: Vec<(u32, String)> = (0..archive.len())
-        .filter_map(|index| Some(archive.name_for_index(index)?.ok()?.into_owned()))
-        .filter_map(|name| slide_number(&name).map(|number| (number, name)))
-        .collect();
+    let mut slides: Vec<(u32, Vec<u8>)> =
+        read_zip_parts(path, |name| slide_number(name).is_some())?
+            .into_iter()
+            .filter_map(|(name, xml)| Some((slide_number(&name)?, xml)))
+            .collect();
     slides.sort_by_key(|(number, _)| *number);
     let mut sections = Vec::new();
-    for (number, entry) in slides {
-        let xml = read_zip_entry(path, &mut archive, &entry)?;
+    for (number, xml) in slides {
         let mut locator = SourceLocator::document(format!("Slide {number}"));
         locator.slide = Some(number);
         sections.push(ExtractedSection {
@@ -451,20 +468,15 @@ fn slide_number(name: &str) -> Option<u32> {
 }
 
 fn extract_epub(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionError> {
-    let mut archive = open_zip(path)?;
-    let mut chapters: Vec<String> = (0..archive.len())
-        .filter_map(|index| Some(archive.name_for_index(index)?.ok()?.into_owned()))
-        .filter(|name| {
-            let lower = name.to_ascii_lowercase();
-            lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm")
-        })
-        .collect();
+    let mut chapters = read_zip_parts(path, |name| {
+        let lower = name.to_ascii_lowercase();
+        lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm")
+    })?;
     chapters.sort();
     let mut sections = Vec::new();
-    for chapter in chapters {
-        let markup = read_zip_entry(path, &mut archive, &chapter)?;
+    for (chapter, markup) in chapters {
         let mut locator = SourceLocator::document(chapter.clone());
-        locator.chapter = Some(chapter.clone());
+        locator.chapter = Some(chapter);
         sections.push(ExtractedSection {
             text: extract_markup_text(&markup, path)?,
             locator,
@@ -473,49 +485,42 @@ fn extract_epub(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionError> {
     Ok(sections)
 }
 
-fn open_zip(path: &Path) -> Result<ZipArchive<File>, ExtractionError> {
+/// Unpacks the parts of a zip document that `is_read` selects. The limits count only these, so a
+/// picture or video of any size does not stop its document from being read.
+fn read_zip_parts(
+    path: &Path,
+    is_read: impl Fn(&str) -> bool,
+) -> Result<Vec<(String, Vec<u8>)>, ExtractionError> {
     let file = File::open(path).map_err(|error| read_error(path, error))?;
     let mut archive =
         ZipArchive::new(file).map_err(|_| ExtractionError::Malformed(path.to_path_buf()))?;
-    if archive.len() > 1000 {
-        return Err(ExtractionError::Limit(path.into()));
-    }
+    let mut parts = Vec::new();
     let mut total = 0;
-    for i in 0..archive.len() {
+    for index in 0..archive.len() {
+        let name = match archive.name_for_index(index) {
+            Some(Ok(name)) if is_read(&name) => name.into_owned(),
+            _ => continue,
+        };
         let entry = archive
-            .by_index(i)
+            .by_index(index)
             .map_err(|_| ExtractionError::Malformed(path.into()))?;
         let limit = (entry.compressed_size().saturating_mul(100)).min(8 * 1024 * 1024);
-        let actual = std::io::copy(&mut entry.take(limit + 1), &mut std::io::sink())
-            .map_err(|e| read_error(path, e))?;
+        let mut content = Vec::new();
+        let actual = entry
+            .take(limit + 1)
+            .read_to_end(&mut content)
+            .map_err(|error| read_error(path, error))?;
         total += actual;
-        if actual > limit || total > 32 * 1024 * 1024 {
+        if actual as u64 > limit || total > 32 * 1024 * 1024 || parts.len() >= 1000 {
             return Err(ExtractionError::Limit(path.into()));
         }
+        parts.push((name, content));
     }
-    Ok(archive)
+    Ok(parts)
 }
 
-fn read_zip_entry(
-    path: &Path,
-    archive: &mut ZipArchive<File>,
-    name: &str,
-) -> Result<String, ExtractionError> {
-    let file = archive
-        .by_name(name)
-        .map_err(|_| ExtractionError::Malformed(path.to_path_buf()))?;
-    let mut content = String::new();
-    file.take(8 * 1024 * 1024 + 1)
-        .read_to_string(&mut content)
-        .map_err(|error| read_error(path, error))?;
-    if content.len() > 8 * 1024 * 1024 {
-        return Err(ExtractionError::Limit(path.into()));
-    }
-    Ok(content)
-}
-
-fn extract_markup_text(markup: &str, path: &Path) -> Result<String, ExtractionError> {
-    let mut reader = XmlReader::from_str(markup);
+fn extract_markup_text(markup: &[u8], path: &Path) -> Result<String, ExtractionError> {
+    let mut reader = XmlReader::from_reader(markup);
     reader.config_mut().trim_text(true);
     let mut pieces = Vec::new();
     let mut depth = 0usize;
@@ -556,8 +561,6 @@ fn read_error(path: &Path, error: impl ToString) -> ExtractionError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use zip::write::SimpleFileOptions;
 
     #[test]
     fn csv_rejects_header_amplification_before_collecting_large_output() {
@@ -617,10 +620,9 @@ mod tests {
         }
     }
 
-    fn write_zip(path: &Path, parts: &[(&str, &str)]) {
-        let mut archive = zip::ZipWriter::new(File::create(path).unwrap());
-        let options =
-            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    fn write_zip(path: &Path, method: CompressionMethod, parts: &[(&str, &str)]) {
+        let mut archive = ZipWriter::new(File::create(path).unwrap());
+        let options = SimpleFileOptions::default().compression_method(method);
         for (name, content) in parts {
             archive.start_file(*name, options).unwrap();
             archive.write_all(content.as_bytes()).unwrap();
@@ -657,7 +659,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("offset.xlsx");
         let sheet = r#"<worksheet><sheetData><row r="10"><c r="A10" t="inlineStr"><is><t>late</t></is></c></row></sheetData></worksheet>"#;
-        write_zip(&path, &workbook(sheet));
+        write_zip(&path, CompressionMethod::Stored, &workbook(sheet));
         let sections = extract_document(&path, DocumentKind::Xlsx).unwrap();
         assert_eq!(sections[0].locator.row_start, Some(10));
         assert_eq!(sections[0].locator.row_end, Some(10));
@@ -681,7 +683,7 @@ mod tests {
             let sheet = format!(
                 r#"<worksheet><sheetData><row r="1"><c r="A1" s="{style}"><v>{number}</v></c></row></sheetData></worksheet>"#
             );
-            write_zip(&path, &workbook(&sheet));
+            write_zip(&path, CompressionMethod::Stored, &workbook(&sheet));
             let sections = extract_document(&path, DocumentKind::Xlsx).unwrap();
             assert_eq!(sections[0].text.trim(), expected);
         }
@@ -690,31 +692,69 @@ mod tests {
     #[test]
     fn malformed_markup_never_returns_partial_text() {
         for xml in ["<body>valid prefix<broken>", "<body>valid prefix</wrong>"] {
-            assert!(extract_markup_text(xml, Path::new("bad.docx")).is_err());
+            assert!(extract_markup_text(xml.as_bytes(), Path::new("bad.docx")).is_err());
         }
         assert_eq!(
-            extract_markup_text("<body>complete</body>", Path::new("good.docx")).unwrap(),
+            extract_markup_text(b"<body>complete</body>", Path::new("good.docx")).unwrap(),
             "complete"
         );
     }
 
     #[test]
+    fn parts_that_are_not_read_do_not_count_towards_the_limits() {
+        let sheet = r#"<worksheet><sheetData><row r="1"><c r="A1"><v>1200</v></c></row></sheetData></worksheet>"#;
+        let large = "0".repeat(9 * 1024 * 1024);
+        let small: Vec<String> = (0..1000).map(|tag| format!("tags/{tag}.bin")).collect();
+        for (file, parts) in [
+            ("a.docx", &[("word/document.xml", "<w:t>1200</w:t>")][..]),
+            ("a.pptx", &[("ppt/slides/slide1.xml", "<a:t>1200</a:t>")]),
+            ("a.epub", &[("chapter.xhtml", "<p>1200</p>")]),
+            ("a.xlsx", &workbook(sheet)),
+        ] {
+            let mut parts = parts.to_vec();
+            for name in [
+                "xl/media/video.mp4",
+                "xl/pivotCache/pivotCacheRecords1.xml",
+                "xl/externalLinks/externalLink1.xml",
+            ] {
+                parts.push((name, &large));
+            }
+            parts.extend(small.iter().map(|name| (name.as_str(), "")));
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join(file);
+            write_zip(&path, CompressionMethod::Stored, &parts);
+            let sections = extract_document(&path, crate::document_kind(&path).unwrap()).unwrap();
+            assert_eq!(sections[0].text.trim(), "1200", "{file}");
+        }
+    }
+
+    #[test]
     fn rejects_zip_expansion_bombs() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("bomb.docx");
-        let mut archive = zip::ZipWriter::new(File::create(&path).unwrap());
-        archive
-            .start_file(
-                "word/document.xml",
-                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
-            )
-            .unwrap();
-        archive.write_all(&vec![b'x'; 1024 * 1024]).unwrap();
-        archive.finish().unwrap();
-        assert!(matches!(
-            extract_document(&path, DocumentKind::Docx),
-            Err(ExtractionError::Limit(_))
-        ));
+        let bomb = "x".repeat(1024 * 1024);
+        let sheet = format!(
+            r#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{bomb}</t></is></c></row></sheetData></worksheet>"#
+        );
+        for (file, parts) in [
+            ("bomb.docx", &[("word/document.xml", bomb.as_str())][..]),
+            ("bomb.xlsx", &workbook(&sheet)),
+        ] {
+            let path = root.path().join(file);
+            write_zip(&path, CompressionMethod::Deflated, parts);
+            let result = extract_document(&path, crate::document_kind(&path).unwrap());
+            assert!(matches!(result, Err(ExtractionError::Limit(_))), "{file}");
+        }
+
+        // A workbook can name any part as its sheet, also one that looks like a picture.
+        let mut disguised = workbook(&sheet);
+        let relationships = disguised[2]
+            .1
+            .replace("worksheets/sheet1.xml", "media/image1.png");
+        disguised[2].1 = &relationships;
+        disguised[4].0 = "xl/media/image1.png";
+        let path = root.path().join("disguised.xlsx");
+        write_zip(&path, CompressionMethod::Deflated, &disguised);
+        assert!(extract_document(&path, DocumentKind::Xlsx).is_err());
     }
 
     #[test]
@@ -752,7 +792,7 @@ mod tests {
         let root = tempfile::tempdir().expect("temp directory");
         let path = root.path().join("playbook.epub");
         let file = File::create(&path).expect("create epub");
-        let mut archive = zip::ZipWriter::new(file);
+        let mut archive = ZipWriter::new(file);
         archive
             .start_file("OEBPS/chapter-1.xhtml", SimpleFileOptions::default())
             .expect("start chapter");
