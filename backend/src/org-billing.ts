@@ -35,6 +35,26 @@ export function invoiceIsReversed(
     )
     .get(org, invoice);
 }
+// Money that went back for good. Winning a dispute that is still open returns its seats.
+const RETURNED_INVOICES =
+  "SELECT invoice_id FROM organization_reversals WHERE kind='refund' OR status='lost'";
+/** Whether seats bought now would overlap a month the team has paid and not got back. */
+export function hasPaidTime(state: ServiceState, org: bigint) {
+  return !!state.db
+    .prepare(
+      `SELECT 1 FROM seat_periods WHERE organization_id=? AND ends_ms>? AND invoice_id NOT IN (${RETURNED_INVOICES}) LIMIT 1`,
+    )
+    .get(org, state.clock());
+}
+/** Whether the team started to buy seats again after this dispute began. */
+function boughtAgain(state: ServiceState, org: bigint, dispute: string) {
+  return !!state.db
+    .prepare(
+      `SELECT 1 FROM organization_checkouts c JOIN organization_reversals r ON r.organization_id=c.organization_id
+    WHERE c.organization_id=? AND r.stripe_object_id=? AND c.created_at_ms>=r.created_ms AND c.state NOT IN ('failed','expired') LIMIT 1`,
+    )
+    .get(org, dispute);
+}
 
 export function reconcileSeats(
   state: ServiceState,
@@ -148,6 +168,11 @@ export function fulfillSeatInvoice(
     )
     .get(org, subscription);
   const isCurrent = known?.stripe_subscription_id === subscription;
+  const existing = db
+    .prepare<[bigint, string], SeatPeriod>(
+      "SELECT * FROM seat_periods WHERE organization_id=? AND invoice_id=?",
+    )
+    .all(org, id);
   const item =
     initial?.stripe_item_id ?? (isCurrent ? known?.stripe_item_id : null);
   if (
@@ -159,7 +184,7 @@ export function fulfillSeatInvoice(
     ) !== item ||
     (invoice.billing_reason === "subscription_create" &&
       initial.quantity !== BigInt(quantity)) ||
-    (!isCurrent && ends > now)
+    (!isCurrent && ends > now && !existing.length)
   )
     throw new ApiError(
       "invalid_request",
@@ -183,11 +208,6 @@ export function fulfillSeatInvoice(
       "invalid_request",
       "invalid organization payment allowance",
     );
-  const existing = db
-    .prepare<[bigint, string], SeatPeriod>(
-      "SELECT * FROM seat_periods WHERE organization_id=? AND invoice_id=?",
-    )
-    .all(org, id);
   if (existing.length) {
     if (
       existing.length !== quantity ||
@@ -200,7 +220,7 @@ export function fulfillSeatInvoice(
   if (
     db
       .prepare(
-        "SELECT 1 FROM seat_periods WHERE organization_id=? AND starts_ms<? AND ends_ms>? AND invoice_id<>? LIMIT 1",
+        `SELECT 1 FROM seat_periods WHERE organization_id=? AND starts_ms<? AND ends_ms>? AND invoice_id<>? AND invoice_id NOT IN (${RETURNED_INVOICES}) LIMIT 1`,
       )
       .get(org, ends, starts, id)
   )
@@ -315,9 +335,14 @@ export function applyOrganizationReversal(
   const previous = db
     .prepare<
       [string],
-      { organization_id: bigint | null; invoice_id: string; kind: string }
+      {
+        organization_id: bigint | null;
+        invoice_id: string;
+        kind: string;
+        status: string;
+      }
     >(
-      "SELECT organization_id,invoice_id,kind FROM organization_reversals WHERE stripe_object_id=?",
+      "SELECT organization_id,invoice_id,kind,status FROM organization_reversals WHERE stripe_object_id=?",
     )
     .get(object);
   if (
@@ -330,6 +355,9 @@ export function applyOrganizationReversal(
       "invalid_request",
       "payment reversal belongs to another invoice",
     );
+  // A month whose money comes back now would overlap the one the team buys instead.
+  if (previous?.status === "lost" && boughtAgain(state, org, object))
+    status = "lost";
   db.prepare(
     "INSERT INTO organization_reversals(stripe_object_id,organization_id,invoice_id,kind,status,created_ms) VALUES(?,?,?,?,?,?) ON CONFLICT(stripe_object_id) DO UPDATE SET status=excluded.status",
   ).run(object, org, invoice, kind, status, now);

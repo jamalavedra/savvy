@@ -312,13 +312,19 @@ it("drops the pagination cursor when the query changes", async () => {
   const input = await screen.findByRole("textbox", { name: "Search records" });
   fireEvent.change(input, { target: { value: "Acme" } });
   fireEvent.submit(input.closest("form")!);
-  await screen.findByRole("button", { name: "More results" });
+  const more = await screen.findByRole("button", { name: "More results" });
+  fireEvent.click(more);
+  await waitFor(() => expect(search).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(more).toBeEnabled());
+  expect(screen.getAllByRole("button", { name: "Attach Acme" })).toHaveLength(
+    1,
+  );
   fireEvent.change(input, { target: { value: "Beta" } });
   expect(
     screen.queryByRole("button", { name: "More results" }),
   ).not.toBeInTheDocument();
   fireEvent.submit(input.closest("form")!);
-  await waitFor(() => expect(search).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(search).toHaveBeenCalledTimes(3));
   expect(search).toHaveBeenLastCalledWith(
     "salesforce",
     "account",
