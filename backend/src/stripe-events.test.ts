@@ -344,6 +344,87 @@ test("events whose lookups keep failing cannot hold back the pages after them", 
   assert.equal(await sweep(), 2n);
 });
 
+test("an event ends once Stripe has dropped its object, not in an outage or under another account's key", async (t) => {
+  const h = await fixture(t);
+  t.mock.method(console, "warn", () => {});
+  h.advance(1_700_010_000_000n - h.state.clock());
+  const gone = {
+    error: { type: "invalid_request_error", code: "resource_missing" },
+  };
+  const sweep = async () => {
+    h.advance(60_000n);
+    await reconcile(h.state);
+    return Object.fromEntries(
+      h.db
+        .prepare<[], { id: string; status: string }>(
+          "SELECT stripe_event_id AS id,status FROM billing_events",
+        )
+        .all()
+        .map((row) => [row.id, row.status]),
+    );
+  };
+  const deleted = event("evt_deleted", "invoice.deleted", "in_draft");
+  h.objects.set("/v1/events", { data: [deleted], has_more: false });
+  h.objects.set("/v1/events/evt_deleted", deleted);
+  assert.deepEqual(await sweep(), { evt_deleted: "pending" });
+  h.objects.set("/v1/invoices/in_draft", { error: { type: "api_error" } });
+  assert.deepEqual(await sweep(), { evt_deleted: "pending" });
+  // The key of another Stripe account finds neither the invoice nor the event.
+  h.objects.set("/v1/invoices/in_draft", gone);
+  h.objects.set("/v1/events/evt_deleted", gone);
+  assert.equal((await h.deliver(deleted)).status, 503);
+  assert.deepEqual(await sweep(), { evt_deleted: "pending" });
+  h.objects.set("/v1/events/evt_deleted", deleted);
+  const unpriced = invoice("sub_one");
+  unpriced.lines.data[0].pricing.price_details.price = "price_gone";
+  h.objects.set("/v1/invoices/in_unpriced", unpriced);
+  h.objects.set("/v1/prices/price_gone", gone);
+  h.objects.set("/v1/events", {
+    data: [
+      event("evt_listed", "invoice.deleted", "in_draft"),
+      event("evt_unpriced", "invoice.paid", "in_unpriced"),
+    ],
+    has_more: false,
+  });
+  assert.deepEqual(await sweep(), {
+    evt_deleted: "ignored",
+    evt_listed: "ignored",
+    evt_unpriced: "pending",
+  });
+});
+
+test("an event Stripe dropped after 30 days still applies from what was recorded", async (t) => {
+  const h = await fixture(t);
+  t.mock.method(console, "warn", () => {});
+  h.advance(1_700_010_000_000n - h.state.clock());
+  h.db
+    .transaction(() =>
+      insertGrant(h.db, 1n, "pi_old", "pack", 1n, 1n, h.state.clock(), null),
+    )
+    .immediate();
+  h.db
+    .prepare(
+      "INSERT INTO billing_events(stripe_event_id,event_type,status,related_ids,created_at_ms) VALUES('evt_old','charge.refunded','pending','ch_old',?)",
+    )
+    .run(h.state.clock());
+  h.objects.set("/v1/events", { data: [], has_more: false });
+  h.objects.set("/v1/events/evt_old", {
+    error: { type: "invalid_request_error", code: "resource_missing" },
+  });
+  h.objects.set("/v1/charges/ch_old", {
+    customer: "cus_test",
+    payment_intent: "pi_old",
+    amount_refunded: 1,
+  });
+  const available = async (ms: bigint) => {
+    h.advance(ms);
+    await reconcile(h.state);
+    return balance(h.db, 1n, h.state.clock()).meetingMsAvailable;
+  };
+  assert.equal(await available(29n * 86_400_000n), 1n);
+  assert.equal(await available(86_400_000n), 0n);
+});
+
 test("a subscription is re-read hourly, or every five minutes once its paid time ran out", async (t) => {
   const h = await fixture(t);
   h.advance(1_700_000_000_000n);
@@ -425,7 +506,8 @@ async function fixture(t: TestContext) {
       return;
     }
     const object = await fetchObject(path, url.search);
-    res.writeHead(object ? 200 : 503, { "content-type": "application/json" });
+    const status = !object ? 503 : object.error ? 404 : 200;
+    res.writeHead(status, { "content-type": "application/json" });
     res.end(JSON.stringify(object ?? {}));
   });
   supplier.listen(0, "127.0.0.1");
