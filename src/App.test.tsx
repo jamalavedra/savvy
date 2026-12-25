@@ -642,6 +642,32 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: "Review brief" })).toBeVisible();
   });
 
+  it("names the file that stops a client folder from being read, until a retry succeeds", async () => {
+    const { clients } = await api.getDashboard();
+    const preparation = await api.getPreparationSnapshot(clients[0].id);
+    const indexProblem = "Contracts/signed.pdf has no readable text.";
+    vi.spyOn(api, "getPreparationSnapshot")
+      .mockResolvedValueOnce({
+        ...preparation,
+        client: { ...clients[0], indexStatus: "failed", indexProblem },
+      })
+      .mockResolvedValue(preparation);
+    render(<App />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Savvy could not read this folder");
+    expect(alert).toHaveTextContent(indexProblem);
+    expect(alert.closest(".prepare-card")).toHaveTextContent(clients[0].name);
+    fireEvent.click(
+      within(alert).getByRole("button", { name: "Retry reading folder" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Prepare brief" }),
+      ).toBeEnabled(),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("does not open readiness or drop the selected brief while preparation is loading", async () => {
     const snapshot = await api.getDashboard();
     const preparation = await api.getPreparationSnapshot(
@@ -1618,6 +1644,31 @@ describe("App", () => {
     expect(screen.getByText("Reading the conversation")).toBeVisible();
     rerender(overlay(true));
     expect(screen.getByText("Checking notes")).toBeVisible();
+  });
+
+  it("says how much managed time is left, once and only while listening", async () => {
+    const { session } = await stubTauri({ serviceMode: "managed" });
+    window.history.replaceState({}, "", "/?overlay=1");
+    render(<App />);
+    await emitTauri("meeting://session", session);
+    const status = await screen.findByRole("status");
+    const timeLeft = (minutesLeft: number | null, sessionId = session.id) =>
+      emitTauri("meeting://time-left", { sessionId, minutesLeft });
+    expect(status).toHaveTextContent(/^Savvy is listening$/);
+    await timeLeft(10);
+    expect(status).toHaveTextContent(/^Savvy is listening · 10 min left$/);
+    await timeLeft(null);
+    expect(status).toHaveTextContent(/^Savvy is listening$/);
+    await timeLeft(2, "another-meeting");
+    expect(status).toHaveTextContent(/^Savvy is listening$/);
+
+    await timeLeft(2);
+    expect(status).toHaveTextContent(/^Savvy is listening · 2 min left$/);
+    await emitTauri("meeting://session", { ...session, state: "paused" });
+    await timeLeft(2);
+    expect(status).toHaveTextContent(/^Savvy is muted$/);
+    await emitTauri("meeting://session", session);
+    expect(status).toHaveTextContent(/^Savvy is listening$/);
   });
 
   it("starts a meeting with general guidelines and no client brief", async () => {

@@ -25,7 +25,29 @@ pub enum ExtractionError {
     Malformed(PathBuf),
     #[error("document contains no extractable text: {0}")]
     Empty(PathBuf),
+    #[error("text is not UTF-8: {0}")]
+    NotUtf8(PathBuf),
 }
+
+impl ExtractionError {
+    /// Says in the user's words why `document` cannot be read. The caller names the document,
+    /// because an error can hold the path of a temporary copy.
+    pub fn explain(&self, document: &Path) -> String {
+        let reason = match self {
+            Self::Limit(_) => "is too large or complex to read.",
+            Self::Read { .. } => "changed while Savvy was reading it, or could not be opened.",
+            Self::Malformed(_) => "is password-protected or damaged.",
+            Self::Empty(_) => "has no readable text. It may be empty or a scan.",
+            Self::NotUtf8(_) => "uses a text format Savvy cannot read. Save it as UTF-8.",
+        };
+        format!("{} {reason}", document.display())
+    }
+}
+
+/// Exit codes with which the isolated reader tells its parent why it refused a document. Any
+/// other failure, including a crash, counts as a malformed document.
+const EXIT_LIMIT: i32 = 2;
+const EXIT_EMPTY: i32 = 3;
 
 pub fn extract_document(
     path: &Path,
@@ -90,14 +112,26 @@ fn extract_isolated(
         .spawn()
         .map_err(|e| read_error(original, e))?;
     let deadline = Instant::now() + Duration::from_secs(15);
+    let mut next_check = Instant::now() + Duration::from_millis(25);
     loop {
-        let memory = Command::new("/bin/ps")
-            .args(["-o", "rss=", "-p", &child.id().to_string()])
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
+        // Most documents take less than 25 ms, so look for the exit often. Checking the limits
+        // starts a process, so do that less often.
+        let status = child.try_wait().map_err(|e| read_error(original, e))?;
+        if status.is_none() && Instant::now() < next_check {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        let memory = match status {
+            // The reader is gone, and its process ID may already belong to another process.
+            Some(_) => 0,
+            None => Command::new("/bin/ps")
+                .args(["-o", "rss=", "-p", &child.id().to_string()])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0),
+        };
         if Instant::now() >= deadline
             || memory > 512 * 1024
             || output
@@ -109,20 +143,29 @@ fn extract_isolated(
             let _ = child.wait();
             return Err(ExtractionError::Limit(original.into()));
         }
-        if let Some(status) = child.try_wait().map_err(|e| read_error(original, e))? {
+        if let Some(status) = status {
             if !status.success() {
-                return Err(ExtractionError::Malformed(original.into()));
+                return Err(match status.code() {
+                    Some(EXIT_LIMIT) => ExtractionError::Limit(original.into()),
+                    Some(EXIT_EMPTY) => ExtractionError::Empty(original.into()),
+                    _ => ExtractionError::Malformed(original.into()),
+                });
             }
             use std::io::{Seek, SeekFrom};
             let mut output = output;
             output
                 .seek(SeekFrom::Start(0))
                 .map_err(|e| read_error(original, e))?;
-            return serde_json::from_reader(output.take(8 * 1024 * 1024))
-                .map_err(|e| read_error(original, e));
+            return parse_output(output.take(8 * 1024 * 1024)).map_err(|e| read_error(original, e));
         }
-        std::thread::sleep(Duration::from_millis(25));
+        next_check = Instant::now() + Duration::from_millis(25);
     }
+}
+
+/// Parses what the isolated reader wrote. Without the buffer, `serde_json` asks the file for one
+/// byte at a time.
+fn parse_output(output: impl Read) -> serde_json::Result<Vec<ExtractedSection>> {
+    serde_json::from_reader(std::io::BufReader::new(output))
 }
 
 /// Called before native app initialization, in an isolated child process.
@@ -133,12 +176,18 @@ pub fn extraction_worker() -> Option<i32> {
         return None;
     }
     let result = (|| {
-        let path = PathBuf::from(args.next().ok_or(())?);
-        let kind = crate::document_kind(&path).ok_or(())?;
-        let sections = extract_raw(&path, kind).map_err(|_| ())?;
-        serde_json::to_writer(std::io::stdout(), &sections).map_err(|_| ())
+        let path = PathBuf::from(args.next().ok_or(1)?);
+        let kind = crate::document_kind(&path).ok_or(1)?;
+        let sections = extract_raw(&path, kind).map_err(|error| match error {
+            ExtractionError::Limit(_) => EXIT_LIMIT,
+            ExtractionError::Empty(_) => EXIT_EMPTY,
+            ExtractionError::Read { .. }
+            | ExtractionError::Malformed(_)
+            | ExtractionError::NotUtf8(_) => 1,
+        })?;
+        serde_json::to_writer(std::io::stdout(), &sections).map_err(|_| 1)
     })();
-    Some(if result.is_ok() { 0 } else { 1 })
+    Some(result.err().unwrap_or(0))
 }
 
 fn extract_raw(path: &Path, kind: DocumentKind) -> Result<Vec<ExtractedSection>, ExtractionError> {
@@ -173,7 +222,10 @@ fn extract_raw(path: &Path, kind: DocumentKind) -> Result<Vec<ExtractedSection>,
 }
 
 fn extract_plain_text(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionError> {
-    let text = fs::read_to_string(path).map_err(|error| read_error(path, error))?;
+    let text = fs::read_to_string(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::InvalidData => ExtractionError::NotUtf8(path.into()),
+        _ => read_error(path, error),
+    })?;
     let line_count = text.lines().count().max(1) as u32;
     let mut locator = SourceLocator::document("Document");
     locator.line_start = Some(1);
@@ -184,6 +236,13 @@ fn extract_plain_text(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionEr
 const MAX_CSV_RECORD_BYTES: usize = 64 * 1024;
 const MAX_CSV_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CSV_ROWS: usize = 100_000;
+
+fn csv_error(path: &Path, error: csv::Error) -> ExtractionError {
+    match error.kind() {
+        csv::ErrorKind::Utf8 { .. } => ExtractionError::NotUtf8(path.into()),
+        _ => read_error(path, error),
+    }
+}
 
 fn csv_record_text(record: &csv::StringRecord, path: &Path) -> Result<String, ExtractionError> {
     let bytes = record
@@ -206,7 +265,7 @@ fn extract_csv(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionError> {
             message: error.to_string(),
         })?;
     let headers = csv_record_text(
-        reader.headers().map_err(|error| read_error(path, error))?,
+        reader.headers().map_err(|error| csv_error(path, error))?,
         path,
     )?;
     let mut output_bytes = 0_usize;
@@ -217,10 +276,7 @@ fn extract_csv(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionError> {
         if index >= MAX_CSV_ROWS {
             return Err(ExtractionError::Limit(path.into()));
         }
-        let record = record.map_err(|error| ExtractionError::Read {
-            path: path.to_path_buf(),
-            message: error.to_string(),
-        })?;
+        let record = record.map_err(|error| csv_error(path, error))?;
         let row = csv_record_text(&record, path)?;
         // Charge repeated headers before constructing or retaining each section.
         output_bytes = output_bytes.saturating_add(row.len() + 1);
@@ -327,6 +383,10 @@ fn extract_pdf(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionError> {
         let mut locator = SourceLocator::document(format!("Page {page}"));
         locator.page = Some(page);
         sections.push(ExtractedSection { text, locator });
+    }
+    // A document that needs a password opens without an error, but its text stays hidden.
+    if sections.is_empty() && document.is_encrypted() {
+        return Err(ExtractionError::Malformed(path.into()));
     }
     Ok(sections)
 }
@@ -519,6 +579,22 @@ mod tests {
     }
 
     #[test]
+    fn text_in_another_encoding_is_reported_as_such() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, content) in [
+            ("utf-16.txt", &b"\xff\xfeP\0r\0i\0c\0e\0"[..]),
+            ("header.csv", b"cliente,regi\xf3n\nAcme,Norte\n"),
+            ("row.csv", b"cliente\nMu\xf1oz\n"),
+        ] {
+            let path = root.path().join(name);
+            fs::write(&path, content).unwrap();
+            let kind = crate::document_kind(&path).unwrap();
+            let error = extract_document(&path, kind).unwrap_err();
+            assert!(matches!(error, ExtractionError::NotUtf8(_)), "{error}");
+        }
+    }
+
+    #[test]
     fn xlsx_locators_use_the_worksheet_row_numbers() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("offset.xlsx");
@@ -584,6 +660,26 @@ mod tests {
             extract_document(&path, DocumentKind::Docx),
             Err(ExtractionError::Limit(_))
         ));
+    }
+
+    #[test]
+    fn the_isolated_readers_output_is_not_read_byte_by_byte() {
+        struct CountReads<R>(R, usize);
+        impl<R: Read> Read for CountReads<R> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.1 += 1;
+                self.0.read(buffer)
+            }
+        }
+        let sections = vec![ExtractedSection {
+            text: "Protect margin. ".repeat(10_000),
+            locator: SourceLocator::document("Document body"),
+        }];
+        let output = serde_json::to_vec(&sections).unwrap();
+        let mut counted = CountReads(output.as_slice(), 0);
+        assert_eq!(parse_output(&mut counted).unwrap(), sections);
+        let reads = counted.1;
+        assert!(reads < 100, "{reads} reads for {} bytes", output.len());
     }
 
     #[test]

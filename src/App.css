@@ -956,6 +956,14 @@ button.prepare-card-header[aria-expanded="true"] {
   transform: rotate(180deg);
 }
 
+.prepare-card-alert {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 13px 13px;
+}
+
 .document-list {
   display: flex;
   flex-direction: column;
@@ -2723,6 +2731,17 @@ button.shortcut-chip {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+/* Beside Advice the narrow card has no room for one line, so the dot becomes a line break. */
+.scard:not(.open) .overlay-status-label:has(.time-left-dot) {
+  line-height: 1.2;
+}
+
+.scard:not(.open) .time-left-dot {
+  display: block;
+  height: 0;
+  overflow: hidden;
 }
 
 .mascot-state {

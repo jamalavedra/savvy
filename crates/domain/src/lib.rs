@@ -12,6 +12,9 @@ pub struct ClientWorkspace {
     pub name: String,
     pub folder_path: PathBuf,
     pub index_status: IndexStatus,
+    /// Why the last scan failed, in words for the user.
+    #[serde(default)]
+    pub index_problem: Option<String>,
     pub document_count: usize,
     pub last_indexed_at: Option<DateTime<Utc>>,
     pub active_brief_id: Option<EntityId>,
@@ -55,6 +58,7 @@ impl ClientWorkspace {
             name: name.into(),
             folder_path,
             index_status: IndexStatus::Pending,
+            index_problem: None,
             document_count: 0,
             last_indexed_at: None,
             active_brief_id: None,
@@ -225,6 +229,8 @@ pub struct NegotiationBrief {
 #[serde(rename_all = "camelCase")]
 pub struct SourceReadiness {
     pub index_status: IndexStatus,
+    /// Why the scan failed, in words for the user.
+    pub index_problem: Option<String>,
     pub document_count: usize,
     pub checked_at: Option<DateTime<Utc>>,
 }

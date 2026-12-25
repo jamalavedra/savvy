@@ -36,6 +36,36 @@ pub enum DossierError {
     TooLarge(PathBuf),
 }
 
+impl DossierError {
+    /// Says in the user's words why `root` could not be scanned. A file is named by its path
+    /// inside the folder, so the message never shows where the folder is.
+    pub fn explain(&self, root: &Path) -> String {
+        let unavailable = || "The folder is missing or cannot be opened.".to_owned();
+        let (path, reason) = match self {
+            Self::Limit => {
+                return format!(
+                    "The folder is too large or takes too long to read. \
+                     Savvy reads up to {MAX_DOCUMENTS} documents and {} MB.",
+                    MAX_SCAN_BYTES / 1024 / 1024
+                )
+            }
+            Self::FolderUnavailable(_) => return unavailable(),
+            Self::Read { path, .. } => (path, "could not be opened.".to_owned()),
+            Self::TooLarge(path) => (
+                path,
+                format!("is larger than {} MB.", MAX_FILE_BYTES / 1024 / 1024),
+            ),
+        };
+        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.into());
+        let inside = path.strip_prefix(canonical_root).unwrap_or(path);
+        // The folder itself could not be listed.
+        if inside.is_absolute() || inside.as_os_str().is_empty() {
+            return unavailable();
+        }
+        format!("{} {reason}", inside.display())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanReport {
     pub documents: Vec<SourceDocument>,
@@ -114,7 +144,8 @@ fn is_visible_entry(entry: &DirEntry) -> bool {
         return true;
     }
     let name = entry.file_name().as_encoded_bytes();
-    !name.starts_with(b".") && name != b"node_modules"
+    // Office keeps a "~$" lock file beside a document while it is open.
+    !name.starts_with(b".") && !name.starts_with(b"~$") && name != b"node_modules"
 }
 
 /// Document IDs and persisted paths are UTF-8, so non-UTF-8 names are ignored, not mangled.
@@ -373,6 +404,7 @@ mod tests {
         fs::write(root.path().join("brief.md"), "margin and timeline").expect("write markdown");
         fs::write(root.path().join("ignore.exe"), "no").expect("write ignored");
         fs::write(root.path().join(".secret.txt"), "no").expect("write hidden");
+        fs::write(root.path().join("~$brief.docx"), "no").expect("write lock file");
 
         let report = scan_folder(Uuid::new_v4(), root.path()).expect("scan dossier");
         assert_eq!(report.documents.len(), 1);
@@ -409,6 +441,20 @@ mod tests {
             scan_folder(Uuid::nil(), nested.path()),
             Err(DossierError::Limit)
         ));
+    }
+
+    #[test]
+    fn an_oversized_file_is_named_by_its_path_inside_the_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let file = Path::new("Decks").join("recording.pdf");
+        fs::create_dir(root.path().join("Decks")).unwrap();
+        let oversized = File::create(root.path().join(&file)).unwrap();
+        oversized.set_len(MAX_FILE_BYTES + 1).unwrap();
+        let error = scan_folder(Uuid::nil(), root.path()).unwrap_err();
+        assert_eq!(
+            error.explain(root.path()),
+            format!("{} is larger than 100 MB.", file.display())
+        );
     }
 
     #[test]
@@ -457,6 +503,29 @@ mod security_tests {
         // Root can bypass permission bits; ordinary desktop users cannot.
         if unsafe { libc::geteuid() } != 0 {
             assert!(matches!(result, Err(DossierError::Read { .. })));
+        }
+    }
+
+    #[test]
+    fn a_locked_file_is_named_without_showing_where_the_folder_is() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        // Root can bypass permission bits; ordinary desktop users cannot.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        for (locked, expected) in [
+            ("Notes/plan.md", "Notes/plan.md could not be opened."),
+            ("Notes", "Notes could not be opened."),
+            ("", "The folder is missing or cannot be opened."),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            fs::create_dir(root.path().join("Notes")).unwrap();
+            fs::write(root.path().join("Notes/plan.md"), "text").unwrap();
+            let locked = root.path().join(locked);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o0)).unwrap();
+            let error = scan_folder(Uuid::nil(), root.path()).unwrap_err();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(error.explain(root.path()), expected);
         }
     }
 

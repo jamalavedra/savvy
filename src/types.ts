@@ -5,6 +5,8 @@ export type ClientWorkspace = {
   name: string;
   folderPath: string;
   indexStatus: IndexStatus;
+  /** Why the last scan failed, in words for the user. */
+  indexProblem?: string | null;
   documentCount: number;
   lastIndexedAt: string | null;
   activeBriefId: string | null;
