@@ -166,7 +166,7 @@ describe("desktop billing command boundary", () => {
       screen.queryByRole("button", { name: "Monthly plan" }),
     ).not.toBeInTheDocument();
     expect(
-      screen.queryByText(/Your last payment was not completed/),
+      screen.queryByRole("region", { name: "Payment not completed" }),
     ).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Try checkout again" }),

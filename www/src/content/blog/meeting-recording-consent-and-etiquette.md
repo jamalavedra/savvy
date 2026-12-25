@@ -41,7 +41,7 @@ Two more layers apply before you get to legislation.
 
 Say it at the start, in one breath, and then move on. Something like:
 
-> "Before we begin: I use a notes assistant that transcribes the call on my machine so I can stay on our documents instead of typing. The transcript stays with me and is deleted after 30 days. Is that all right with you?"
+> "Before we begin: I use a meeting assistant so I can stay on our documents instead of typing. It sends the call's audio to a transcription service and parts of the transcript to an AI service. The copies on my computer are deleted after 30 days. Is that all right with you?"
 
 If they say yes, you are done. If they hesitate, offer to switch it off, and mean it. If they say no, stop the meeting in Savvy and take notes by hand. A call that starts with a small courtesy tends to go better than one that starts with a discovered recording.
 

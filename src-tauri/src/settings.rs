@@ -157,28 +157,7 @@ mod tests {
     #[test]
     fn old_settings_receive_transcription_defaults() {
         let settings: AppSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(settings.service_mode, ServiceMode::Byok);
-        assert_eq!(settings.transcription_provider, "deepgram");
-        assert_eq!(settings.transcription_model, "nova-3");
-        assert_eq!(settings.transcription_language, "multi");
-        assert_eq!(settings.codex_service_tier, "default");
-        assert_eq!(settings.recommendation_provider, "codex");
-        assert_eq!(settings.claude_model, "claude-sonnet-5");
-        assert_eq!(settings.claude_context_window, "200k");
-        assert_eq!(settings.guidance_folder, None);
-        assert_eq!(settings.selected_system_output_device, None);
-        assert_eq!(
-            settings.start_listening_shortcut,
-            if cfg!(target_os = "windows") {
-                "Control+Shift+M"
-            } else {
-                "Command+Shift+M"
-            }
-        );
-        assert_eq!(
-            settings.brief_generation_prompt,
-            DEFAULT_BRIEF_GENERATION_PROMPT
-        );
+        assert_eq!(settings, AppSettings::default());
     }
 
     #[test]

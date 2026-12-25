@@ -43,11 +43,11 @@ Between those, Savvy periodically re-reads your brief and notes against the last
 
 ## Install
 
-Download `Savvy_<version>_aarch64.dmg` from the [latest release](https://github.com/jamalavedra/savvy/releases/latest), open it, and drag Savvy to Applications.
+Download Savvy from the [latest release](https://github.com/jamalavedra/savvy/releases/latest).
 
-macOS requires version 13 or newer. Apple Silicon builds are released; Intel is buildable but unsupported.
+On a Mac, open `Savvy_<version>_aarch64.dmg` and drag Savvy to Applications. macOS 13 or newer is required. Apple Silicon builds are released; Intel is buildable but unsupported.
 
-Windows targets Windows 11 on Intel/AMD x64 PCs. Until a Windows release is published, download `savvy-windows-x64-preview` from a successful Verify workflow and run the included `Savvy_*_x64-setup.exe`. The installer runs for the current user and downloads WebView2 if needed. Preview installers do not have Authenticode signatures. Release updater artifacts use Savvy's existing updater signing key. Windows 10, ARM64, and WSL provider integration are not supported targets.
+On Windows 11 with an Intel or AMD x64 processor, run `Savvy_<version>_x64-setup.exe`. The installer runs for the current user and downloads WebView2 if needed. It has no Authenticode signature, so Windows may warn before it starts. Updates are checked against Savvy's updater signing key. Windows 10, ARM64, and WSL provider integration are not supported targets. To try a change before it is released, download `savvy-windows-x64-preview` from a successful Verify workflow.
 
 ## Building from source
 
@@ -80,11 +80,11 @@ If your preferred microphone is disconnected before a meeting starts, Savvy uses
 
 Using a Bluetooth headset's microphone can reduce the headset's playback quality while it records. Select your computer's built-in microphone or a USB microphone if you want to keep Bluetooth playback quality.
 
-CI runs the full test suite on macOS and Windows, builds an unsigned Windows preview installer, and runs `cargo check` on Linux. Linux's native meeting integrations remain disabled. Automated checks do not verify audio devices or desktop behavior.
+CI runs the Rust tests, Clippy and the desktop fixtures on macOS and Windows, builds an unsigned Windows preview installer, and runs the frontend, backend and browser checks and `cargo check` on Linux. Pull requests that cannot change the desktop app skip macOS. Linux's native meeting integrations remain disabled. Automated checks do not verify audio devices or desktop behavior.
 
 ## Windows release acceptance
 
-Before publishing the first Windows release, verify the following on a Windows 11 x64 PC using the installer artifact. These hardware checks remain outstanding until recorded against a specific build.
+Before publishing a Windows release, verify the following on a Windows 11 x64 PC using the installer artifact. These hardware checks remain outstanding until recorded against a specific build.
 
 - [ ] Install as a standard user, including on a machine without WebView2. Launch from the Start menu.
 - [ ] Save, replace, and delete a synthetic provider key. Relaunch to confirm persistence. Confirm no key appears in settings or logs.

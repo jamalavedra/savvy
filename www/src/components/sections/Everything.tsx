@@ -67,7 +67,7 @@ const ITEMS = [
   {
     n: 5,
     title: "Advice on demand",
-    body: "Press Advice, or the shortcut, for guidance based on your brief and recent conversation.",
+    body: "Press Advice for guidance based on your brief and recent conversation.",
     art: "art-dusk",
     vignette: <AdviceVignette />,
   },
