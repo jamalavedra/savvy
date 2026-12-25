@@ -648,7 +648,7 @@ struct GenerationSeed {
     cancelled: Option<(GenerationToken, u64)>,
 }
 
-fn emit_meeting_event(app: &AppHandle, event: savvy_domain::MeetingEvent) {
+fn emit_meeting_event(app: &AppHandle<impl tauri::Runtime>, event: savvy_domain::MeetingEvent) {
     if let Err(error) = app.emit("meeting://event", event) {
         log::warn!("could not emit meeting event: {error}");
     }
@@ -4716,7 +4716,7 @@ fn cancel_active_generation(app: &AppHandle, live: &mut LiveMeeting) {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn fail_generation(
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
     state: &AppState,
     token: GenerationToken,
     trigger: Trigger,
@@ -4731,7 +4731,7 @@ fn fail_generation(
     if let Some(sequence) = sequence {
         let event_message = if trigger == Trigger::Opportunity {
             log::warn!(
-                "opportunity generation failed session={} generation={} revision={}",
+                "opportunity generation failed session={} generation={} revision={}: {message}",
                 token.session_id,
                 token.generation_id,
                 token.transcript_revision
@@ -6190,7 +6190,9 @@ fn turn_failure(message: &serde_json::Value) -> Option<String> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn codex_server(app: &AppHandle) -> Result<std::sync::Arc<CodexAppServer>, String> {
+fn codex_server(
+    app: &AppHandle<impl tauri::Runtime>,
+) -> Result<std::sync::Arc<CodexAppServer>, String> {
     running_codex(&app.state::<AppState>().codex_server, CodexAppServer::start)
 }
 
@@ -6318,7 +6320,11 @@ fn spawn_provider_enhancement(app: AppHandle, pending: PendingGeneration, provid
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-async fn run_provider_enhancement(app: AppHandle, pending: PendingGeneration, provider: String) {
+async fn run_provider_enhancement(
+    app: AppHandle<impl tauri::Runtime>,
+    pending: PendingGeneration,
+    provider: String,
+) {
     let settings = app
         .state::<AppState>()
         .settings
@@ -6441,7 +6447,7 @@ async fn run_provider_enhancement(app: AppHandle, pending: PendingGeneration, pr
             if let Some(sequence) = terminal_sequence {
                 if trigger == Trigger::Opportunity {
                     log::warn!(
-                            "recommendation terminal=failed session={} generation={} revision={} provider={provider_label} elapsed_ms={elapsed_ms}",
+                            "recommendation terminal=failed session={} generation={} revision={} provider={provider_label} elapsed_ms={elapsed_ms}: {error}",
                             token.session_id,
                             token.generation_id,
                             token.transcript_revision
@@ -6510,7 +6516,7 @@ fn generate_provider_recommendation(
     provider: &str,
     model: &str,
     option: &str,
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
 ) -> Result<GeneratedRecommendation, String> {
     let token = pending.token;
     if !app
@@ -6591,7 +6597,7 @@ fn generate_provider_recommendation(
 
 /// The model has started answering: reading the notes is over, composing has begun.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn emit_thinking_phase(app: &AppHandle, token: GenerationToken) {
+fn emit_thinking_phase(app: &AppHandle<impl tauri::Runtime>, token: GenerationToken) {
     let sequence = app
         .state::<AppState>()
         .live_meeting
@@ -7019,7 +7025,7 @@ fn run_claude_live_json<T: DeserializeOwned>(
     context_window: &str,
     schema: &str,
     timeout_seconds: u64,
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
     token: GenerationToken,
 ) -> Result<T, String> {
     use std::process::Stdio;
@@ -8656,6 +8662,49 @@ mod tests {
         );
     }
 
+    /// Runs a request that fails because there is no hosted session. Returns the warning that
+    /// the user sees, if any.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn warning_after_failed_advice(live: LiveMeeting, trigger: Trigger) -> Option<String> {
+        use tauri::Listener;
+        let (app, pending) = asked_during(live, trigger);
+        let (sender, shown) = std::sync::mpsc::channel();
+        app.listen_any("meeting://provider-error", move |event| {
+            let _ = sender.send(serde_json::from_str(event.payload()).unwrap());
+        });
+        let request = run_provider_enhancement(app.handle().clone(), pending, "managed".into());
+        tauri::async_runtime::block_on(request);
+        shown.try_recv().ok()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn a_failed_scan_says_why_in_the_log_and_nowhere_else() {
+        logged_warnings();
+        let live = scan_meeting(&[10_000]);
+        let unsent = live.session.id;
+        let warning = warning_after_failed_advice(live, Trigger::Opportunity);
+        assert_eq!(warning, None);
+        let (app, scan) = asked_during(scan_meeting(&[10_000]), Trigger::Opportunity);
+        let (state, unsaved) = (app.state::<AppState>(), scan.token.session_id);
+        fail_generation(
+            app.handle(),
+            &state,
+            scan.token,
+            scan.request.trigger,
+            "disk full",
+        );
+        for (session, reason) in [
+            (unsent, "managed session is unavailable"),
+            (unsaved, "disk full"),
+        ] {
+            let logged = logged_warnings()
+                .into_iter()
+                .any(|warning| warning.contains(&session.to_string()) && warning.contains(reason));
+            assert!(logged, "{reason}");
+        }
+    }
+
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     #[ignore = "requires authenticated Codex and Claude CLIs"]
@@ -9384,8 +9433,8 @@ mod tests {
         app
     }
 
-    #[test]
-    fn preparation_scan_reads_only_the_client_folder() {
+    /// The warnings that this test run has logged so far.
+    fn logged_warnings() -> Vec<String> {
         struct Warnings(Mutex<Vec<String>>);
         impl log::Log for Warnings {
             fn enabled(&self, _: &log::Metadata<'_>) -> bool {
@@ -9397,9 +9446,17 @@ mod tests {
             fn flush(&self) {}
         }
         static WARNINGS: Warnings = Warnings(Mutex::new(Vec::new()));
-        log::set_logger(&WARNINGS).unwrap();
-        log::set_max_level(log::LevelFilter::Warn);
+        static INSTALLED: std::sync::Once = std::sync::Once::new();
+        INSTALLED.call_once(|| {
+            log::set_logger(&WARNINGS).unwrap();
+            log::set_max_level(log::LevelFilter::Warn);
+        });
+        WARNINGS.0.lock().unwrap().clone()
+    }
 
+    #[test]
+    fn preparation_scan_reads_only_the_client_folder() {
+        logged_warnings();
         let root = std::env::temp_dir().join(format!("savvy-client-scan-{}", Uuid::new_v4()));
         let client = ClientWorkspace::new("Client", root.join("client"));
         fs::create_dir_all(&client.folder_path).unwrap();
@@ -9442,8 +9499,9 @@ mod tests {
         assert!(rows(ContextSourceKind::Guideline, Uuid::nil()).is_empty());
         let guidance_opened = || {
             let path = guidance.to_string_lossy();
-            let warnings = WARNINGS.0.lock().unwrap();
-            warnings.iter().any(|warning| warning.contains(&*path))
+            logged_warnings()
+                .iter()
+                .any(|warning| warning.contains(&*path))
         };
         assert!(!guidance_opened());
         // Scanning the folder directly proves that the check above would have noticed.
