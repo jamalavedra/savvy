@@ -472,14 +472,19 @@ it("opens either audio permission pane without claiming a successful check", asy
   }
 });
 
-it.each([0, 0.3])(
-  "offers permission recovery after an undetected signal, level %s",
-  async (microphoneLevel) => {
+it.each([
+  ["Check signal", 0],
+  ["Check signal", 0.3],
+  // This one only asks the customer to speak, so silent meeting audio is fine.
+  ["Start transcription test", 0.3],
+])(
+  "offers permission recovery after an undetected signal, %s with level %s",
+  async (name, microphoneLevel) => {
     window.__TAURI_INTERNALS__ = {};
     try {
-      render(<AudioCheck managed microphoneOnly />);
+      render(<AudioCheck managed microphoneOnly={name === "Check signal"} />);
       await act(async () => {});
-      fireEvent.click(screen.getByRole("button", { name: "Check signal" }));
+      fireEvent.click(screen.getByRole("button", { name }));
       for (const status of ["listening", "finished"]) {
         act(() =>
           native.listener?.({
@@ -516,6 +521,35 @@ it.each([0, 0.3])(
     }
   },
 );
+
+it("blames permissions in setup only for the source that was tested", async () => {
+  render(<AudioCheck managed={false} microphoneOnly={false} configureInput />);
+  await act(async () => {});
+  window.__TAURI_INTERNALS__ = {};
+  onTestFinished(() => {
+    delete window.__TAURI_INTERNALS__;
+  });
+  const recovery = () =>
+    screen.queryByRole("button", { name: "Open microphone settings" });
+  fireEvent.click(screen.getByRole("button", { name: "Check signal" }));
+  emitCheck(CHECK_ONE, { status: "listening", systemLevel: 0 });
+  emitCheck(CHECK_ONE, { status: "finished" });
+  expect(screen.getByLabelText("Microphone signal status")).toHaveTextContent(
+    "Input detected",
+  );
+  expect(recovery()).toBeNull();
+
+  // Nobody was asked to play a sound yet.
+  fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+  const system = screen.getByLabelText("System audio signal status");
+  expect(system).toHaveTextContent("Not checked");
+  expect(recovery()).toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "Check signal" }));
+  emitCheck(CHECK_TWO, { status: "finished" });
+  expect(system).toHaveTextContent("No signal detected");
+  expect(recovery()).toBeVisible();
+});
 
 it.each(["Check signal", "Start transcription test"])(
   "shows permission recovery when %s is refused before capture starts",
@@ -637,7 +671,10 @@ const noTime = {
 } as ManagedAccount;
 const withTime = { ...noTime, meetingMsAvailable: 36_000_000 };
 
-function emitCheck(id: string, payload: { status: string; message?: string }) {
+function emitCheck(
+  id: string,
+  payload: { status: string; message?: string; systemLevel?: number },
+) {
   act(() =>
     native.listener?.({
       payload: {

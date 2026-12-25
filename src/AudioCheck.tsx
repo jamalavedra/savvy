@@ -250,6 +250,11 @@ export default function AudioCheck({
     reading.status === "passed" && Boolean(reading.transcript?.trim());
   const running =
     reading.status === "starting" || reading.status === "listening";
+  // Setup tests one source per step. A transcription test only asks for speech.
+  const testsMicrophone =
+    transcribing || !configureInput || step === "microphone";
+  const testsSystem =
+    !transcribing && !microphoneOnly && (!configureInput || step === "system");
   const outOfTime = managed && reading.message.includes("quota_exhausted");
   const message = outOfTime
     ? "The transcription test needs meeting time, and none is left. Check your balance in Account."
@@ -415,14 +420,13 @@ export default function AudioCheck({
             </p>
             {!transcribing && (
               <div className="audio-signal-list">
-                {(!configureInput || step === "microphone") &&
+                {testsMicrophone &&
                   signalRow(
                     "microphone",
                     "Microphone",
                     reading.microphoneLevel,
                   )}
-                {!microphoneOnly &&
-                  (!configureInput || step === "system") &&
+                {testsSystem &&
                   signalRow("system", "System audio", reading.systemLevel)}
               </div>
             )}
@@ -459,6 +463,9 @@ export default function AudioCheck({
                         ? "system"
                         : "transcription";
                     if (next === "transcription") stopCheck();
+                    // A check that ended before meeting audio was asked for says
+                    // nothing about it.
+                    else if (!running && !detected.system) resetCheck();
                     setStep(next);
                   }}
                 >
@@ -589,8 +596,8 @@ export default function AudioCheck({
           !outOfTime &&
           (reading.status === "failed" ||
             (reading.status === "finished" &&
-              (!detected.microphone ||
-                (!microphoneOnly && !detected.system)))) &&
+              ((testsMicrophone && !detected.microphone) ||
+                (testsSystem && !detected.system)))) &&
           Boolean(window.__TAURI_INTERNALS__) && (
             <div className="audio-check-recovery">
               <p className="audio-check-description">
