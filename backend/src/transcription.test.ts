@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { Duplex } from "node:stream";
 import { once } from "node:events";
 import { WebSocket, WebSocketServer } from "ws";
+import { transcriptionModels } from "../../src/lib/transcriptionModels.js";
 import { openServiceDatabase } from "./db.js";
 import { ServiceState } from "./state.js";
 import { configuration } from "./config.js";
@@ -370,6 +372,31 @@ test("upstream language selection fixes the supplier model and replaces caller q
   );
   assert.equal(url.searchParams.get("language"), "multi");
   assert.equal(url.searchParams.get("model"), "nova-3");
+});
+
+test("every language the app offers reaches the supplier unchanged", () => {
+  const app = readFileSync(
+    new URL("../../src/App.tsx", import.meta.url),
+    "utf8",
+  );
+  const picker = /const conversationLanguages = \[([\s\S]*?)\n\];/.exec(app);
+  assert.ok(picker);
+  // The app hides picker entries that no transcription model lists.
+  const listed = new Set(
+    Object.values(transcriptionModels).flatMap((models) =>
+      models.flatMap((model) => model.languages),
+    ),
+  );
+  const offered = [...picker[1]!.matchAll(/value: "([^"]+)"/g)]
+    .map((match) => match[1]!)
+    .filter((code) => listed.has(code));
+  assert.ok(offered.length);
+  const sent = offered.map((code) =>
+    new URL(upstreamUrl("wss://supplier/listen", code)).searchParams.get(
+      "language",
+    ),
+  );
+  assert.deepEqual(sent, offered);
 });
 
 test("idle and disabled accounts close supplier work without charging a silent tail", async (t) => {
