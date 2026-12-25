@@ -243,6 +243,32 @@ test("abnormal audio disconnect releases the reservation and allows a same-lease
   assert.equal(h.view().state, "active");
 });
 
+test("audio that ran ahead of the clock is charged once when another source carries on", (t) => {
+  for (const dropped of [false, true]) {
+    const h = fixture(t);
+    h.create();
+    // A stalled connection catches up: its last second arrives all at once.
+    const speak = (source: Source) => {
+      const row = requireSession(h.db, 1n, ID);
+      const generation = attachSource(h.state, row, source, h.state.clock());
+      onAudio(h.state, 1n, ID, source, 32_000, h.state.clock());
+      return generation;
+    };
+    const first = speak("microphone");
+    settleDisconnectedSource(h.state, 1n, ID, "microphone", first, dropped);
+    assert.equal(h.view().state, dropped ? "active" : "paused");
+    h.advance(300n);
+    expireStaleSessions(h.state);
+    reopenSession(h.state, requireSession(h.db, 1n, ID));
+    const second = speak("system");
+    settleDisconnectedSource(h.state, 1n, ID, "system", second);
+    assert.equal(h.view().settledMs, 1300n);
+    h.advance(1000n);
+    expireStaleSessions(h.state);
+    assert.equal(h.state.sessions.size, 0);
+  }
+});
+
 test("a mute or stop counts even if its own closing connections paused the meeting first", (t) => {
   for (const [action, state] of [
     ["pause", "paused"],

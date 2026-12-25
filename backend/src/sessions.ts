@@ -625,10 +625,12 @@ export function onAudio(
         session = requireSession(db, account, id);
       }
       if (session.billable_since_ms === null) {
+        // Audio that ran ahead of the clock is already charged up to its end.
+        const since = max(now, previousEnd);
         db.prepare(
           "UPDATE managed_sessions SET billable_since_ms=?,pause_reason=NULL,updated_at_ms=? WHERE id=?",
-        ).run(now, now, session.id);
-        session.billable_since_ms = now;
+        ).run(since, now, session.id);
+        session.billable_since_ms = since;
       }
       let exhausted = false;
       let reserved = session.reserved_ms;
@@ -1028,8 +1030,9 @@ export function expireStaleSessions(state: ServiceState) {
   state.db
     .prepare("DELETE FROM cancellation_tombstones WHERE expires_ms<=?")
     .run(now);
-  for (const id of state.sessions.keys())
-    if (!active.has(id)) state.sessions.delete(id);
+  // A meeting that reopens must still know up to where its audio is charged.
+  for (const [id, { deliveredUntilMs }] of state.sessions)
+    if (!active.has(id) && deliveredUntilMs <= now) state.sessions.delete(id);
   // An account quiet for two windows has no frame count or pacing debt left.
   for (const [account, { windowStartedMs }] of state.audioAdmissions)
     if (now - windowStartedMs >= 2n * FRAME_WINDOW_MS)
