@@ -608,6 +608,22 @@ describe("App", () => {
     );
   });
 
+  it("groups documents by folder when their paths use backslashes", async () => {
+    vi.spyOn(api, "listClientDocuments").mockResolvedValue([
+      { relativePath: "Finance\\q2.csv", kind: "csv", included: true },
+      { relativePath: "Finance\\2026\\q1.csv", kind: "csv", included: true },
+    ]);
+    render(<App />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Show documents" }),
+    );
+    expect(
+      await screen.findByRole("checkbox", { name: "Finance folder" }),
+    ).toBeChecked();
+    expect(screen.getByText("q2.csv")).toBeVisible();
+    expect(screen.getByText("q1.csv")).toBeVisible();
+  });
+
   it("blocks assistance across navigation while context selection is pending or failed, then retries", async () => {
     const saveOriginal = api.setClientDocumentSelection;
     let reject!: (reason: Error) => void;

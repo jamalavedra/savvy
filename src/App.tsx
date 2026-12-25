@@ -2200,7 +2200,7 @@ function ClientDocumentList({
                           }
                         />
                         <span className="document-name">
-                          {document.relativePath.split("/").pop()}
+                          {document.relativePath.split(/[\\/]/).pop()}
                         </span>
                         <span className="document-kind">
                           {document.kind
@@ -2223,7 +2223,7 @@ function ClientDocumentList({
 function groupDocuments(documents: ClientDocument[], rootLabel: string) {
   const groups = new Map<string, ClientDocument[]>();
   for (const document of documents) {
-    const slash = document.relativePath.indexOf("/");
+    const slash = document.relativePath.search(/[\\/]/);
     const key = slash === -1 ? "" : document.relativePath.slice(0, slash);
     groups.set(key, [...(groups.get(key) ?? []), document]);
   }
