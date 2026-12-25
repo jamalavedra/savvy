@@ -4314,7 +4314,9 @@ fn add_objective(brief: &mut NegotiationBrief, objective: &str) {
     let objective = objective.trim();
     if !objective.is_empty() {
         let text = &brief.document_content;
-        brief.document_content = format!("## Objective for this meeting\n\n{objective}\n\n{text}");
+        brief.document_content = format!(
+            "## Objective for this meeting, before any objective below\n\n{objective}\n\n{text}"
+        );
     }
 }
 
@@ -4341,6 +4343,7 @@ fn process_transcript_turn_inner(
     allow_tail: bool,
 ) -> Result<TranscriptUpdate, String> {
     let session_id = turn.session_id;
+/// The heading ranks it: next to a brief's own objective, the model otherwise follows that one.
     let (transcript_sequence, seed) = {
         let mut guard = state
             .live_meeting
@@ -8636,7 +8639,7 @@ mod tests {
         add_objective(&mut request.brief, " Agree on a start date ");
         assert_eq!(
             request.to_wire().brief_markdown,
-            "## Objective for this meeting\n\nAgree on a start date\n\n# Renewal brief"
+            "## Objective for this meeting, before any objective below\n\nAgree on a start date\n\n# Renewal brief"
         );
     }
 
