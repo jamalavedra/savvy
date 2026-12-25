@@ -162,28 +162,77 @@ function textFields(value: Record<string, unknown>): string {
     .map(([key, item]) => `**${key}:** ${String(item)}`)
     .join("\n\n");
 }
-function cleanHtml(value: string): string {
-  return value
-    .replace(/<br\s*\/?\s*>/gi, "\n")
-    .replace(/<\/p\s*>/gi, "\n\n")
-    .replace(/<[^>]+>/g, "")
-    .replace(
-      /&(?:amp|lt|gt|quot|#39);/g,
-      (match) =>
-        ({
-          "&amp;": "&",
-          "&lt;": "<",
-          "&gt;": ">",
-          "&quot;": '"',
-          "&#39;": "'",
-        })[match] ?? match,
-    );
+// HTML's names for the characters mail uses, each followed by its character.
+const ENTITIES = new Map(
+  (
+    "amp& lt< gt> quot\" apos' nbsp\u00a0 iexcl¡ cent¢ pound£ curren¤ yen¥ " +
+    "brvbar¦ sect§ uml¨ copy© ordfª laquo« not¬ shy\u00ad reg® macr¯ deg° " +
+    "plusmn± sup2² sup3³ acute´ microµ para¶ middot· cedil¸ sup1¹ ordmº " +
+    "raquo» frac14¼ frac12½ frac34¾ iquest¿ AgraveÀ AacuteÁ AcircÂ AtildeÃ " +
+    "AumlÄ AringÅ AEligÆ CcedilÇ EgraveÈ EacuteÉ EcircÊ EumlË IgraveÌ " +
+    "IacuteÍ IcircÎ IumlÏ ETHÐ NtildeÑ OgraveÒ OacuteÓ OcircÔ OtildeÕ " +
+    "OumlÖ times× OslashØ UgraveÙ UacuteÚ UcircÛ UumlÜ YacuteÝ THORNÞ " +
+    "szligß agraveà aacuteá acircâ atildeã aumlä aringå aeligæ ccedilç " +
+    "egraveè eacuteé ecircê eumlë igraveì iacuteí icircî iumlï ethð " +
+    "ntildeñ ograveò oacuteó ocircô otildeõ oumlö divide÷ oslashø ugraveù " +
+    "uacuteú ucircû uumlü yacuteý thornþ yumlÿ ndash– mdash— lsquo‘ rsquo’ " +
+    "sbquo‚ ldquo“ rdquo” bdquo„ bull• hellip… euro€ trade™ zwnj\u200c " +
+    "zwj\u200d"
+  )
+    .split(" ")
+    .map((entry) => [entry.slice(0, -1), entry.slice(-1)]),
+);
+const BLOCK_TAGS = new Set(
+  (
+    "address article aside blockquote center dd div dl dt fieldset figcaption " +
+    "figure footer form h1 h2 h3 h4 h5 h6 header hr li main nav ol p pre " +
+    "section table tr ul"
+  ).split(" "),
+);
+// Anyone can send a mail, and one slow match would stop the service for everybody.
+// So a comment, style or tag that never ends takes the rest of the text: a pattern
+// that gave up on it would scan that rest again from every later "<".
+const HIDDEN_HTML =
+  /<!--[\s\S]*?(?:-->|$)|<(script|style|title)\b(?:[^>]*\/>|[\s\S]*?(?:<\/\1\b[^>]*(?:>|$)|$))/gi;
+const SPACE_OR_PRE = /\s+|<pre\b[\s\S]*?(?:<\/pre\b|$)/gi;
+const TAG =
+  /<\/?([a-z][^\s/>]*)[^>=]*(?:=\s*(?:"[^"]*"|'[^']*')?[^>=]*)*(?:>|$)|<[!?/][^>]*(?:>|$)/gi;
+const ENTITY = /&(#\d+|#x[\da-f]+|[a-z][\da-z]*);/gi;
+
+function entityText(name: string): string | undefined {
+  if (!name.startsWith("#")) return ENTITIES.get(name);
+  const code = Number(name.slice(1).replace(/^x/i, "0x"));
+  const valid =
+    code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code < 0xe000);
+  return valid ? String.fromCodePoint(code) : "\ufffd";
+}
+/** The text a page or a fragment shows: blocks become paragraphs, breaks lines. */
+function cleanHtml(html: string): string {
+  return html
+    .replace(HIDDEN_HTML, "")
+    .replace(SPACE_OR_PRE, (match) => (match.startsWith("<") ? match : " "))
+    .replace(TAG, (_tag, name?: string) => {
+      const tag = name?.toLowerCase() ?? "";
+      if (tag === "br") return "\n";
+      if (tag === "td" || tag === "th") return " ";
+      return BLOCK_TAGS.has(tag) ? "\n\n" : "";
+    })
+    .replace(ENTITY, (entity, name: string) => entityText(name) ?? entity)
+    .split("\n")
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 function base64Text(value: string): string {
   return Buffer.from(
     value.replace(/-/g, "+").replace(/_/g, "/"),
     "base64",
   ).toString("utf8");
+}
+function outlookText(message: Record<string, unknown>): string {
+  const { contentType, content } = record(message.body ?? {});
+  return contentType === "text" ? str(content) : cleanHtml(str(content));
 }
 /** A thread's messages. One without text, such as a lone attachment, is marked. */
 function threadText(messages: string[]): string {
@@ -791,6 +840,8 @@ export class ComposioSources {
         kind === "note" ? "HubSpot note" : title,
       );
       modifiedAt = str(data.updatedAt) || null;
+      if (typeof props.hs_note_body === "string")
+        props.hs_note_body = cleanHtml(props.hs_note_body);
       content = textFields(props);
       url = str(data.url ?? data.webUrl);
     } else if (name === "gong") {
@@ -874,13 +925,7 @@ export class ComposioSources {
       const messages = list(data.value);
       title = str(messages[0]?.subject, "Outlook thread");
       modifiedAt = str(messages.at(-1)?.lastModifiedDateTime) || null;
-      content = sourceText(
-        threadText(
-          messages.map((message) =>
-            cleanHtml(str(record(message.body ?? {}).content)),
-          ),
-        ),
-      );
+      content = sourceText(threadText(messages.map(outlookText)));
       url = str(messages[0]?.webLink);
       if (data["@odata.nextLink"])
         throw new ApiError(

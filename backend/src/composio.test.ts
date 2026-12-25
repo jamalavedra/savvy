@@ -1078,6 +1078,66 @@ async function imported(
   return content.split("\n\n").slice(2).join("\n\n");
 }
 
+test("HTML mail and notes are saved as readable text", async (t) => {
+  const h = fixture(t);
+  const html = `<html><head><title>Mail</title>
+    <style type="text/css"><!-- P {margin-top:0;} --></style></head>
+    <body><!--[if mso]>Office only<![endif]--><script>track("x > y")</script>
+    <div title="a > b">Legal&nbsp;signed
+      today</div><div>Second <b>line</b><br>Caf&eacute; &#8364;5&#x21; &lt;ok&gt; R&D</div>
+    <table><tr><td>Price</td><td>24,000</td></tr></table>
+    <pre>1. Sign
+2. Pay</pre><font color="red>Bye</font></body></html>`;
+  const text =
+    "Legal signed today\n\nSecond line\nCaf\u00e9 \u20ac5! <ok> R&D\n\n" +
+    "Price 24,000\n\n1. Sign\n2. Pay\n\nBye";
+  assert.equal(
+    await imported(h, "outlook", {
+      value: [{ body: { contentType: "html", content: html } }],
+    }),
+    text,
+  );
+  assert.equal(
+    await imported(h, "gmail", {
+      messages: [{ payload: part("text/html", html) }],
+    }),
+    text,
+  );
+  assert.equal(
+    await imported(h, "hubspot", { properties: { hs_note_body: html } }),
+    `**hs_note_body:** ${text}`,
+  );
+  const plain = "Reply to Maya <maya@example.test>\nby Friday";
+  assert.equal(
+    await imported(h, "outlook", {
+      value: [{ body: { contentType: "text", content: plain } }],
+    }),
+    plain,
+  );
+});
+
+test("HTML that never ends cannot hold up the service", async (t) => {
+  const h = fixture(t);
+  const many = (text: string) => text.repeat(60_000);
+  for (const [name, html] of Object.entries({
+    bracket: many("<"),
+    tag: many("<a "),
+    declaration: many("<!"),
+    comment: many("<!--"),
+    preformatted: many("<pre>"),
+    style: many("<style>"),
+    "end of a style": `<style>${many("</style")}`,
+    "space in a tag": `<br${many(" ")}`,
+  })) {
+    const started = performance.now();
+    await imported(h, "outlook", {
+      value: [{ body: { content: "kept" } }, { body: { content: html } }],
+    });
+    // Milliseconds, or many seconds if each "<" makes it scan the rest again.
+    assert.ok(performance.now() - started < 1000, name);
+  }
+});
+
 test("a mail thread keeps a message without text and is refused only without any", async (t) => {
   const h = fixture(t);
   const empty = {
