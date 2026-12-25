@@ -16,7 +16,8 @@ use tokio_tungstenite::{
 };
 
 const ASSUMED_CONFIDENCE: f32 = 0.8;
-const MAX_PROVIDER_MESSAGE: usize = 65_536;
+/// AssemblyAI lists every word of a turn in about 100 bytes, so a full MAX_TRANSCRIPT_BYTES fits.
+const MAX_PROVIDER_MESSAGE: usize = 262_144;
 const MAX_TRANSCRIPT_BYTES: usize = 8_192;
 const MAX_TRANSCRIPT_WORDS: usize = 256;
 const MAX_RECONCILE_HISTORY: usize = 32;
@@ -243,7 +244,7 @@ fn echo_match(
     if microphone_words.is_empty() {
         return None;
     }
-    if microphone_words.len() > MAX_TRANSCRIPT_WORDS * 2 {
+    if microphone_words.len() > MAX_TRANSCRIPT_WORDS * 4 {
         return None;
     }
     let candidates = system
@@ -914,15 +915,20 @@ fn parse_provider_message(
         return None;
     }
     let value: Value = serde_json::from_str(message).ok()?;
-    let transcript = match provider {
+    let mut transcript = match provider {
         StreamingProvider::Deepgram => parse_deepgram(value, configured_language, source),
         StreamingProvider::AssemblyAi => parse_assembly_ai(value, configured_language, source),
     }?;
-    (transcript.text.len() <= MAX_TRANSCRIPT_BYTES
-        && transcript.language.len() <= 32
-        && transcript.end_ms >= transcript.start_ms
-        && transcript.end_ms - transcript.start_ms <= 300_000
-        && normalized_words(&transcript.text).len() <= MAX_TRANSCRIPT_WORDS)
+    // Someone who talks without a pause makes one long turn. Cut it at the limits, never drop it.
+    let mut kept = transcript.text.len().min(MAX_TRANSCRIPT_BYTES);
+    while !transcript.text.is_char_boundary(kept) {
+        kept -= 1;
+    }
+    transcript.text.truncate(kept);
+    transcript.end_ms = transcript
+        .end_ms
+        .min(transcript.start_ms.saturating_add(300_000));
+    (transcript.language.len() <= 32 && transcript.end_ms >= transcript.start_ms)
         .then_some(transcript)
 }
 
@@ -1000,9 +1006,6 @@ fn parse_assembly_ai(
         return None;
     }
     let words = value.get("words").and_then(Value::as_array);
-    if words.is_some_and(|words| words.len() > MAX_TRANSCRIPT_WORDS) {
-        return None;
-    }
     let start_ms = words
         .and_then(|words| words.first())
         .and_then(|word| word.get("start"))
@@ -1615,22 +1618,44 @@ mod tests {
     }
 
     #[test]
-    fn rejects_oversized_supplier_fields_and_bounds_event_and_turn_work() {
-        let message = |text: &str| {
-            serde_json::json!({"type":"Turn", "transcript":text, "end_of_turn":true}).to_string()
+    fn a_long_assembly_ai_turn_is_kept_and_cut_only_at_the_size_limit() {
+        let turn = |word: &str, count: usize| {
+            let words = (0..count).map(|index| {
+                let start = index * 400;
+                serde_json::json!({"text":word, "start":start, "end":start + 300, "confidence":0.9,
+                    "word_is_final":true})
+            });
+            let message = serde_json::json!({"type":"Turn", "end_of_turn":true,
+                "transcript":vec![word; count].join(" "), "words":words.collect::<Vec<_>>()});
+            let provider = StreamingProvider::AssemblyAi;
+            parse_provider_message(provider, &message.to_string(), "en", AudioSource::System)
         };
-        for text in [
-            "a".repeat(MAX_TRANSCRIPT_BYTES + 1),
-            "word ".repeat(MAX_TRANSCRIPT_WORDS + 1),
-        ] {
-            assert!(parse_provider_message(
-                StreamingProvider::AssemblyAi,
-                &message(&text),
-                "en",
-                AudioSource::Microphone
-            )
-            .is_none());
-        }
+        // Seven minutes without a pause.
+        let long = turn("word", 1_000).expect("a long turn is kept");
+        assert_eq!(long.text, vec!["word"; 1_000].join(" "));
+        assert_eq!(long.kind, TranscriptEventKind::TurnFinal);
+        let endless = turn("després", 1_200).expect("an endless turn is cut");
+        assert!((8_180..=MAX_TRANSCRIPT_BYTES).contains(&endless.text.len()));
+    }
+
+    #[test]
+    fn the_echo_of_a_long_turn_is_recognised() {
+        let now = Instant::now();
+        let speech = (0..700)
+            .map(|index| format!("w{index}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut reconciler = CrossStreamReconciler::new(true);
+        reconciler.push(transcript(AudioSource::System, &speech, 0, 280_000), now);
+        let echo = transcript(AudioSource::Microphone, &speech, 0, 280_000);
+        assert!(matches!(
+            reconciler.push(echo, now)[..],
+            [ReconciledTranscript::Suppressed { .. }]
+        ));
+    }
+
+    #[test]
+    fn rejects_oversized_supplier_fields_and_bounds_event_and_turn_work() {
         assert!(parse_provider_message(StreamingProvider::Deepgram,
             r#"{"type":"Results","start":1e100,"duration":1e100,"channel":{"alternatives":[{"transcript":"test"}]}}"#,
             "en", AudioSource::Microphone).is_none());
