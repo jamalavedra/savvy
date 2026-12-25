@@ -486,12 +486,8 @@ export class ComposioSources {
     const accountId = input(body.accountId, "account", 120);
     await this.active(account, name, accountId);
     let data: Record<string, unknown>;
-    const offset =
-      cursor && ["salesforce", "outlook"].includes(name) ? Number(cursor) : 0;
-    if (
-      ["salesforce", "outlook"].includes(name) &&
-      (!Number.isSafeInteger(offset) || offset < 0 || offset > 1980)
-    )
+    const offset = cursor && name === "salesforce" ? Number(cursor) : 0;
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > 1980)
       throw new ApiError(
         "invalid_request",
         "invalid search cursor",
@@ -566,8 +562,9 @@ export class ComposioSources {
           value: `"${query.replaceAll('"', "")}"`,
         },
         { in: "query", name: "$top", value: 20 },
-        ...(offset
-          ? [{ in: "query" as const, name: "$skip", value: offset }]
+        // Graph refuses $skip together with $search.
+        ...(cursor
+          ? [{ in: "query" as const, name: "$skiptoken", value: cursor }]
           : []),
       ]);
     } else if (name === "notion") {
@@ -693,6 +690,10 @@ export class ComposioSources {
       paging.next && typeof paging.next === "object"
         ? record(paging.next).after
         : undefined;
+    // Microsoft Graph gives a link to the next page; only its token is new.
+    const graphCursor = new URLSearchParams(
+      str(data["@odata.nextLink"]).split("?")[1],
+    ).get("$skiptoken");
     const gongCursor =
       data.records &&
       typeof data.records === "object" &&
@@ -704,7 +705,7 @@ export class ComposioSources {
         ...new Map(records.map((item) => [item.recordId, item])).values(),
       ],
       nextCursor:
-        name === "salesforce" || name === "outlook"
+        name === "salesforce"
           ? items.length === 20 && offset < 1980
             ? String(offset + 20)
             : null
@@ -713,7 +714,8 @@ export class ComposioSources {
                 data.next_cursor ??
                 data.cursor ??
                 gongCursor ??
-                next,
+                next ??
+                graphCursor,
             ) || null,
     };
   }

@@ -538,6 +538,38 @@ test("Notion search uses the page title property", async (t) => {
   assert.equal(unrelated.records.length, 0);
 });
 
+test("Outlook search continues with the token of the next page", async (t) => {
+  const h = fixture(t);
+  h.setResponse(({ parameters }: { parameters: { name: string }[] }) => ({
+    value: [{ id: "message-1", conversationId: "thread-1", subject: "Acme" }],
+    ...(parameters.some(({ name }) => name === "$skiptoken")
+      ? {}
+      : {
+          "@odata.nextLink":
+            "https://graph.microsoft.com/v1.0/me/messages?$search=%22Acme%22&$top=20&$skiptoken=MSZZVlE%3d",
+        }),
+  }));
+  const search = {
+    provider: "outlook",
+    kind: "thread",
+    accountId: "account-one",
+    query: "Acme",
+  };
+  const first = await h.service.search(1n, search);
+  assert.equal(first.nextCursor, "MSZZVlE=");
+  const last = await h.service.search(1n, {
+    ...search,
+    cursor: first.nextCursor,
+  });
+  assert.equal(last.records.length, 1);
+  assert.equal(last.nextCursor, null);
+  // Graph refuses $skip in a search and wants the rest of the query repeated.
+  assert.deepEqual(h.proxyCalls[1].parameters, [
+    ...(h.proxyCalls[0].parameters as object[]),
+    { in: "query", name: "$skiptoken", value: "MSZZVlE=" },
+  ]);
+});
+
 test("Notion rejects an empty body before adding the page title and URL", async (t) => {
   const h = fixture(t);
   for (const blocks of [
