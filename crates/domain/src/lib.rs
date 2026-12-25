@@ -275,7 +275,8 @@ impl LanguagePolicy {
     pub fn response_language(&self) -> &str {
         match self {
             Self::Fixed { language } => language,
-            Self::Auto { preferred } => preferred,
+            // Follows the conversation. `preferred` is only there for the stored shape.
+            Self::Auto { .. } => "multi",
         }
     }
 }

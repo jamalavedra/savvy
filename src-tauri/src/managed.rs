@@ -1330,11 +1330,16 @@ fn read_service_response(
         MAX_AUTH_RESPONSE_BYTES
     };
     let body: serde_json::Value = bounded_json(response, limit)
-        .map_err(|error| typed_error("provider_unavailable", &error))?;
+        .map_err(|error| format!("could not reach the Savvy service: {error}"))?;
     if status.is_success() {
         return Ok(body);
     }
-    let code = body["code"].as_str().unwrap_or("provider_unavailable");
+    // Every refusal of the service has a code. Without one, something else answered for it.
+    let Some(code) = body["code"].as_str() else {
+        return Err(format!(
+            "could not reach the Savvy service: it answered {status}"
+        ));
+    };
     let message = body["message"]
         .as_str()
         .unwrap_or("the Savvy service returned an error");
@@ -1435,8 +1440,10 @@ pub fn generate_brief_for_job(
         .lock()
         .map_err(|_| "request lock")?
         .push(key.clone());
+    let mut may_be_paid = was_pending;
     let outcome = match service_post("/v1/briefs", &body) {
         Err(error) if error.starts_with("could not reach the Savvy service") => {
+            may_be_paid = true;
             service_post("/v1/briefs", &body)
         }
         result => result,
@@ -1451,8 +1458,9 @@ pub fn generate_brief_for_job(
     let response = match outcome {
         Ok(response) => response,
         Err(error) => {
+            let refused = |codes: &[&str]| codes.iter().any(|code| error.starts_with(code));
             // Ambiguous delivery and an in-flight server request retain the same key.
-            if [
+            if refused(&[
                 "invalid_request:",
                 "context_too_large:",
                 "quota_exhausted:",
@@ -1460,9 +1468,10 @@ pub fn generate_brief_for_job(
                 "no_seat:",
                 "funding_mismatch:",
                 "funding_unavailable:",
-            ]
-            .iter()
-            .any(|code| error.starts_with(code))
+            ])
+            // The service can say these before it looks at the key, so they do not tell what
+            // became of an earlier delivery.
+            || !may_be_paid && refused(&["provider_unavailable:", "rate_limited:"])
             {
                 BRIEF_RETRY
                     .lock()
@@ -1652,6 +1661,16 @@ pub fn stop_session(session_id: &str) -> Result<SessionView, String> {
         bindings.remove(session_id);
     }
     result
+}
+
+/// Takes back a hosted resume whose meeting could not record. Pausing costs nothing and leaves
+/// Resume open; stopping is final. Blocks on two service round-trips, like `stop_session`.
+pub fn undo_resume(session_id: &str, can_resume_again: bool) -> Result<SessionView, String> {
+    if can_resume_again {
+        session_action(session_id, "pause")
+    } else {
+        stop_session(session_id)
+    }
 }
 
 /// The access token for the relay WebSocket. Kept separate from the HTTP
@@ -1951,7 +1970,8 @@ mod issuer_tests {
         let headers = format!("Content-Length: {}\r\n", body.len());
         assert!(read_service_response(response(200, &headers, body.as_bytes())).is_ok());
         let error = read_service_response(response(500, &headers, body.as_bytes())).unwrap_err();
-        assert!(error.contains("provider_unavailable") && error.contains("byte limit"));
+        assert!(error.starts_with("could not reach the Savvy service: "));
+        assert!(error.contains("byte limit"));
         let error = read_service_response(response(413, "Content-Length: 0\r\n", b"")).unwrap_err();
         assert!(error.contains("context_too_large"));
     }
@@ -2787,6 +2807,46 @@ mod issuer_tests {
             BRIEF_RETRY.lock().unwrap().is_empty(),
             "a rejected brief must not block sign-out"
         );
+        let supplier_failed = (
+            503,
+            serde_json::json!({"code":"provider_unavailable","message":"brief timed out"}),
+        );
+        // A brief that fails after the first `replies` succeeds when the user tries again.
+        let keys_of_both_tries = |name: &str, replies: &[(u16, serde_json::Value)]| {
+            let before = requests.lock().unwrap().len();
+            let request = brief_request(name);
+            responses.lock().unwrap().extend(replies.iter().cloned());
+            let error = generate_brief(&request).unwrap_err();
+            assert!(error.starts_with("provider_unavailable:"), "{error}");
+            let kept = !BRIEF_RETRY.lock().unwrap().is_empty();
+            let paid = (200, brief_response.clone());
+            responses.lock().unwrap().push_back(paid);
+            generate_brief(&request).unwrap();
+            acknowledge_brief(&request);
+            let sent = requests.lock().unwrap()[before..]
+                .iter()
+                .filter(|r| r.starts_with("POST /v1/briefs"))
+                .map(|r| r.split_once("\r\n\r\n").unwrap().1.to_owned())
+                .map(|body| serde_json::from_str::<serde_json::Value>(&body).unwrap())
+                .map(|body| body["idempotencyKey"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            (sent, kept)
+        };
+        // Nothing is charged for a brief that failed, so the next try is a new request.
+        let failed = std::slice::from_ref(&supplier_failed);
+        let (sent, kept) = keys_of_both_tries("supplier-failed", failed);
+        assert!(!kept, "a failed brief must not block sign-out");
+        assert_eq!(sent.len(), 2);
+        assert_ne!(sent[0], sent[1]);
+        // A gateway answered in place of the service, which may have finished the brief.
+        let gateway = (502, serde_json::json!({"error":"bad gateway"}));
+        let (sent, kept) = keys_of_both_tries("reply-lost", &[gateway, supplier_failed]);
+        assert!(
+            kept,
+            "a brief that may have been paid for must still be found"
+        );
+        assert_eq!(sent.len(), 3);
+        assert!(sent.iter().all(|key| *key == sent[0]));
 
         let summary = serde_json::json!({
             "identity":{"issuer":context.config.issuer_url,"subject":"account-b"},
@@ -2829,6 +2889,22 @@ mod issuer_tests {
             take_prepared("funded-session").unwrap().0.funding,
             Some(seat.clone())
         );
+        responses
+            .lock()
+            .unwrap()
+            .extend([(200, session.clone()), (200, session.clone())]);
+        undo_resume("funded-session", true).unwrap();
+        assert!(requests
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .starts_with("POST /v1/sessions/funded-session/pause "));
+        // The payer stays bound for the next resume.
+        assert!(SESSION_FUNDING
+            .lock()
+            .unwrap()
+            .contains_key("funded-session"));
         responses
             .lock()
             .unwrap()

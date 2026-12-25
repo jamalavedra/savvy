@@ -141,6 +141,9 @@ struct AppState {
 enum CodexFailure {
     Superseded,
     TimedOut,
+    /// Codex says why a turn ended without an answer. It can take the next one.
+    TurnFailed(String),
+    /// Codex is gone or its messages make no sense, so the next request starts it again.
     Fatal(String),
 }
 
@@ -164,7 +167,7 @@ impl std::fmt::Display for CodexFailure {
         match self {
             Self::Superseded => formatter.write_str("recommendation was superseded"),
             Self::TimedOut => formatter.write_str("Codex app-server timed out"),
-            Self::Fatal(message) => formatter.write_str(message),
+            Self::TurnFailed(message) | Self::Fatal(message) => formatter.write_str(message),
         }
     }
 }
@@ -199,8 +202,10 @@ struct CodexAppServer {
     stdin: Mutex<std::process::ChildStdin>,
     lines: flume::Receiver<String>,
     next_request_id: std::sync::atomic::AtomicU64,
-    threads: Mutex<HashMap<Uuid, String>>,
+    /// One for each meeting and model, because a thread keeps the model it started with.
+    threads: Mutex<HashMap<(Uuid, String), String>>,
     active_turn: Mutex<Option<(String, String)>>,
+    /// Held by whoever reads `lines`. What Codex writes in between is dropped.
     run_lock: Mutex<()>,
     temp_dir: PathBuf,
 }
@@ -660,7 +665,7 @@ struct GenerationSeed {
     cancelled: Option<(GenerationToken, u64)>,
 }
 
-fn emit_meeting_event(app: &AppHandle, event: savvy_domain::MeetingEvent) {
+fn emit_meeting_event(app: &AppHandle<impl tauri::Runtime>, event: savvy_domain::MeetingEvent) {
     if let Err(error) = app.emit("meeting://event", event) {
         log::warn!("could not emit meeting event: {error}");
     }
@@ -732,23 +737,40 @@ async fn get_recommendation_provider_status(
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn recommendation_provider_status() -> Vec<ProviderHealth> {
+    provider_status(provider_process::find, |binary| {
+        provider_process::command(binary)
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn provider_status(
+    find: impl Fn(&str) -> Result<PathBuf, String>,
+    command: impl Fn(&Path) -> Result<std::process::Command, String>,
+) -> Vec<ProviderHealth> {
     [
         ("codex", "Codex CLI", &["login", "status"][..]),
         ("claude", "Claude Code", &["auth", "status", "--json"][..]),
     ]
     .into_iter()
     .map(|(provider, display_name, auth_args)| {
-        let Ok(binary) = provider_process::find(provider) else {
-            return ProviderHealth {
-                provider: provider.into(),
-                available: false,
-                credential_present: false,
-                message: format!("{display_name} is not installed or not on PATH"),
-            };
+        let unavailable = |message| ProviderHealth {
+            provider: provider.into(),
+            available: false,
+            credential_present: false,
+            message,
         };
-        let version = provider_process::command(&binary)
+        let Ok(binary) = find(provider) else {
+            return unavailable(format!("{display_name} is not installed or not on PATH"));
+        };
+        let mut version = match command(&binary) {
+            Ok(command) => command,
+            // Signing in does not help a CLI that cannot start.
+            Err(error) => return unavailable(format!("{display_name} · {error}")),
+        };
+        let version = version
+            .arg("--version")
+            .output()
             .ok()
-            .and_then(|mut command| command.arg("--version").output().ok())
             .filter(|output| output.status.success())
             .and_then(|output| {
                 String::from_utf8_lossy(&output.stdout)
@@ -756,7 +778,7 @@ fn recommendation_provider_status() -> Vec<ProviderHealth> {
                     .find(|part| part.chars().next().is_some_and(char::is_numeric))
                     .map(str::to_owned)
             });
-        let auth = provider_process::command(binary)
+        let auth = command(&binary)
             .ok()
             .and_then(|mut command| command.args(auth_args).output().ok());
         let authenticated = auth.as_ref().is_some_and(|output| {
@@ -804,6 +826,18 @@ fn choose_healthy_provider(
         })
         .map(|health| health.provider.clone())
         .ok_or_else(|| "no installed recommendation provider is authenticated".into())
+}
+
+/// The provider to save at startup in place of the chosen one: another that is signed in, if the
+/// chosen one is not installed. A provider that is only signed out stays the user's choice.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn replacement_provider(
+    chosen: &str,
+    providers: &[ProviderHealth],
+    is_installed: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let provider = choose_healthy_provider(chosen, providers).ok()?;
+    (provider != chosen && !is_installed(chosen)).then_some(provider)
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -4881,7 +4915,7 @@ fn cancel_active_generation(app: &AppHandle, live: &mut LiveMeeting) {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn fail_generation(
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
     state: &AppState,
     token: GenerationToken,
     trigger: Trigger,
@@ -4896,7 +4930,7 @@ fn fail_generation(
     if let Some(sequence) = sequence {
         let event_message = if trigger == Trigger::Opportunity {
             log::warn!(
-                "opportunity generation failed session={} generation={} revision={}",
+                "opportunity generation failed session={} generation={} revision={}: {message}",
                 token.session_id,
                 token.generation_id,
                 token.transcript_revision
@@ -5336,6 +5370,7 @@ fn is_terminal_managed_failure(message: &str) -> bool {
         "session_conflict",
         "session_ended",
         "payment_pending",
+        "no_seat",
         "assistance_paused",
         "capture_unavailable",
     ]
@@ -5353,6 +5388,8 @@ fn managed_stream_message(message: &str, label: &str) -> String {
         format!("Savvy assistance paused: {label} capture stopped supplying audio. {recovery}")
     } else if message.contains("quota_exhausted") {
         "Savvy assistance paused: your included time ran out. Add time, then explicitly resume the meeting.".to_owned()
+    } else if message.contains("no_seat") {
+        "Savvy assistance paused: your organization seat is no longer available. Ask the owner for a seat and resume, or stop this meeting and start a new one with personal funding.".to_owned()
     } else if message.contains("sign_in_required") {
         "Savvy assistance paused: sign in to your Savvy account again in Settings.".to_owned()
     } else if message.contains("assistance_paused") {
@@ -5412,8 +5449,12 @@ fn spawn_transcription_stream(
     source: AudioSource,
 ) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
-        loop {
-            let result = stream_transcription(
+        let label = match source {
+            AudioSource::Microphone => "microphone",
+            AudioSource::System => "system audio",
+        };
+        let connect = || {
+            stream_transcription(
                 stream.provider,
                 &stream.model,
                 &stream.language,
@@ -5423,47 +5464,71 @@ fn spawn_transcription_stream(
                 transcripts.clone(),
                 source,
             )
-            .await;
-            let Err(error) = result else {
-                break;
-            };
-            if *stop.borrow() {
-                break;
-            }
-            let label = match source {
-                AudioSource::Microphone => "microphone",
-                AudioSource::System => "system audio",
-            };
-            let error = match error {
-                TranscriptionError::Rejected(reason) => {
-                    log::error!("{label} transcription stopped: {reason}");
-                    let _ = app.emit(
-                        "meeting://provider-error",
-                        format!(
-                            "Live {label} transcription stopped: {reason}. Check the transcription API key in Settings."
-                        ),
-                    );
-                    pause_without_transcription(app.clone(), stream.session_id);
-                    break;
-                }
-                TranscriptionError::Failed(reason) => reason,
-            };
-            log::warn!("{label} transcription disconnected: {error}");
+        };
+        let streamed = stream_until_stopped(&app, stream.session_id, label, stop.clone(), connect);
+        if let Err(reason) = streamed.await {
+            log::error!("{label} transcription stopped: {reason}");
             let _ = app.emit(
                 "meeting://provider-error",
-                format!("Live {label} transcription interrupted; reconnecting: {error}"),
+                format!(
+                    "Live {label} transcription stopped: {reason}. Check the transcription API key in Settings."
+                ),
             );
-            let mut retry_stop = stop.clone();
-            tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
-                changed = retry_stop.changed() => {
-                    if changed.is_err() || *retry_stop.borrow() {
-                        break;
-                    }
+            pause_without_transcription(app, stream.session_id);
+        }
+    })
+}
+
+/// Connects again 15 seconds after each dropped connection, with a warning on screen until the
+/// new one holds. Ends when the meeting stops, or with the reason if the key is refused.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+async fn stream_until_stopped<F>(
+    app: &AppHandle<impl tauri::Runtime>,
+    session_id: Uuid,
+    label: &str,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    connect: impl Fn() -> F,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), TranscriptionError>>,
+{
+    let mut warning = None;
+    loop {
+        let clear_warning = async {
+            if let Some(message) = warning.take() {
+                // Connected by then, and for two seconds: a provider can accept a connection
+                // and refuse it right after.
+                let holds =
+                    savvy_transcription::CONNECT_TIMEOUT + std::time::Duration::from_secs(2);
+                tokio::time::sleep(holds).await;
+                let recovered = serde_json::json!({"sessionId": session_id, "message": message});
+                let _ = app.emit("meeting://stream-recovered", recovered);
+            }
+            std::future::pending().await
+        };
+        let result = tokio::select! {
+            result = connect() => result,
+            never = clear_warning => never,
+        };
+        let reason = match result {
+            Ok(()) => return Ok(()),
+            Err(_) if *stop.borrow() => return Ok(()),
+            Err(TranscriptionError::Rejected(reason)) => return Err(reason),
+            Err(TranscriptionError::Failed(reason)) => reason,
+        };
+        log::warn!("{label} transcription disconnected: {reason}");
+        let message = format!("Live {label} transcription interrupted; reconnecting: {reason}");
+        let _ = app.emit("meeting://provider-error", &message);
+        warning = Some(message);
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return Ok(());
                 }
             }
         }
-    })
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -5696,6 +5761,15 @@ fn run_resume_operation<T>(operation: impl FnOnce() -> Result<T, String>) -> Res
     operation()
 }
 
+/// Whether this meeting is still here and paused.
+fn waits_for_resume(live: &Mutex<Option<LiveMeeting>>, session_id: Uuid) -> bool {
+    live.lock().is_ok_and(|live| {
+        live.as_ref().is_some_and(|live| {
+            live.session.id == session_id && matches!(live.phase, LivePhase::Paused)
+        })
+    })
+}
+
 #[tauri::command]
 async fn resume_meeting(session_id: String, app: AppHandle) -> Result<MeetingSession, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -5750,7 +5824,9 @@ async fn resume_meeting(session_id: String, app: AppHandle) -> Result<MeetingSes
             if managed && result.is_err() {
                 // Finish cleanup while owning the resume slot. A later retry cannot
                 // succeed only to be stopped by cleanup from this failed attempt.
-                if let Err(error) = managed::stop_session(&session_id) {
+                let state = app.state::<AppState>();
+                let can_resume_again = waits_for_resume(&state.live_meeting, parsed);
+                if let Err(error) = managed::undo_resume(&session_id, can_resume_again) {
                     log::warn!("failed resume cleanup will reconcile later: {error}");
                 }
             }
@@ -5978,13 +6054,16 @@ fn get_audio_level(state: State<'_, AppState>) -> Result<f32, String> {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 impl CodexAppServer {
     fn start() -> Result<std::sync::Arc<Self>, String> {
+        // On Windows, `command` also starts the script of an npm installation.
+        Self::start_with(provider_process::command(provider_process::find("codex")?)?)
+    }
+
+    fn start_with(mut command: std::process::Command) -> Result<std::sync::Arc<Self>, String> {
         use std::process::Stdio;
 
-        let binary = provider_process::find("codex")?;
         let temp_dir =
             std::env::temp_dir().join(format!("savvy-codex-app-server-{}", Uuid::new_v4()));
         fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
-        let mut command = std::process::Command::new(binary);
         // Bound IPC below; a process-wide file limit also blocks Codex's existing runtime databases.
         let mut child = command
             .args([
@@ -6033,18 +6112,27 @@ impl CodexAppServer {
         });
         let weak = std::sync::Arc::downgrade(&server);
         std::thread::spawn(move || {
-            if let Err(error) =
-                provider_output::forward_lines(std::io::BufReader::new(stdout), line_sender)
-            {
+            let nobody_reads = || {
+                weak.upgrade()
+                    .is_none_or(|server| server.run_lock.try_lock().is_ok())
+            };
+            if let Err(error) = provider_output::forward_lines(
+                std::io::BufReader::new(stdout),
+                line_sender,
+                nobody_reads,
+            ) {
                 log::warn!("{error}");
                 if let Some(server) = weak.upgrade() {
                     if let Ok(mut child) = server.child.lock() {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        provider_process::terminate(&mut child);
                     }
                 }
             }
         });
+        let starting = server
+            .run_lock
+            .lock()
+            .map_err(|_| "Codex app-server run lock poisoned")?;
         let response = server.request(
             "initialize",
             serde_json::json!({
@@ -6057,6 +6145,7 @@ impl CodexAppServer {
             return Err(format!("Codex initialization failed: {response}"));
         }
         server.notify("initialized", serde_json::json!({}))?;
+        drop(starting);
         Ok(server)
     }
 
@@ -6170,6 +6259,9 @@ impl CodexAppServer {
                     .lock()
                     .map_err(|_| "Codex active-turn lock poisoned")? = None;
                 return serde_json::from_str(&output).map_err(|error| {
+                    if let Some(reason) = turn_failure(&message) {
+                        return CodexFailure::TurnFailed(reason);
+                    }
                     CodexFailure::Fatal(format!(
                         "Codex returned invalid structured output: {error}"
                     ))
@@ -6197,11 +6289,12 @@ impl CodexAppServer {
         model: &str,
         service_tier: &str,
     ) -> Result<String, String> {
+        let key = (session_id, model.to_owned());
         if let Some(thread_id) = self
             .threads
             .lock()
             .map_err(|_| "Codex thread lock poisoned")?
-            .get(&session_id)
+            .get(&key)
             .cloned()
         {
             return Ok(thread_id);
@@ -6230,16 +6323,17 @@ impl CodexAppServer {
         self.threads
             .lock()
             .map_err(|_| "Codex thread lock poisoned")?
-            .insert(session_id, thread_id.clone());
+            .insert(key, thread_id.clone());
         Ok(thread_id)
     }
 
     fn interrupt_active(&self) -> Result<(), String> {
+        // Taken, because Codex answers every further interrupt of a turn with an error.
         let active = self
             .active_turn
             .lock()
             .map_err(|_| "Codex active-turn lock poisoned")?
-            .clone();
+            .take();
         if let Some((thread_id, turn_id)) = active {
             self.send(serde_json::json!({
                 "jsonrpc": "2.0",
@@ -6302,24 +6396,49 @@ impl CodexAppServer {
 impl Drop for CodexAppServer {
     fn drop(&mut self) {
         if let Ok(child) = self.child.get_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
+            provider_process::terminate(child);
         }
         let _ = fs::remove_dir_all(&self.temp_dir);
     }
 }
 
+/// Codex's own reason for ending a turn without an answer, from its `turn/completed`.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn codex_server(app: &AppHandle) -> Result<std::sync::Arc<CodexAppServer>, String> {
-    let state = app.state::<AppState>();
-    let mut server = state
-        .codex_server
-        .lock()
-        .map_err(|_| "Codex server lock poisoned")?;
-    if let Some(server) = server.as_ref() {
-        return Ok(server.clone());
+fn turn_failure(message: &serde_json::Value) -> Option<String> {
+    let turn = message.pointer("/params/turn")?;
+    if !matches!(turn["status"].as_str(), Some("failed" | "interrupted")) {
+        return None;
     }
-    let started = CodexAppServer::start()?;
+    let reason = turn["error"]["message"]
+        .as_str()
+        .unwrap_or("the answer was interrupted");
+    // For a refused request the reason is the supplier's JSON around the sentence to show.
+    let body = serde_json::from_str::<serde_json::Value>(reason).unwrap_or_default();
+    let sentence = body["detail"]
+        .as_str()
+        .or_else(|| body["error"]["message"].as_str());
+    Some(sentence.unwrap_or(reason).to_owned())
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn codex_server(
+    app: &AppHandle<impl tauri::Runtime>,
+) -> Result<std::sync::Arc<CodexAppServer>, String> {
+    running_codex(&app.state::<AppState>().codex_server, CodexAppServer::start)
+}
+
+/// The Codex of the last request, or a new one if that has exited.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn running_codex(
+    slot: &Mutex<Option<std::sync::Arc<CodexAppServer>>>,
+    start: impl FnOnce() -> Result<std::sync::Arc<CodexAppServer>, String>,
+) -> Result<std::sync::Arc<CodexAppServer>, String> {
+    let mut server = slot.lock().map_err(|_| "Codex server lock poisoned")?;
+    // The reader thread ends with Codex, and with it the sending side of the queue.
+    if let Some(running) = server.as_ref().filter(|it| !it.lines.is_disconnected()) {
+        return Ok(running.clone());
+    }
+    let started = start()?;
     *server = Some(started.clone());
     Ok(started)
 }
@@ -6432,7 +6551,11 @@ fn spawn_provider_enhancement(app: AppHandle, pending: PendingGeneration, provid
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-async fn run_provider_enhancement(app: AppHandle, pending: PendingGeneration, provider: String) {
+async fn run_provider_enhancement(
+    app: AppHandle<impl tauri::Runtime>,
+    pending: PendingGeneration,
+    provider: String,
+) {
     let settings = app
         .state::<AppState>()
         .settings
@@ -6441,6 +6564,7 @@ async fn run_provider_enhancement(app: AppHandle, pending: PendingGeneration, pr
         .unwrap_or_else(|_| AppSettings::default());
     let token = pending.token;
     let trigger = pending.request.trigger;
+    let has_local_guidance = pending.local.is_some();
     let started_at = std::time::Instant::now();
     let provider_app = app.clone();
     let preferred = provider;
@@ -6480,38 +6604,8 @@ async fn run_provider_enhancement(app: AppHandle, pending: PendingGeneration, pr
     match attempt {
         Ok((_, generated)) => {
             let state = app.state::<AppState>();
-            let GeneratedRecommendation {
-                recommendation,
-                memory_updates,
-            } = generated;
             let terminal = state.live_meeting.lock().ok().and_then(|mut guard| {
-                let live = guard.as_mut()?;
-                if !live.coordinator.accepts(token) {
-                    return None;
-                }
-                if let Some(recommendation) = recommendation.as_ref() {
-                    if let Err(error) = state
-                        .storage
-                        .lock()
-                        .map_err(|_| "storage lock poisoned".to_owned())
-                        .and_then(|storage| {
-                            storage
-                                .save_recommendation(recommendation)
-                                .map_err(|error| error.to_string())
-                        })
-                    {
-                        return Some(Err(error));
-                    }
-                    let allowed_turns = live
-                        .context
-                        .turns()
-                        .iter()
-                        .map(|turn| turn.id)
-                        .collect::<HashSet<_>>();
-                    apply_ledger_updates(&mut live.ledger, memory_updates, &allowed_turns);
-                }
-                live.coordinator.finish_generation(token);
-                Some(Ok((live.coordinator.next_sequence(), recommendation)))
+                accept_generated(guard.as_mut()?, &state.storage, token, generated)
             });
             let Some(terminal) = terminal else {
                 log::debug!(
@@ -6585,7 +6679,7 @@ async fn run_provider_enhancement(app: AppHandle, pending: PendingGeneration, pr
             if let Some(sequence) = terminal_sequence {
                 if trigger == Trigger::Opportunity {
                     log::warn!(
-                            "recommendation terminal=failed session={} generation={} revision={} provider={provider_label} elapsed_ms={elapsed_ms}",
+                            "recommendation terminal=failed session={} generation={} revision={} provider={provider_label} elapsed_ms={elapsed_ms}: {error}",
                             token.session_id,
                             token.generation_id,
                             token.transcript_revision
@@ -6593,8 +6687,12 @@ async fn run_provider_enhancement(app: AppHandle, pending: PendingGeneration, pr
                 } else {
                     log::warn!("reasoning enhancement failed provider={provider_label}: {error}");
                 }
-                let message =
-                    format!("{provider_label} unavailable; local guidance remains active: {error}");
+                let guidance = if has_local_guidance {
+                    "; local guidance remains active"
+                } else {
+                    ""
+                };
+                let message = format!("{provider_label} unavailable{guidance}: {error}");
                 if trigger != Trigger::Opportunity {
                     let _ = app.emit("meeting://provider-error", &message);
                 }
@@ -6608,13 +6706,53 @@ async fn run_provider_enhancement(app: AppHandle, pending: PendingGeneration, pr
     log::debug!("reasoning enhancement finished provider={provider_label}");
 }
 
+/// Saves advice that is shown and keeps the notes for later requests; an answer that skips the
+/// advice brings notes too. `None` if another request has taken over.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn accept_generated(
+    live: &mut LiveMeeting,
+    storage: &Mutex<Storage>,
+    token: GenerationToken,
+    generated: GeneratedRecommendation,
+) -> Option<Result<(u64, Option<Recommendation>), String>> {
+    if !live.coordinator.accepts(token) {
+        return None;
+    }
+    let GeneratedRecommendation {
+        recommendation,
+        memory_updates,
+    } = generated;
+    if let Some(recommendation) = recommendation.as_ref() {
+        if let Err(error) = storage
+            .lock()
+            .map_err(|_| "storage lock poisoned".to_owned())
+            .and_then(|storage| {
+                storage
+                    .save_recommendation(recommendation)
+                    .map_err(|error| error.to_string())
+            })
+        {
+            return Some(Err(error));
+        }
+    }
+    let allowed_turns = live
+        .context
+        .turns()
+        .iter()
+        .map(|turn| turn.id)
+        .collect::<HashSet<_>>();
+    apply_ledger_updates(&mut live.ledger, memory_updates, &allowed_turns);
+    live.coordinator.finish_generation(token);
+    Some(Ok((live.coordinator.next_sequence(), recommendation)))
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn generate_provider_recommendation(
     pending: PendingGeneration,
     provider: &str,
     model: &str,
     option: &str,
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
 ) -> Result<GeneratedRecommendation, String> {
     let token = pending.token;
     if !app
@@ -6695,7 +6833,7 @@ fn generate_provider_recommendation(
 
 /// The model has started answering: reading the notes is over, composing has begun.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn emit_thinking_phase(app: &AppHandle, token: GenerationToken) {
+fn emit_thinking_phase(app: &AppHandle<impl tauri::Runtime>, token: GenerationToken) {
     let sequence = app
         .state::<AppState>()
         .live_meeting
@@ -6744,12 +6882,17 @@ fn resolve_provider_advice(
     {
         return Err(format!("{provider} returned empty advice"));
     }
-    if !advice.language.eq_ignore_ascii_case(&request.language) {
+    // Auto Detect leaves the language to the provider, which may answer with its name.
+    let language = if request.language == recommendation_language("multi") {
+        advice.language
+    } else if advice.language.eq_ignore_ascii_case(&request.language) {
+        request.language
+    } else {
         return Err(format!(
             "provider returned {} instead of {}",
             advice.language, request.language
         ));
-    }
+    };
     let allowed_sources = request
         .evidence
         .iter()
@@ -6818,7 +6961,7 @@ fn resolve_provider_advice(
         rationale: advice.rationale.trim().to_owned(),
         grounding,
         grounding_score,
-        language: request.language,
+        language,
         sources,
         source_turn_ids: advice.turn_ids,
         created_at: now,
@@ -6959,7 +7102,7 @@ fn run_claude_json<T: DeserializeOwned>(
             model.to_owned()
         };
         let output = fs::File::create(&output_path).map_err(|error| error.to_string())?;
-        let mut command = std::process::Command::new(binary);
+        let mut command = provider_process::command(binary)?;
         command
             .args([
                 "-p",
@@ -7118,7 +7261,7 @@ fn run_claude_live_json<T: DeserializeOwned>(
     context_window: &str,
     schema: &str,
     timeout_seconds: u64,
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
     token: GenerationToken,
 ) -> Result<T, String> {
     use std::process::Stdio;
@@ -7145,7 +7288,7 @@ fn run_claude_live_json<T: DeserializeOwned>(
             model.to_owned()
         };
         let output = fs::File::create(&output_path).map_err(|error| error.to_string())?;
-        let mut command = tokio::process::Command::new(binary);
+        let mut command = tokio::process::Command::from(provider_process::command(binary)?);
         command
             .args([
                 "-p",
@@ -7478,17 +7621,15 @@ pub fn run() {
                 ServiceMode::Byok => recommendation_provider_status(),
             };
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            if let Ok(provider) =
-                choose_healthy_provider(&settings.recommendation_provider, &provider_health)
-            {
-                if provider != settings.recommendation_provider {
-                    log::info!(
-                        "selected authenticated recommendation provider provider={provider}"
-                    );
-                    settings.recommendation_provider = provider;
-                    if let Err(error) = settings::save(&settings_path, &settings) {
-                        log::warn!("could not persist recommendation provider selection: {error}");
-                    }
+            if let Some(provider) = replacement_provider(
+                &settings.recommendation_provider,
+                &provider_health,
+                |provider| provider_process::find(provider).is_ok(),
+            ) {
+                log::info!("selected authenticated recommendation provider provider={provider}");
+                settings.recommendation_provider = provider;
+                if let Err(error) = settings::save(&settings_path, &settings) {
+                    log::warn!("could not persist recommendation provider selection: {error}");
                 }
             }
             let storage = Storage::open(&app_data.join("savvy-v2.sqlite"))?;
@@ -8212,6 +8353,17 @@ mod tests {
         assert!(!message.contains("Resume"));
         assert!(!message.contains("already has"));
     }
+
+    #[test]
+    fn a_lost_organization_seat_pauses_the_meeting_and_says_what_to_do() {
+        let refusal = "no_seat: your organization seat is no longer available";
+        assert!(super::is_terminal_managed_failure(refusal));
+        let message = super::managed_stream_message(refusal, "meeting");
+        assert!(message.contains("Ask the owner for a seat"), "{message}");
+        // The meeting keeps its payer, so personal funding needs a new one.
+        assert!(message.contains("start a new one"), "{message}");
+        assert!(!message.contains("no_seat"), "{message}");
+    }
     use super::*;
 
     #[test]
@@ -8370,6 +8522,50 @@ mod tests {
         assert_eq!(
             heard.try_iter().collect::<Vec<_>>(),
             ["meeting://session", "meeting://provider-error"]
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnected_stream_takes_back_its_own_warning() {
+        use std::time::Duration;
+        use tauri::Listener;
+        let app = tauri::test::mock_app();
+        let began = tokio::time::Instant::now();
+        let (sender, shown) = std::sync::mpsc::channel();
+        for event in ["meeting://provider-error", "meeting://stream-recovered"] {
+            let sender = sender.clone();
+            app.listen_any(event, move |event| {
+                let payload = serde_json::from_str::<serde_json::Value>(event.payload());
+                let _ = sender.send((began.elapsed().as_secs(), payload.unwrap()));
+            });
+        }
+        // The first connection drops, a slow second one is refused, and the third one holds.
+        let tries = std::cell::Cell::new(0);
+        let connect = || {
+            let (seconds, failure) =
+                [(1, "socket closed"), (11, "too many sessions"), (60, "")][tries.get()];
+            tries.set(tries.get() + 1);
+            async move {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                if failure.is_empty() {
+                    return Ok(());
+                }
+                Err(TranscriptionError::Failed(failure.into()))
+            }
+        };
+        let session_id = Uuid::new_v4();
+        let (_stop, stop) = tokio::sync::watch::channel(false);
+        stream_until_stopped(app.handle(), session_id, "microphone", stop, connect)
+            .await
+            .unwrap();
+        let [dropped, refused] = ["socket closed", "too many sessions"].map(|reason| {
+            format!("Live microphone transcription interrupted; reconnecting: {reason}")
+        });
+        let recovered = serde_json::json!({"sessionId": session_id, "message": refused});
+        assert_eq!(
+            shown.try_iter().collect::<Vec<_>>(),
+            [(1, dropped.into()), (27, refused.into()), (54, recovered)]
         );
     }
 
@@ -8671,6 +8867,148 @@ mod tests {
             meeting_ledger: MeetingLedger::default(),
             focal_turn_ids: recent_turns.iter().map(|turn| turn.id).collect(),
             deterministic_avoid: None,
+        }
+    }
+
+    /// Asks for advice on what was said in `live`, which goes on in the returned app.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn asked_during(
+        mut live: LiveMeeting,
+        trigger: Trigger,
+    ) -> (tauri::App<tauri::test::MockRuntime>, PendingGeneration) {
+        let turns = live.scan_turn_ids.clone();
+        let seed = generation_seed(&mut live, turns, trigger, None, 30_000);
+        let app = app_with(Storage::in_memory().unwrap(), Path::new("unused"));
+        let state = app.state::<AppState>();
+        *state.live_meeting.lock().unwrap() = Some(live);
+        let pending = prepare_generation(&state, seed).unwrap();
+        (app, pending)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn auto_detect_gives_advice_in_the_language_of_the_conversation() {
+        let mut live = scan_meeting(&[10_000]);
+        live.context_pack.language_policy = LanguagePolicy::Auto {
+            preferred: "en".into(),
+        };
+        let (_app, pending) = asked_during(live, Trigger::Question);
+        let request = pending.request;
+        // The service admits only this phrase as the language of its answer.
+        let phrase = "the dominant language used in the recent transcript";
+        assert_eq!(request.to_wire().language, phrase);
+        let prompt = build_recommendation_prompt(&request).unwrap();
+        assert!(prompt.contains(&format!("thing to say entirely in {phrase}")));
+
+        let resolve = |request: &RecommendationRequest, language: &str| {
+            let advice = serde_json::from_value(serde_json::json!({
+                "action": "show", "say": "Podemos empezar en marzo.", "avoid": "",
+                "rationale": "Han preguntado por la fecha.", "language": language,
+                "evidenceIds": [], "turnIds": request.focal_turn_ids, "memoryUpdates": [],
+                "validForMs": 30_000,
+            }))
+            .unwrap();
+            resolve_provider_advice(Uuid::new_v4(), request.clone(), advice, "codex", None)
+                .map(|generated| generated.recommendation.unwrap().language)
+        };
+        // A CLI may name the language it chose instead.
+        for language in [phrase, "Spanish"] {
+            assert_eq!(resolve(&request, language).unwrap(), language);
+        }
+        let mut fixed = request;
+        fixed.language = "English".into();
+        assert_eq!(resolve(&fixed, "english").unwrap(), "English");
+        assert!(resolve(&fixed, "Spanish").is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn the_next_request_knows_the_notes_of_a_skipped_answer() {
+        let live = scan_meeting(&[10_000, 12_000]);
+        let (said, unknown) = (live.scan_turn_ids[0], Uuid::new_v4());
+        let (app, scan) = asked_during(live, Trigger::Opportunity);
+        let note = |text: &str, turn_id: Uuid| serde_json::json!({"kind": "constraint", "text": text, "sourceTurnIds": [turn_id]});
+        let skipped = serde_json::from_value(serde_json::json!({
+            "action": "skip", "say": "", "avoid": "", "rationale": "", "language": "English",
+            "evidenceIds": [], "turnIds": [], "validForMs": 1_000, "memoryUpdates": [
+                note("Needs legal sign-off before April", said),
+                note("Cites a turn of another meeting", unknown),
+            ],
+        }))
+        .unwrap();
+        let generated =
+            resolve_provider_advice(scan.recommendation_id, scan.request, skipped, "codex", None)
+                .unwrap();
+        let state = app.state::<AppState>();
+        let mut meeting = state.live_meeting.lock().unwrap();
+        let live = meeting.as_mut().unwrap();
+        let (_, shown) = accept_generated(live, &state.storage, scan.token, generated)
+            .unwrap()
+            .unwrap();
+        assert!(shown.is_none());
+        let next = generation_seed(live, vec![said], Trigger::Question, None, 13_000);
+        let notes = next.ledger.items.iter().map(|item| item.text.as_str());
+        assert_eq!(
+            notes.collect::<Vec<_>>(),
+            ["Needs legal sign-off before April"]
+        );
+    }
+
+    /// Runs a request that fails because there is no hosted session. Returns the warning that
+    /// the user sees, if any.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn warning_after_failed_advice(live: LiveMeeting, trigger: Trigger) -> Option<String> {
+        use tauri::Listener;
+        let (app, pending) = asked_during(live, trigger);
+        let (sender, shown) = std::sync::mpsc::channel();
+        app.listen_any("meeting://provider-error", move |event| {
+            let _ = sender.send(serde_json::from_str(event.payload()).unwrap());
+        });
+        let request = run_provider_enhancement(app.handle().clone(), pending, "managed".into());
+        tauri::async_runtime::block_on(request);
+        shown.try_recv().ok()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn failed_advice_mentions_local_guidance_only_if_there_is_some() {
+        let mut live = scan_meeting(&[10_000]);
+        assert_eq!(
+            warning_after_failed_advice(scan_meeting(&[10_000]), Trigger::Manual).unwrap(),
+            "Savvy managed unavailable: managed session is unavailable"
+        );
+        live.context_pack.hard_constraints = vec!["Synthetic remote point".into()];
+        assert_eq!(
+            warning_after_failed_advice(live, Trigger::Manual).unwrap(),
+            "Savvy managed unavailable; local guidance remains active: managed session is unavailable"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn a_failed_scan_says_why_in_the_log_and_nowhere_else() {
+        logged_warnings();
+        let live = scan_meeting(&[10_000]);
+        let unsent = live.session.id;
+        let warning = warning_after_failed_advice(live, Trigger::Opportunity);
+        assert_eq!(warning, None);
+        let (app, scan) = asked_during(scan_meeting(&[10_000]), Trigger::Opportunity);
+        let (state, unsaved) = (app.state::<AppState>(), scan.token.session_id);
+        fail_generation(
+            app.handle(),
+            &state,
+            scan.token,
+            scan.request.trigger,
+            "disk full",
+        );
+        for (session, reason) in [
+            (unsent, "managed session is unavailable"),
+            (unsaved, "disk full"),
+        ] {
+            let logged = logged_warnings()
+                .into_iter()
+                .any(|warning| warning.contains(&session.to_string()) && warning.contains(reason));
+            assert!(logged, "{reason}");
         }
     }
 
@@ -9197,6 +9535,20 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_meeting_can_be_resumed_again_but_not_one_that_stops() {
+        let mut live = scan_meeting(&[]);
+        let id = live.session.id;
+        live.phase = LivePhase::Paused;
+        let meeting = Mutex::new(Some(live));
+        assert!(waits_for_resume(&meeting, id));
+        assert!(!waits_for_resume(&meeting, Uuid::new_v4()));
+        meeting.lock().unwrap().as_mut().unwrap().phase = LivePhase::Stopping;
+        assert!(!waits_for_resume(&meeting, id));
+        meeting.lock().unwrap().take();
+        assert!(!waits_for_resume(&meeting, id));
+    }
+
+    #[test]
     fn retention_does_not_restart_when_a_crash_is_recovered() {
         let directory = std::env::temp_dir().join(format!("savvy-retention-{}", Uuid::new_v4()));
         fs::create_dir_all(&directory).unwrap();
@@ -9484,8 +9836,8 @@ mod tests {
         app
     }
 
-    #[test]
-    fn preparation_scan_reads_only_the_client_folder() {
+    /// The warnings that this test run has logged so far.
+    fn logged_warnings() -> Vec<String> {
         struct Warnings(Mutex<Vec<String>>);
         impl log::Log for Warnings {
             fn enabled(&self, _: &log::Metadata<'_>) -> bool {
@@ -9497,9 +9849,17 @@ mod tests {
             fn flush(&self) {}
         }
         static WARNINGS: Warnings = Warnings(Mutex::new(Vec::new()));
-        log::set_logger(&WARNINGS).unwrap();
-        log::set_max_level(log::LevelFilter::Warn);
+        static INSTALLED: std::sync::Once = std::sync::Once::new();
+        INSTALLED.call_once(|| {
+            log::set_logger(&WARNINGS).unwrap();
+            log::set_max_level(log::LevelFilter::Warn);
+        });
+        WARNINGS.0.lock().unwrap().clone()
+    }
 
+    #[test]
+    fn preparation_scan_reads_only_the_client_folder() {
+        logged_warnings();
         let root = std::env::temp_dir().join(format!("savvy-client-scan-{}", Uuid::new_v4()));
         let client = ClientWorkspace::new("Client", root.join("client"));
         fs::create_dir_all(&client.folder_path).unwrap();
@@ -9543,8 +9903,9 @@ mod tests {
         assert!(rows(ContextSourceKind::Guideline, Uuid::nil()).is_empty());
         let guidance_opened = || {
             let path = guidance.to_string_lossy();
-            let warnings = WARNINGS.0.lock().unwrap();
-            warnings.iter().any(|warning| warning.contains(&*path))
+            logged_warnings()
+                .iter()
+                .any(|warning| warning.contains(&*path))
         };
         assert!(!guidance_opened());
         // Scanning the folder directly proves that the check above would have noticed.
@@ -10528,6 +10889,35 @@ mod tests {
     }
 
     #[test]
+    fn a_signed_out_provider_stays_the_users_choice() {
+        let health = |provider: &str, signed_in| ProviderHealth {
+            provider: provider.into(),
+            available: true,
+            credential_present: signed_in,
+            message: String::new(),
+        };
+        let providers = [health("codex", false), health("claude", true)];
+        let replacement =
+            |chosen, installed| replacement_provider(chosen, &providers, |_| installed);
+        assert_eq!(replacement("codex", true), None);
+        // Someone who only has Claude does not have to change the default first.
+        assert_eq!(replacement("codex", false).as_deref(), Some("claude"));
+        assert_eq!(replacement("claude", true), None);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn a_cli_that_cannot_start_is_not_called_signed_out() {
+        let missing = "Node.js is required";
+        let status = provider_status(|name| Ok(name.into()), |_| Err(missing.into()));
+        assert_eq!(status.len(), 2);
+        for health in status {
+            assert!(!health.available && !health.credential_present);
+            assert!(health.message.ends_with(missing), "{}", health.message);
+        }
+    }
+
+    #[test]
     fn rejects_unavailable_or_unauthenticated_providers() {
         let providers = [ProviderHealth {
             provider: "codex".into(),
@@ -10706,6 +11096,137 @@ mod claude_dispatch_tests {
         assert_eq!(fs::read_to_string(&marker).unwrap(), "current request");
         assert!(slot.lock().unwrap().is_none());
         fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod codex_app_server_tests {
+    use super::*;
+    use std::{cell::Cell, process::Command, sync::Arc, time::Duration};
+
+    // Answers with the model its thread was started with and the interrupts it has seen. Any
+    // other prompt is the reason it gives for a failed turn.
+    const FAKE_CODEX: &str = r#"
+import json, sys
+models, turns, interrupts = [], 0, 0
+def send(**message): print(json.dumps(message), flush=True)
+def write(text): send(method="item/agentMessage/delta", params={"turnId": turn, "delta": text})
+def end(**outcome): send(method="turn/completed", params={"turn": {"id": turn, **outcome}})
+for line in sys.stdin:
+    call = json.loads(line)
+    method, params = call["method"], call["params"]
+    if method == "thread/start":
+        models.append(params["model"])
+        send(id=call["id"], result={"thread": {"id": str(len(models) - 1)}})
+    elif method == "turn/start":
+        turns += 1
+        turn, prompt = f"turn-{turns}", params["input"][0]["text"]
+        send(id=call["id"], result={"turn": {"id": turn}})
+        if prompt == "answer":
+            write(json.dumps({"model": models[int(params["threadId"])], "interrupts": interrupts}))
+            end(status="completed", error=None)
+        elif prompt == "never finish":
+            write("{")
+        else:
+            end(status="failed", error={"message": prompt})
+    elif method == "turn/interrupt":
+        interrupts += 1
+        for _ in range(20): write("text that was already on its way")
+        send(id=call["id"], result={})
+        end(status="interrupted", error=None)
+    elif "id" in call:
+        send(id=call["id"], result={})
+"#;
+
+    fn fake_codex() -> Result<Arc<CodexAppServer>, String> {
+        let mut command = Command::new("/usr/bin/python3");
+        command.args(["-c", FAKE_CODEX]);
+        CodexAppServer::start_with(command)
+    }
+
+    fn ask(
+        server: &Arc<CodexAppServer>,
+        session_id: Uuid,
+        model: &str,
+        prompt: &str,
+    ) -> Result<serde_json::Value, CodexFailure> {
+        server.generate(session_id, prompt, model, "default", "{}", || true, || {})
+    }
+
+    #[test]
+    fn a_failed_turn_gives_codex_own_reason_and_leaves_codex_running() {
+        let server = fake_codex().unwrap();
+        let session_id = Uuid::new_v4();
+        let limit = "You've hit your usage limit. Try again later.";
+        for (reported, shown) in [
+            (limit, limit),
+            (r#"{"detail":"Unknown model."}"#, "Unknown model."),
+            (
+                r#"{"error":{"type":"bad_request","message":"Too long."}}"#,
+                "Too long.",
+            ),
+        ] {
+            let failure = ask(&server, session_id, "default", reported).unwrap_err();
+            assert_eq!(failure.to_string(), shown);
+            // A fatal failure would drop this Codex and start another one.
+            assert!(!matches!(failure, CodexFailure::Fatal(_)));
+        }
+        ask(&server, session_id, "default", "answer").unwrap();
+    }
+
+    #[test]
+    fn a_model_picked_during_a_meeting_answers_the_next_request() {
+        let server = fake_codex().unwrap();
+        let session_id = Uuid::new_v4();
+        server
+            .prepare_session(session_id, "gpt-5.6-sol", "default")
+            .unwrap();
+        for picked in ["gpt-5.6-sol", "gpt-5.6-terra", "default", "gpt-5.6-sol"] {
+            let answer = ask(&server, session_id, picked, "answer").unwrap();
+            // Codex takes the model of the user's own configuration if it gets none.
+            assert_eq!(answer["model"].as_str().unwrap_or("default"), picked);
+        }
+    }
+
+    #[test]
+    fn codex_survives_what_it_writes_while_nobody_reads() {
+        let server = fake_codex().unwrap();
+        let session_id = Uuid::new_v4();
+        let stopped = Cell::new(false);
+        let superseded = server.generate::<serde_json::Value>(
+            session_id,
+            "never finish",
+            "default",
+            "default",
+            "{}",
+            || !stopped.get(),
+            || stopped.set(true),
+        );
+        assert!(matches!(superseded, Err(CodexFailure::Superseded)));
+        // Pausing and stopping interrupt whatever runs, but this turn is over.
+        for _ in 0..3 {
+            server.interrupt_active().unwrap();
+        }
+        // Longer than the reader lets a message wait before it gives up on Codex.
+        std::thread::sleep(Duration::from_millis(1_500));
+        let answer = ask(&server, session_id, "default", "answer").unwrap();
+        assert_eq!(answer["interrupts"], 1);
+    }
+
+    #[test]
+    fn a_codex_that_exited_is_replaced_before_the_next_request() {
+        let slot = Mutex::new(None);
+        let first = running_codex(&slot, fake_codex).unwrap();
+        let again = running_codex(&slot, || panic!("Codex is still running")).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        first.child.lock().unwrap().kill().unwrap();
+        // Codex has closed its output, which the reader passes on.
+        assert!(first
+            .lines
+            .recv_timeout(Duration::from_secs(20))
+            .is_err_and(|error| error == flume::RecvTimeoutError::Disconnected));
+        let next = running_codex(&slot, fake_codex).unwrap();
+        ask(&next, Uuid::new_v4(), "default", "answer").unwrap();
     }
 }
 

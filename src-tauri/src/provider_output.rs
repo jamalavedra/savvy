@@ -46,7 +46,13 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-pub fn forward_lines(reader: impl BufRead, sender: flume::Sender<String>) -> Result<(), String> {
+/// Queues Codex's messages for the request that waits for them. While `nobody_reads`, for
+/// example after an interrupted answer, they are dropped instead of filling the queue.
+pub fn forward_lines(
+    reader: impl BufRead,
+    sender: flume::Sender<String>,
+    nobody_reads: impl Fn() -> bool,
+) -> Result<(), String> {
     let mut reader = reader;
     loop {
         let mut bytes = Vec::new();
@@ -62,9 +68,14 @@ pub fn forward_lines(reader: impl BufRead, sender: flume::Sender<String>) -> Res
             return Err("Codex message exceeds 1 MiB".into());
         }
         let line = String::from_utf8(bytes).map_err(|error| error.to_string())?;
-        sender
-            .send_timeout(line, std::time::Duration::from_secs(1))
-            .map_err(|_| "Codex output queue exceeded its limit or closed".to_owned())?;
+        if nobody_reads() {
+            continue;
+        }
+        let sent = sender.send_timeout(line, std::time::Duration::from_secs(1));
+        // The request may have ended while its queue was full.
+        if sent.is_err() && !nobody_reads() {
+            return Err("Codex output queue exceeded its limit or closed".into());
+        }
     }
 }
 
@@ -82,12 +93,18 @@ mod tests {
     #[test]
     fn provider_output_is_bounded_before_allocation_and_disk_growth() {
         let (sender, receiver) = flume::bounded(QUEUE_CAPACITY);
-        forward_lines(io::Cursor::new(b"{}\n"), sender).unwrap();
+        forward_lines(io::Cursor::new(b"{}\n"), sender, || false).unwrap();
         assert_eq!(receiver.recv().unwrap(), "{}\n");
-        let (sender, _) = flume::bounded(QUEUE_CAPACITY);
-        assert!(forward_lines(io::Cursor::new(vec![b'x'; MAX_LINE_BYTES + 1]), sender).is_err());
-        let (sender, _receiver) = flume::bounded(QUEUE_CAPACITY);
-        assert!(forward_lines(io::Cursor::new("{}\n".repeat(QUEUE_CAPACITY + 1)), sender).is_err());
+        let too_long = vec![b'x'; MAX_LINE_BYTES + 1];
+        let too_many = "{}\n".repeat(QUEUE_CAPACITY + 1);
+        for nobody_reads in [false, true] {
+            let (sender, _) = flume::bounded(QUEUE_CAPACITY);
+            assert!(forward_lines(io::Cursor::new(&too_long), sender, || nobody_reads).is_err());
+            let (sender, queue) = flume::bounded(QUEUE_CAPACITY);
+            let forwarded = forward_lines(io::Cursor::new(&too_many), sender, || nobody_reads);
+            assert_eq!(forwarded.is_ok(), nobody_reads);
+            assert_eq!(queue.is_empty(), nobody_reads);
+        }
         let mut total = MAX_OUTPUT_BYTES - 1;
         account_bytes(&mut total, 1).unwrap();
         assert!(account_bytes(&mut total, 1).is_err());
