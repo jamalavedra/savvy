@@ -127,9 +127,7 @@ impl SystemAudioCapture {
     /// Explicit user-requested permission probe. ScreenCaptureKit may show the
     /// system prompt, so do not run this during passive startup polling.
     pub fn check_permission() -> Result<(), AudioError> {
-        SCShareableContent::get()
-            .map(|_| ())
-            .map_err(|error| AudioError::Capture(error.to_string()))
+        shareable_displays().map(|_| ())
     }
 
     pub fn new() -> Self {
@@ -159,6 +157,17 @@ impl SystemAudioCapture {
     pub fn frames(&self) -> Receiver<AudioFrame> {
         self.receiver.clone()
     }
+}
+
+/// System audio needs a display and no windows. macOS can hold thousands of invisible windows that
+/// it never closed, and listing those takes seconds, so this asks only for the ones on screen.
+#[cfg(target_os = "macos")]
+fn shareable_displays() -> Result<Vec<SCDisplay>, AudioError> {
+    SCShareableContent::create()
+        .with_on_screen_windows_only(true)
+        .get()
+        .map(|content| content.displays())
+        .map_err(|error| AudioError::Capture(error.to_string()))
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -749,10 +758,7 @@ impl AudioCapture for SystemAudioCapture {
         if self.stream.is_some() {
             return Ok(());
         }
-        let content =
-            SCShareableContent::get().map_err(|error| AudioError::Capture(error.to_string()))?;
-        let display = content
-            .displays()
+        let display = shareable_displays()?
             .into_iter()
             .next()
             .ok_or_else(|| AudioError::DeviceUnavailable("no display is available".into()))?;
