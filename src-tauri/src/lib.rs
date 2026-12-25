@@ -5805,10 +5805,6 @@ async fn resume_meeting(session_id: String, app: AppHandle) -> Result<MeetingSes
                     }
                     return Err(error);
                 }
-                if let Err(error) = managed::prepare_session(&session_id) {
-                    let _ = managed::stop_session(&session_id);
-                    return Err(error);
-                }
             }
             // The stream is installed before either the meeting-control or resume lock
             // is released, so a deferred restart cannot attach after a later pause.
