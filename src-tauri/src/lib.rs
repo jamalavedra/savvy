@@ -141,9 +141,9 @@ struct AppState {
 enum CodexFailure {
     Superseded,
     TimedOut,
-    /// Codex says why a turn ended without an answer. It can take the next one.
-    TurnFailed(String),
-    /// Codex is gone or its messages make no sense, so the next request starts it again.
+    /// Codex can take the next request at once.
+    Interrupted,
+    /// Codex could not answer, is gone or makes no sense, so the next request starts it again.
     Fatal(String),
 }
 
@@ -167,7 +167,8 @@ impl std::fmt::Display for CodexFailure {
         match self {
             Self::Superseded => formatter.write_str("recommendation was superseded"),
             Self::TimedOut => formatter.write_str("Codex app-server timed out"),
-            Self::TurnFailed(message) | Self::Fatal(message) => formatter.write_str(message),
+            Self::Interrupted => formatter.write_str("the answer was interrupted"),
+            Self::Fatal(message) => formatter.write_str(message),
         }
     }
 }
@@ -6257,12 +6258,11 @@ impl CodexAppServer {
                     .lock()
                     .map_err(|_| "Codex active-turn lock poisoned")? = None;
                 return serde_json::from_str(&output).map_err(|error| {
-                    if let Some(reason) = turn_failure(&message) {
-                        return CodexFailure::TurnFailed(reason);
-                    }
-                    CodexFailure::Fatal(format!(
-                        "Codex returned invalid structured output: {error}"
-                    ))
+                    turn_failure(&message).unwrap_or_else(|| {
+                        CodexFailure::Fatal(format!(
+                            "Codex returned invalid structured output: {error}"
+                        ))
+                    })
                 });
             }
         }
@@ -6400,17 +6400,23 @@ impl Drop for CodexAppServer {
     }
 }
 
-/// Codex's own reason for ending a turn without an answer, from its `turn/completed`.
+/// Why Codex ended a turn without an answer, from its `turn/completed`.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn turn_failure(message: &serde_json::Value) -> Option<String> {
+fn turn_failure(message: &serde_json::Value) -> Option<CodexFailure> {
     let turn = message.pointer("/params/turn")?;
-    if !matches!(turn["status"].as_str(), Some("failed" | "interrupted")) {
-        return None;
+    match turn["status"].as_str()? {
+        "interrupted" => Some(CodexFailure::Interrupted),
+        // Codex reads its sign-in only when it starts. Without a new start it would go on
+        // refusing after the user has signed in or changed the account.
+        "failed" => {
+            let reason = turn["error"]["message"].as_str()?;
+            let sentence = provider_output::supplier_sentence(reason);
+            Some(CodexFailure::Fatal(
+                sentence.unwrap_or_else(|| reason.to_owned()),
+            ))
+        }
+        _ => None,
     }
-    let reason = turn["error"]["message"]
-        .as_str()
-        .unwrap_or("the answer was interrupted");
-    Some(provider_output::supplier_sentence(reason).unwrap_or_else(|| reason.to_owned()))
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -11225,7 +11231,7 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn a_failed_turn_gives_codex_own_reason_and_leaves_codex_running() {
+    fn a_failed_turn_gives_codex_own_reason() {
         let server = fake_codex().unwrap();
         let session_id = Uuid::new_v4();
         let limit = "You've hit your usage limit. Try again later.";
@@ -11239,10 +11245,40 @@ for line in sys.stdin:
         ] {
             let failure = ask(&server, session_id, "default", reported).unwrap_err();
             assert_eq!(failure.to_string(), shown);
-            // A fatal failure would drop this Codex and start another one.
-            assert!(!matches!(failure, CodexFailure::Fatal(_)));
         }
-        ask(&server, session_id, "default", "answer").unwrap();
+    }
+
+    #[test]
+    fn a_new_sign_in_reaches_the_next_request() {
+        let directory = std::env::temp_dir().join(format!("savvy-codex-login-{}", Uuid::new_v4()));
+        create_private_directory(&directory).unwrap();
+        let login = directory.join("auth");
+        // Like the real Codex, this one reads its sign-in only when it starts.
+        let start = || {
+            let mut command = Command::new("/usr/bin/python3");
+            let refuse = FAKE_CODEX.replace(
+                r#"if prompt == "answer":"#,
+                r#"if not signed_in: end(status="failed", error={"message": "Not signed in."})
+        elif prompt == "answer":"#,
+            );
+            let script = format!("import os; signed_in = os.path.exists({login:?})\n{refuse}");
+            command.args(["-c", &script]);
+            CodexAppServer::start_with(command)
+        };
+        let slot = Mutex::new(None);
+        // As `generate_provider_recommendation` does: a fatal failure drops this Codex.
+        let request = || {
+            let server = running_codex(&slot, start).unwrap();
+            let answer = ask(&server, Uuid::new_v4(), "default", "answer");
+            if let Err(CodexFailure::Fatal(_)) = answer {
+                slot.lock().unwrap().take();
+            }
+            answer
+        };
+        assert_eq!(request().unwrap_err().to_string(), "Not signed in.");
+        fs::write(&login, "").unwrap();
+        request().unwrap();
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
