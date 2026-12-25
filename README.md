@@ -97,7 +97,7 @@ Before publishing a Windows release, verify the following on a Windows 11 x64 PC
 
 ## Repository layout
 
-- `backend/` — one Node service for Better Auth, billing, meetings, transcription relay and AI requests. It owns two SQLite files in one state directory.
+- `backend/` — Better Auth, billing, meetings, transcription relay and AI requests. Production runs it as a Cloudflare Worker with one Durable Object (`backend/worker/`). Development and tests run the same source as one Node process with two SQLite files.
 - `www/` — statically exported marketing and pricing website.
 - `src/` — React interface.
 - `src-tauri/` — desktop shell and Tauri commands.
