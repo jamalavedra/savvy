@@ -46,8 +46,7 @@ it("pages local transcript, preserves content after failures and discards late n
     .mockRejectedValueOnce(new Error("Local database unavailable"))
     .mockResolvedValueOnce(turns)
     .mockResolvedValueOnce([turns[50]])
-    .mockResolvedValueOnce(turns)
-    .mockResolvedValueOnce([]);
+    .mockResolvedValueOnce(turns);
   api.openMeetingTranscript.mockRejectedValueOnce(
     new Error("Transcript file cannot be opened"),
   );
@@ -77,8 +76,7 @@ it("pages local transcript, preserves content after failures and discards late n
   expect(screen.queryByText("Turn 50")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Open transcript" }));
   await screen.findByText("Error: Transcript file cannot be opened");
-  fireEvent.click(screen.getByRole("button", { name: "Retry transcript" }));
-  await screen.findByText("No transcript was saved for this meeting.");
+  expect(screen.getByText("Turn 0")).toBeInTheDocument();
   let release!: (value: TranscriptTurn[]) => void;
   api.getMeetingTranscriptPage.mockReturnValueOnce(
     new Promise<TranscriptTurn[]>((resolve) => {
@@ -99,3 +97,38 @@ it("pages local transcript, preserves content after failures and discards late n
   });
   expect(screen.queryByText("Turn 0")).not.toBeInTheDocument();
 });
+
+it.each([
+  ["Show recording", api.openMeetingRecording],
+  ["Open transcript", api.openMeetingTranscript],
+])(
+  "keeps a failed transcript load on screen when %s works",
+  async (name, open) => {
+    api.getMeetingTranscriptPage.mockRejectedValueOnce(
+      new Error("Local database unavailable"),
+    );
+    open.mockResolvedValueOnce(undefined);
+    render(
+      <MeetingDetails
+        meeting={{
+          ...meeting,
+          session: { ...meeting.session, audioPath: "/recordings/session.wav" },
+        }}
+        onBack={vi.fn()}
+      />,
+    );
+    await screen.findByRole("alert");
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name })),
+    );
+    expect(open).toHaveBeenLastCalledWith("session");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Local database unavailable",
+    );
+    const empty = "No transcript was saved for this meeting.";
+    expect(screen.queryByText(empty)).not.toBeInTheDocument();
+    api.getMeetingTranscriptPage.mockResolvedValueOnce([]);
+    fireEvent.click(screen.getByRole("button", { name: "Retry transcript" }));
+    expect(await screen.findByText(empty)).toBeVisible();
+  },
+);
