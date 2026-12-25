@@ -1574,11 +1574,7 @@ async fn get_preparation_snapshot(
     let client_to_scan = client.clone();
     let client_index = tauri::async_runtime::spawn_blocking(move || {
         client_to_scan.as_ref().map(|client| {
-            scan_source_scope(
-                Some(client.folder_path.as_path()),
-                ContextSourceKind::Client,
-                client.id,
-            )
+            scan_source_scope(&client.folder_path, ContextSourceKind::Client, client.id)
         })
     })
     .await
@@ -1632,25 +1628,15 @@ fn commit_client_scan(
 }
 
 #[cfg(test)]
-fn scan_readiness(root: Option<&Path>, client_id: Uuid) -> SourceReadiness {
+fn scan_readiness(root: &Path, client_id: Uuid) -> SourceReadiness {
     scan_source_scope(root, ContextSourceKind::Client, client_id).0
 }
 
 fn scan_source_scope(
-    root: Option<&Path>,
+    root: &Path,
     kind: ContextSourceKind,
     scope_id: Uuid,
 ) -> (SourceReadiness, Vec<IndexedSourceChunk>) {
-    let Some(root) = root else {
-        return (
-            SourceReadiness {
-                index_status: IndexStatus::Pending,
-                document_count: 0,
-                checked_at: None,
-            },
-            Vec::new(),
-        );
-    };
     let checked_at = Some(Utc::now());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let failed = || {
@@ -2069,8 +2055,7 @@ async fn add_client_folder(
     let mut client = ClientWorkspace::new(name, canonical.clone());
     client.index_status = IndexStatus::Indexing;
 
-    let (readiness, chunks) =
-        scan_source_scope(Some(&canonical), ContextSourceKind::Client, client.id);
+    let (readiness, chunks) = scan_source_scope(&canonical, ContextSourceKind::Client, client.id);
     if readiness.index_status != IndexStatus::Ready {
         return Err("selected client folder could not be indexed".into());
     }
@@ -2322,7 +2307,7 @@ fn reindex_client(
     client_id: Uuid,
     root: &Path,
 ) -> Result<ClientWorkspace, String> {
-    let (readiness, chunks) = scan_source_scope(Some(root), ContextSourceKind::Client, client_id);
+    let (readiness, chunks) = scan_source_scope(root, ContextSourceKind::Client, client_id);
     if readiness.index_status != IndexStatus::Ready {
         return Err("client folder could not be indexed after source refresh".into());
     }
@@ -2435,11 +2420,8 @@ fn save_connected_source(
         });
     }
     let mut result = (|| {
-        let (readiness, chunks) = scan_source_scope(
-            Some(&client.folder_path),
-            ContextSourceKind::Client,
-            client.id,
-        );
+        let (readiness, chunks) =
+            scan_source_scope(&client.folder_path, ContextSourceKind::Client, client.id);
         if readiness.index_status != IndexStatus::Ready {
             return Err("client folder could not be indexed after source import".to_owned());
         }
@@ -3846,8 +3828,7 @@ fn current_guideline_sources(root: Option<&Path>) -> Result<Vec<SourceReference>
         return Ok(Vec::new());
     };
     let root = root.canonicalize().map_err(|_| "The guidance folder is unavailable. Choose an accessible folder or remove it in settings.".to_owned())?;
-    let (readiness, chunks) =
-        scan_source_scope(Some(&root), ContextSourceKind::Guideline, Uuid::nil());
+    let (readiness, chunks) = scan_source_scope(&root, ContextSourceKind::Guideline, Uuid::nil());
     if readiness.index_status != IndexStatus::Ready {
         return Err("The guidance folder could not be read. Fix its documents or remove it in settings before starting.".into());
     }
@@ -7862,7 +7843,7 @@ mod tests {
         )
         .unwrap();
         let (readiness, chunks) =
-            scan_source_scope(Some(&root), ContextSourceKind::Client, Uuid::new_v4());
+            scan_source_scope(&root, ContextSourceKind::Client, Uuid::new_v4());
         assert_eq!(readiness.index_status, IndexStatus::Ready);
         assert!(chunks
             .iter()
@@ -9117,8 +9098,7 @@ mod tests {
         let mut storage = Storage::in_memory().unwrap();
         let client = ClientWorkspace::new("Client", root.clone());
         storage.save_client(&client).unwrap();
-        let (readiness, chunks) =
-            scan_source_scope(Some(&root), ContextSourceKind::Client, client.id);
+        let (readiness, chunks) = scan_source_scope(&root, ContextSourceKind::Client, client.id);
         assert_eq!(readiness.index_status, IndexStatus::Ready);
         assert!(!chunks.is_empty());
         // Deterministic interleaving: scan starts, selection changes, scan commits.
@@ -9165,7 +9145,7 @@ mod tests {
         storage.save_client(&client).unwrap();
         // Older versions kept the shared guidelines as rows, which must not survive.
         let (_, old_rows) = scan_source_scope(
-            Some(&client.folder_path),
+            &client.folder_path,
             ContextSourceKind::Guideline,
             Uuid::nil(),
         );
@@ -9217,7 +9197,7 @@ mod tests {
         };
         assert!(!guidance_opened());
         // Scanning the folder directly proves that the check above would have noticed.
-        scan_source_scope(Some(&guidance), ContextSourceKind::Guideline, Uuid::nil());
+        scan_source_scope(&guidance, ContextSourceKind::Guideline, Uuid::nil());
         assert!(guidance_opened());
         fs::remove_dir_all(root).unwrap();
     }
@@ -9418,7 +9398,7 @@ mod tests {
     #[test]
     fn failed_source_scan_returns_a_status_instead_of_an_error() {
         let missing = std::env::temp_dir().join(format!("savvy-missing-{}", Uuid::new_v4()));
-        let readiness = scan_readiness(Some(&missing), Uuid::nil());
+        let readiness = scan_readiness(&missing, Uuid::nil());
         assert_eq!(readiness.index_status, IndexStatus::Failed);
         assert_eq!(readiness.document_count, 0);
         assert!(readiness.checked_at.is_some());
@@ -9427,7 +9407,7 @@ mod tests {
         fs::write(folder.join("good.md"), "complete source").unwrap();
         fs::write(folder.join("empty.md"), "").unwrap();
         let (readiness, chunks) =
-            scan_source_scope(Some(&folder), ContextSourceKind::Client, Uuid::nil());
+            scan_source_scope(&folder, ContextSourceKind::Client, Uuid::nil());
         assert_eq!(readiness.index_status, IndexStatus::Failed);
         assert!(
             chunks.is_empty(),
