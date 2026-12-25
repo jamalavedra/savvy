@@ -548,6 +548,25 @@ function eventObjectId(event: StripeObject, kind: string) {
     : "";
 }
 
+/**
+ * Whether a bank holds or took back the money of a disputed charge. A dispute that
+ * is won and a bank inquiry that closes clear only themselves, not another dispute.
+ */
+async function chargeDisputed(state: ServiceState, dispute: StripeObject) {
+  const holdsMoney = (value: unknown) =>
+    !["won", "warning_closed"].includes(String(field(value, "status")));
+  if (holdsMoney(dispute)) return true;
+  const { data } = await get(
+    state,
+    `disputes?charge=${stripeId(dispute.charge)}&limit=100`,
+  );
+  if (!Array.isArray(data))
+    throw new ApiError("provider_unavailable", "invalid dispute list");
+  return data.some(
+    (other) => field(other, "id") !== dispute.id && holdsMoney(other),
+  );
+}
+
 async function fetchEventObject(
   state: ServiceState,
   path: string,
@@ -555,7 +574,7 @@ async function fetchEventObject(
 ) {
   let object = await get(state, path);
   if (kind.startsWith("charge.dispute.")) {
-    const disputed = object.status !== "won";
+    const disputed = await chargeDisputed(state, object);
     object = await get(state, `charges/${stripeId(object.charge)}`);
     object.savvy_disputed = disputed;
   }

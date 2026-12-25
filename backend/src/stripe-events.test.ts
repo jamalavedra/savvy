@@ -394,6 +394,7 @@ async function fixture(t: TestContext) {
   const objects = new Map<string, StripeObject>();
   for (const product of ["monthly", "pack"] as const)
     objects.set(`/v1/prices/price_${product}`, price(product));
+  objects.set("/v1/disputes", { data: [] });
   const calls: string[] = [];
   const posts: { path: string; key: string; form: URLSearchParams }[] = [];
   let now = 1_000_000n;
@@ -662,6 +663,40 @@ test("signed HTTP webhooks replay once, isolate purchase refunds and retain mont
       .get(),
     { n: 2n },
     "dispute and refund of the same purchase share its reversal usage row",
+  );
+});
+
+test("a bank inquiry that closes gives a personal purchase back, unless another dispute holds the payment", async (t) => {
+  const h = await fixture(t);
+  h.purchase("one");
+  h.objects.set("/v1/checkout/sessions/cs_one", pack("one", "pi_one"));
+  await h.deliver(event("evt_paid", "checkout.session.completed", "cs_one"));
+  h.objects.set("/v1/charges/ch_one", {
+    customer: "cus_test",
+    payment_intent: "pi_one",
+    amount_refunded: 0,
+  });
+  const inquiry = {
+    id: "dp_inquiry",
+    charge: "ch_one",
+    status: "warning_needs_response",
+  };
+  const dispute = { id: "dp_other", charge: "ch_one", status: "lost" };
+  h.objects.set("/v1/disputes/dp_inquiry", inquiry);
+  h.objects.set("/v1/disputes?charge=ch_one&limit=100", {
+    data: [dispute, inquiry],
+  });
+  const available = async (id: string, type: string) => {
+    assert.equal((await h.deliver(event(id, type, "dp_inquiry"))).status, 200);
+    return balance(h.db, 1n, h.state.clock()).meetingMsAvailable;
+  };
+  assert.equal(await available("evt_opened", "charge.dispute.created"), 0n);
+  inquiry.status = "warning_closed";
+  assert.equal(await available("evt_closed", "charge.dispute.closed"), 0n);
+  dispute.status = "won";
+  assert.equal(
+    await available("evt_closed_later", "charge.dispute.closed"),
+    10_800_000n,
   );
 });
 
