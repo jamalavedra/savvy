@@ -2802,6 +2802,51 @@ describe("App", () => {
     );
   });
 
+  it("moves the volume slider at once and saves when it rests", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.spyOn(api, "getAppSettings").mockResolvedValue({
+      ...(await api.getAppSettings()),
+      audioFeedback: true,
+    });
+    let finish!: () => void;
+    const save = vi
+      .spyOn(api, "updateAppSettings")
+      .mockImplementation(async (settings) => settings)
+      .mockImplementationOnce(
+        (settings) =>
+          new Promise((resolve) => {
+            finish = () => resolve(settings);
+          }),
+      );
+    const lastSaved = () => save.mock.lastCall?.[0].audioFeedbackVolume;
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "General" }));
+    const slider = screen.getByRole("slider", { name: "Volume" });
+    const move = (value: string) =>
+      fireEvent.change(slider, { target: { value } });
+    for (const value of ["0.55", "0.6", "0.65"]) move(value);
+    expect(slider).toHaveValue("0.65");
+    expect(save).not.toHaveBeenCalled();
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(lastSaved()).toBe(0.65);
+
+    expect(slider).toBeEnabled();
+    move("0.7");
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(save).toHaveBeenCalledTimes(1);
+    await act(async () => finish());
+    expect(slider).toHaveValue("0.7");
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(lastSaved()).toBe(0.7);
+
+    move("0.2");
+    fireEvent.click(screen.getByRole("button", { name: "About" }));
+    expect(save).toHaveBeenCalledTimes(3);
+    expect(lastSaved()).toBe(0.2);
+  });
+
   it("disables setting switches while their save is pending", async () => {
     const settings = await api.getAppSettings();
     let finish!: (value: typeof settings) => void;

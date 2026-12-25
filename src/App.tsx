@@ -3787,22 +3787,12 @@ function SettingsView({
             detail="Adjust the volume of audio feedback sounds."
             disabled={!settings.audioFeedback}
           >
-            <label className="volume-control">
-              <Slider
-                min={0}
-                max={1}
-                step="0.05"
-                value={settings.audioFeedbackVolume}
-                disabled={saving || !settings.audioFeedback}
-                onChange={(event) =>
-                  onSave({
-                    audioFeedbackVolume: Number(event.target.value),
-                  })
-                }
-                aria-label="Volume"
-              />
-              <span>{Math.round(settings.audioFeedbackVolume * 100)}%</span>
-            </label>
+            <VolumeSlider
+              volume={settings.audioFeedbackVolume}
+              disabled={!settings.audioFeedback}
+              saving={saving}
+              onSave={(audioFeedbackVolume) => onSave({ audioFeedbackVolume })}
+            />
           </PreferenceRow>
         </SettingsGroup>
       </div>
@@ -4524,6 +4514,53 @@ function ToggleSetting({
         <i />
       </Button>
     </PreferenceRow>
+  );
+}
+
+/**
+ * Moves at once and saves when it rests. Each save writes the settings file, and
+ * switching the slider off for that would end a drag and drop the keyboard focus.
+ */
+function VolumeSlider({
+  volume,
+  disabled,
+  saving,
+  onSave,
+}: {
+  volume: number;
+  disabled: boolean;
+  saving: boolean;
+  onSave: (volume: number) => Promise<boolean>;
+}) {
+  const [moved, setMoved] = useState<number | null>(null);
+  const shown = moved ?? volume;
+  const save = useEffectEvent(() => {
+    // A second save would start from settings that the first one is replacing.
+    if (moved === null || saving) return;
+    void onSave(moved).then(() =>
+      setMoved((current) => (current === moved ? null : current)),
+    );
+  });
+  useEffect(() => {
+    if (moved === null || saving) return;
+    const timer = window.setTimeout(() => save(), 400);
+    return () => window.clearTimeout(timer);
+  }, [moved, saving]);
+  useEffect(() => () => save(), []);
+
+  return (
+    <label className="volume-control">
+      <Slider
+        min={0}
+        max={1}
+        step="0.05"
+        value={shown}
+        disabled={disabled}
+        onChange={(event) => setMoved(Number(event.target.value))}
+        aria-label="Volume"
+      />
+      <span>{Math.round(shown * 100)}%</span>
+    </label>
   );
 }
 
