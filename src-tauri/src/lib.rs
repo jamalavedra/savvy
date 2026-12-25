@@ -1584,62 +1584,70 @@ async fn get_preparation_snapshot(
     Ok(PreparationSnapshot { client, brief })
 }
 
-/// Scans a client's folder and saves the result. Every scan lists and hashes the documents, but
-/// reads them only if they are not the ones that this launch already stored rows from.
+/// Scans a client's folder and saves the result. Every scan lists and hashes the documents that
+/// are switched on, but reads them only if they are not the ones that this launch already stored
+/// rows from.
 async fn rescan_client(
     state: &AppState,
     client: ClientWorkspace,
 ) -> Result<ClientWorkspace, String> {
-    let root = client.folder_path.clone();
-    let listing = tauri::async_runtime::spawn_blocking(move || list_source_scope(&root, client.id))
-        .await
-        .map_err(|error| error.to_string())?;
-    if let Some(saved) = commit_unchanged_documents(state, client.id, &listing)? {
-        return Ok(saved);
-    }
-    let documents = listing.document_ids();
-    let (readiness, chunks) = tauri::async_runtime::spawn_blocking(move || {
-        read_source_scope(
-            &client.folder_path,
-            ContextSourceKind::Client,
-            client.id,
-            listing,
-        )
+    let scanned = client.clone();
+    let listing = tauri::async_runtime::spawn_blocking(move || {
+        list_source_scope(&scanned.folder_path, scanned.id, &scanned.excluded_paths)
     })
     .await
     .map_err(|error| error.to_string())?;
-    commit_read_documents(state, client.id, documents, &readiness, &chunks)
+    if let Some(saved) = commit_unchanged_documents(state, &client, &listing)? {
+        return Ok(saved);
+    }
+    let documents = listing.documents.clone();
+    let (root, client_id) = (client.folder_path.clone(), client.id);
+    let (readiness, chunks) = tauri::async_runtime::spawn_blocking(move || {
+        read_source_scope(&root, ContextSourceKind::Client, client_id, listing)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    commit_read_documents(state, &client, documents, &readiness, &chunks)
 }
 
 /// Saves a scan that listed the documents this launch already stored rows from. Returns `None`
-/// if they have to be read.
+/// if they have to be read. Rows of a document that is switched off now may stay, because a
+/// meeting leaves them out.
 fn commit_unchanged_documents(
     state: &AppState,
-    client_id: Uuid,
+    scanned: &ClientWorkspace,
     listing: &SourceListing,
 ) -> Result<Option<ClientWorkspace>, String> {
     // Compare and save under one lock, so nothing can replace the rows in between.
     let mut storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
-    if listing.readiness.index_status != IndexStatus::Ready
-        || storage.indexed_documents(client_id) != Some(listing.document_ids().as_slice())
-    {
+    let unchanged = storage
+        .indexed_documents(scanned.id)
+        .is_some_and(|indexed| {
+            indexed
+                .iter()
+                .filter(|document| !scanned.excluded_paths.contains(&document.relative_path))
+                .eq(&listing.documents)
+        });
+    if listing.readiness.index_status != IndexStatus::Ready || !unchanged {
         return Ok(None);
     }
-    commit_client_scan(&mut storage, client_id, &listing.readiness, None).map(Some)
+    commit_client_scan(&mut storage, scanned, &listing.readiness, None).map(Some)
 }
 
 /// Saves a scan that read the documents, and records which ones its rows came from.
 fn commit_read_documents(
     state: &AppState,
-    client_id: Uuid,
-    documents: Vec<Uuid>,
+    scanned: &ClientWorkspace,
+    documents: Vec<SourceDocument>,
     readiness: &SourceReadiness,
     chunks: &[IndexedSourceChunk],
 ) -> Result<ClientWorkspace, String> {
     let mut storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
-    let saved = commit_client_scan(&mut storage, client_id, readiness, Some(chunks))?;
-    let indexed = (readiness.index_status == IndexStatus::Ready).then_some(documents);
-    storage.set_indexed_documents(client_id, indexed);
+    let saved = commit_client_scan(&mut storage, scanned, readiness, Some(chunks))?;
+    if saved.excluded_paths == scanned.excluded_paths {
+        let indexed = (readiness.index_status == IndexStatus::Ready).then_some(documents);
+        storage.set_indexed_documents(scanned.id, indexed);
+    }
     Ok(saved)
 }
 
@@ -1648,7 +1656,7 @@ fn commit_read_documents(
 // Without chunks the stored rows stay, because they already match this scan.
 fn commit_client_scan(
     storage: &mut Storage,
-    client_id: Uuid,
+    scanned: &ClientWorkspace,
     readiness: &SourceReadiness,
     chunks: Option<&[IndexedSourceChunk]>,
 ) -> Result<ClientWorkspace, String> {
@@ -1656,8 +1664,13 @@ fn commit_client_scan(
         .list_clients()
         .map_err(|error| error.to_string())?
         .into_iter()
-        .find(|client| client.id == client_id)
+        .find(|client| client.id == scanned.id)
         .ok_or_else(|| "client was removed while its documents were being scanned".to_owned())?;
+    // Switching documents on or off starts a scan of its own. Leave the rows to that one,
+    // because this scan may not have read a document that counts now.
+    if client.excluded_paths != scanned.excluded_paths {
+        return Ok(client);
+    }
     client.index_status = readiness.index_status;
     client.index_problem = readiness.index_problem.clone();
     let succeeded = readiness.index_status == IndexStatus::Ready;
@@ -1675,7 +1688,7 @@ fn commit_client_scan(
 
 #[cfg(test)]
 fn scan_readiness(root: &Path, client_id: Uuid) -> SourceReadiness {
-    scan_source_scope(root, ContextSourceKind::Client, client_id).0
+    scan_source_scope(root, ContextSourceKind::Client, client_id, &[]).0
 }
 
 /// A folder's documents, listed and hashed but not read yet.
@@ -1686,32 +1699,35 @@ struct SourceListing {
     time_left: std::time::Duration,
 }
 
-impl SourceListing {
-    fn document_ids(&self) -> Vec<Uuid> {
-        self.documents.iter().map(|document| document.id).collect()
-    }
-}
-
-fn list_source_scope(root: &Path, scope_id: Uuid) -> SourceListing {
+/// Lists the documents in a folder. Those in `excluded` count, but are not opened.
+fn list_source_scope(root: &Path, scope_id: Uuid, excluded: &[PathBuf]) -> SourceListing {
     let checked_at = Some(Utc::now());
     let started = std::time::Instant::now();
-    let (index_status, index_problem, documents) = match scan_folder(scope_id, root) {
+    let excluded = excluded
+        .iter()
+        .map(PathBuf::as_path)
+        .collect::<HashSet<_>>();
+    let scan = scan_folder(scope_id, root, |path| excluded.contains(path));
+    let (index_status, index_problem, documents, document_count) = match scan {
         Ok(mut report) => {
             report
                 .documents
                 .retain(|document| !is_generated_brief(&document.relative_path));
-            (IndexStatus::Ready, None, report.documents)
+            report.skipped.retain(|path| !is_generated_brief(path));
+            let count = report.documents.len() + report.skipped.len();
+            (IndexStatus::Ready, None, report.documents, count)
         }
         Err(error) => {
             log::warn!("source scan failed for {}: {error}", root.display());
-            (IndexStatus::Failed, Some(error.explain(root)), Vec::new())
+            let problem = Some(error.explain(root));
+            (IndexStatus::Failed, problem, Vec::new(), 0)
         }
     };
     SourceListing {
         readiness: SourceReadiness {
             index_status,
             index_problem,
-            document_count: documents.len(),
+            document_count,
             checked_at,
         },
         documents,
@@ -1723,8 +1739,10 @@ fn scan_source_scope(
     root: &Path,
     kind: ContextSourceKind,
     scope_id: Uuid,
+    excluded: &[PathBuf],
 ) -> (SourceReadiness, Vec<IndexedSourceChunk>) {
-    read_source_scope(root, kind, scope_id, list_source_scope(root, scope_id))
+    let listing = list_source_scope(root, scope_id, excluded);
+    read_source_scope(root, kind, scope_id, listing)
 }
 
 /// Extracts and chunks the listed documents. If one cannot be read, there are no chunks at all.
@@ -2135,7 +2153,8 @@ async fn add_client_folder(
     let mut client = ClientWorkspace::new(name, canonical.clone());
     client.index_status = IndexStatus::Indexing;
 
-    let (readiness, chunks) = scan_source_scope(&canonical, ContextSourceKind::Client, client.id);
+    let (readiness, chunks) =
+        scan_source_scope(&canonical, ContextSourceKind::Client, client.id, &[]);
     if readiness.index_status != IndexStatus::Ready {
         let problem = readiness.index_problem.unwrap_or_default();
         return Err(format!(
@@ -2163,29 +2182,25 @@ async fn list_client_documents(
 ) -> Result<Vec<savvy_domain::ClientDocument>, String> {
     let client = find_client(&state, &client_id)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let report = scan_folder(client.id, &client.folder_path)
+        // The list only needs names. It opens nothing, so that a document which Savvy cannot
+        // open is still there to be switched off.
+        let report = scan_folder(client.id, &client.folder_path, |_| true)
             .map_err(|error| error.explain(&client.folder_path))?;
         let excluded = client.excluded_paths.iter().collect::<HashSet<_>>();
+        let unsupported = report.ignored.into_iter().filter(|path| path.is_relative());
         let mut documents = report
-            .documents
+            .skipped
             .into_iter()
-            .filter(|document| !is_generated_brief(&document.relative_path))
-            .map(|document| savvy_domain::ClientDocument {
-                included: !excluded.contains(&document.relative_path),
-                kind: Some(document.kind),
-                relative_path: document.relative_path,
+            .filter(|path| !is_generated_brief(path))
+            .chain(unsupported)
+            .map(|relative_path| {
+                let kind = savvy_dossier::document_kind(&relative_path);
+                savvy_domain::ClientDocument {
+                    included: kind.is_some() && !excluded.contains(&relative_path),
+                    kind,
+                    relative_path,
+                }
             })
-            .chain(
-                report
-                    .ignored
-                    .into_iter()
-                    .filter(|path| path.is_relative())
-                    .map(|relative_path| savvy_domain::ClientDocument {
-                        relative_path,
-                        kind: None,
-                        included: false,
-                    }),
-            )
             .collect::<Vec<_>>();
         documents.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
         Ok(documents)
@@ -2386,25 +2401,22 @@ fn fetched(source: &SourceRecord) -> Result<FetchedSource, String> {
 }
 
 /// Does what `rescan_client` does, but blocks, and saves nothing if the scan fails.
-fn reindex_client(
-    state: &AppState,
-    client_id: Uuid,
-    root: &Path,
-) -> Result<ClientWorkspace, String> {
-    let listing = list_source_scope(root, client_id);
-    if let Some(saved) = commit_unchanged_documents(state, client_id, &listing)? {
+fn reindex_client(state: &AppState, client: &ClientWorkspace) -> Result<ClientWorkspace, String> {
+    let root = &client.folder_path;
+    let listing = list_source_scope(root, client.id, &client.excluded_paths);
+    if let Some(saved) = commit_unchanged_documents(state, client, &listing)? {
         return Ok(saved);
     }
-    let documents = listing.document_ids();
+    let documents = listing.documents.clone();
     let (readiness, chunks) =
-        read_source_scope(root, ContextSourceKind::Client, client_id, listing);
+        read_source_scope(root, ContextSourceKind::Client, client.id, listing);
     if readiness.index_status != IndexStatus::Ready {
         let problem = readiness.index_problem.unwrap_or_default();
         return Err(format!(
             "The client folder could not be indexed after source refresh. {problem}"
         ));
     }
-    commit_read_documents(state, client_id, documents, &readiness, &chunks)
+    commit_read_documents(state, client, documents, &readiness, &chunks)
 }
 
 #[tauri::command]
@@ -2512,8 +2524,12 @@ fn save_connected_source(
         });
     }
     let mut result = (|| {
-        let (readiness, chunks) =
-            scan_source_scope(&client.folder_path, ContextSourceKind::Client, client.id);
+        let (readiness, chunks) = scan_source_scope(
+            &client.folder_path,
+            ContextSourceKind::Client,
+            client.id,
+            &client.excluded_paths,
+        );
         if readiness.index_status != IndexStatus::Ready {
             let problem = readiness.index_problem.unwrap_or_default();
             return Err(format!(
@@ -2672,7 +2688,7 @@ fn refresh_connected_sources_inner(
             .save_client(&client)
             .map_err(|error| error.to_string())?;
     }
-    reindex_client(state, client.id, &client.folder_path)?;
+    reindex_client(state, &client)?;
     Ok(results)
 }
 
@@ -3131,16 +3147,14 @@ fn collect_brief_evidence_for_job(
         let folder = root.file_name().unwrap_or_default().to_string_lossy();
         format!("The folder {folder} could not be read. {problem}")
     };
-    let report = scan_folder(client_id, root).map_err(|error| unreadable(error.explain(root)))?;
-    let excluded = excluded_paths.iter().collect::<HashSet<_>>();
-    let is_skipped =
-        |path: &Path| is_generated_brief(path) || excluded.contains(&path.to_path_buf());
-    let document_count = report
-        .documents
+    let excluded = excluded_paths
         .iter()
-        .filter(|document| !is_skipped(&document.relative_path))
-        .count()
-        .max(1);
+        .map(PathBuf::as_path)
+        .collect::<HashSet<_>>();
+    let is_skipped = |path: &Path| is_generated_brief(path) || excluded.contains(path);
+    let report = scan_folder(client_id, root, is_skipped)
+        .map_err(|error| unreadable(error.explain(root)))?;
+    let document_count = report.documents.len().max(1);
     let per_document = (max_chars / document_count).clamp(1_000, MAX_DOCUMENT_CHARS);
     let mut evidence = Vec::new();
     let mut total_chars = 0;
@@ -3149,7 +3163,7 @@ fn collect_brief_evidence_for_job(
         if let Some(job) = job {
             job.check()?;
         }
-        if total_chars >= max_chars || is_skipped(&document.relative_path) {
+        if total_chars >= max_chars {
             continue;
         }
         if std::time::Instant::now() >= deadline {
@@ -3962,7 +3976,8 @@ fn current_guideline_sources(root: Option<&Path>) -> Result<Vec<SourceReference>
         return Ok(Vec::new());
     };
     let root = root.canonicalize().map_err(|_| "The guidance folder is unavailable. Choose an accessible folder or remove it in settings.".to_owned())?;
-    let (readiness, chunks) = scan_source_scope(&root, ContextSourceKind::Guideline, Uuid::nil());
+    let (readiness, chunks) =
+        scan_source_scope(&root, ContextSourceKind::Guideline, Uuid::nil(), &[]);
     if readiness.index_status != IndexStatus::Ready {
         let problem = readiness.index_problem.unwrap_or_default();
         return Err(format!("The guidance folder could not be read. {problem} Fix this or remove the folder in settings before starting."));
@@ -7979,7 +7994,7 @@ mod tests {
         )
         .unwrap();
         let (readiness, chunks) =
-            scan_source_scope(&root, ContextSourceKind::Client, Uuid::new_v4());
+            scan_source_scope(&root, ContextSourceKind::Client, Uuid::new_v4(), &[]);
         assert_eq!(readiness.index_status, IndexStatus::Ready);
         assert!(chunks
             .iter()
@@ -9198,7 +9213,8 @@ mod tests {
         let mut storage = Storage::in_memory().unwrap();
         let client = ClientWorkspace::new("Client", root.clone());
         storage.save_client(&client).unwrap();
-        let (readiness, chunks) = scan_source_scope(&root, ContextSourceKind::Client, client.id);
+        let (readiness, chunks) =
+            scan_source_scope(&root, ContextSourceKind::Client, client.id, &[]);
         assert_eq!(readiness.index_status, IndexStatus::Ready);
         assert!(!chunks.is_empty());
         // Deterministic interleaving: scan starts, selection changes, scan commits.
@@ -9206,12 +9222,15 @@ mod tests {
         selected.excluded_paths = vec!["notes.md".into()];
         storage.save_client(&selected).unwrap();
         let committed =
-            commit_client_scan(&mut storage, client.id, &readiness, Some(&chunks)).unwrap();
+            commit_client_scan(&mut storage, &client, &readiness, Some(&chunks)).unwrap();
+        assert_eq!(committed, selected, "the scan of the new selection saves");
+        let committed =
+            commit_client_scan(&mut storage, &selected, &readiness, Some(&chunks)).unwrap();
         assert_eq!(committed.excluded_paths, selected.excluded_paths);
         assert_eq!(committed.document_count, readiness.document_count);
         // A second in-flight scan completes after removal has already succeeded.
         assert!(storage.delete_client(client.id).unwrap());
-        assert!(commit_client_scan(&mut storage, client.id, &readiness, Some(&chunks)).is_err());
+        assert!(commit_client_scan(&mut storage, &client, &readiness, Some(&chunks)).is_err());
         assert!(storage.list_clients().unwrap().is_empty());
         assert!(storage
             .source_references_for_scope(ContextSourceKind::Client, client.id, 100)
@@ -9268,6 +9287,7 @@ mod tests {
             &client.folder_path,
             ContextSourceKind::Guideline,
             Uuid::nil(),
+            &[],
         );
         assert!(!old_rows.is_empty());
         storage
@@ -9302,7 +9322,7 @@ mod tests {
         };
         assert!(!guidance_opened());
         // Scanning the folder directly proves that the check above would have noticed.
-        scan_source_scope(&guidance, ContextSourceKind::Guideline, Uuid::nil());
+        scan_source_scope(&guidance, ContextSourceKind::Guideline, Uuid::nil(), &[]);
         assert!(guidance_opened());
         fs::remove_dir_all(root).unwrap();
     }
@@ -9387,6 +9407,15 @@ mod tests {
             self.client.folder_path.join("Notes").join("empty.txt")
         }
 
+        /// Switches off these documents, and every other one on.
+        fn switch_off(&self, documents: &[&Path]) {
+            let id = self.client.id.to_string();
+            let paths = documents
+                .iter()
+                .map(|path| path.to_str().unwrap().to_owned());
+            set_client_document_selection(id, paths.collect(), self.app.state()).unwrap();
+        }
+
         /// A message has to name the file and the reason, but not where the folder is.
         fn assert_names_unreadable_file(&self, message: &str) {
             let file = Path::new("Notes").join("empty.txt");
@@ -9417,7 +9446,7 @@ mod tests {
 
         fn assert_rows_match_a_full_scan(&self) {
             let (kind, id) = (ContextSourceKind::Client, self.client.id);
-            let (_, chunks) = scan_source_scope(&self.client.folder_path, kind, id);
+            let (_, chunks) = scan_source_scope(&self.client.folder_path, kind, id, &[]);
             let mut full = Storage::in_memory().unwrap();
             full.replace_source_scope(kind, id, &chunks).unwrap();
             assert_eq!(self.rows(&self.storage()), self.rows(&full));
@@ -9583,6 +9612,66 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_document_can_be_switched_off() {
+        let scanned = ScannedClient::new();
+        scanned.connect(1);
+        scanned.add_unreadable_file();
+        let unreadable = Path::new("Notes").join("empty.txt");
+        let refresh = || scanned.refresh(|record| Ok(page(record, "Changed")));
+        assert_eq!(scanned.scan().index_status, IndexStatus::Failed);
+        assert!(refresh().is_err());
+
+        scanned.switch_off(&[&unreadable]);
+        let ready = scanned.scan();
+        assert_eq!(ready.index_status, IndexStatus::Ready);
+        assert_eq!(ready.index_problem, None);
+        assert_eq!(
+            ready.document_count, 4,
+            "a switched-off document still counts"
+        );
+        assert!(refresh().is_ok());
+        let folder = &scanned.client.folder_path;
+        let excluded = [unreadable.clone()];
+        assert!(collect_brief_evidence(folder, scanned.client.id, 10_000, &excluded).is_ok());
+
+        scanned.switch_off(&[]);
+        scanned.assert_names_unreadable_file(&scanned.scan().index_problem.unwrap());
+        fs::write(scanned.unreadable_file(), "Now it has text.").unwrap();
+        assert_eq!(scanned.scan().index_status, IndexStatus::Ready);
+        let (rows, _) = scanned.rows(&scanned.storage());
+        assert!(rows.iter().any(|row| row.relative_path == unreadable));
+        scanned.remove();
+    }
+
+    #[test]
+    fn a_document_too_large_to_open_can_be_switched_off() {
+        let scanned = ScannedClient::new();
+        let recording = Path::new("recording.pdf");
+        let file = fs::File::create(scanned.client.folder_path.join(recording)).unwrap();
+        file.set_len(101 * 1024 * 1024).unwrap();
+        assert_eq!(scanned.scan().index_status, IndexStatus::Failed);
+        let listed = || {
+            let id = scanned.client.id.to_string();
+            let listed = list_client_documents(id, scanned.app.state());
+            let documents = tauri::async_runtime::block_on(listed).unwrap();
+            let named = |document: savvy_domain::ClientDocument| {
+                assert!(document.kind.is_some());
+                (document.relative_path, document.included)
+            };
+            documents.into_iter().map(named).collect::<Vec<_>>()
+        };
+        let on = |name: &str| (PathBuf::from(name), true);
+        let others = [on("notes.md"), on("prices.csv")];
+        assert_eq!(listed(), [&others[..], &[on("recording.pdf")]].concat());
+
+        scanned.switch_off(&[recording]);
+        assert_eq!(scanned.scan().index_status, IndexStatus::Ready);
+        let off = [(recording.to_path_buf(), false)];
+        assert_eq!(listed(), [&others[..], &off].concat());
+        scanned.remove();
+    }
+
+    #[test]
     fn importing_a_record_names_the_file_it_cannot_read() {
         let scanned = ScannedClient::new();
         scanned.add_unreadable_file();
@@ -9649,15 +9738,23 @@ mod tests {
         assert!(scanned.scan_reads_documents(), "first scan after launch");
 
         let before = scanned.scan();
-        let selection = vec!["notes.md".to_owned()];
-        set_client_document_selection(before.id.to_string(), selection, scanned.app.state())
-            .unwrap();
-        let ticked = scanned.scan();
-        assert_eq!(ticked.excluded_paths, [PathBuf::from("notes.md")]);
-        assert_eq!(ticked.document_count, 2);
-        assert_ne!(ticked.last_indexed_at, before.last_indexed_at);
+        let notes = Path::new("notes.md");
+        scanned.switch_off(&[notes]);
+        let unticked = scanned.scan();
+        assert_eq!(unticked.excluded_paths, [notes]);
+        assert_eq!(unticked.document_count, 2);
+        assert_ne!(unticked.last_indexed_at, before.last_indexed_at);
         scanned.assert_rows_match_a_full_scan();
-        assert!(!scanned.scan_reads_documents(), "unchanged folder");
+        assert!(!scanned.scan_reads_documents(), "switched off");
+        scanned.switch_off(&[]);
+        assert!(!scanned.scan_reads_documents(), "switched on, unchanged");
+        scanned.switch_off(&[notes]);
+        fs::write(file("notes.md"), "Edited while off.").unwrap();
+        assert!(!scanned.scan_reads_documents(), "edited while off");
+        scanned.switch_off(&[]);
+        assert!(scanned.scan_reads_documents(), "switched on, edited");
+        scanned.scan();
+        scanned.assert_rows_match_a_full_scan();
 
         let changes: [(&str, &dyn Fn()); 4] = [
             ("edited", &|| fs::write(file("notes.md"), "New.").unwrap()),
@@ -10001,7 +10098,7 @@ mod tests {
         fs::write(folder.join("good.md"), "complete source").unwrap();
         fs::write(folder.join("empty.md"), "").unwrap();
         let (readiness, chunks) =
-            scan_source_scope(&folder, ContextSourceKind::Client, Uuid::nil());
+            scan_source_scope(&folder, ContextSourceKind::Client, Uuid::nil(), &[]);
         assert_eq!(readiness.index_status, IndexStatus::Failed);
         assert!(
             chunks.is_empty(),
