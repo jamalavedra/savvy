@@ -19,7 +19,9 @@ import { resetBrowserDemoState } from "./lib/api";
 import * as api from "./lib/api";
 import { listen } from "@tauri-apps/api/event";
 
-vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async () => () => undefined),
+}));
 import { requestPermissionDecision } from "./lib/permissions";
 import type { AppSettings, MeetingEvent, TranscriptTurn } from "./types";
 
