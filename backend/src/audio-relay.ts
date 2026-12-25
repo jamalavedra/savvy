@@ -81,10 +81,13 @@ export interface AudioTicket {
   language: string;
 }
 
+// Codes Deepgram documents for nova-3 streaming. Anything else becomes "multi",
+// because a refused code ends the meeting without a transcript.
 const LANGUAGES = new Set(
-  "multi en es ca fr de it pt nl da sv no fi pl tr ja ko zh hi id ru uk el cs ro hu bg vi th".split(
-    " ",
-  ),
+  (
+    "multi en es ca fr de it pt nl da sv no fi pl tr ja ko zh hi id ru uk el cs ro hu bg vi th " +
+    "zh-Hans zh-Hant ar he ms ta ur hr lt sk te fa lv bn sr sl kn et mk bs mr be gu tl"
+  ).split(" "),
 );
 const SEND_FAILURES = [
   "socket not open",
