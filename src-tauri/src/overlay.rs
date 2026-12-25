@@ -32,19 +32,40 @@ const TOP_OFFSET: f64 = 32.0;
 const BOTTOM_OFFSET: f64 = 15.0;
 
 fn monitor_with_cursor(app: &AppHandle) -> Option<tauri::Monitor> {
+    let primary = app.primary_monitor().ok().flatten();
+    // macOS scales the cursor by the main display's factor and each display by its own. Windows
+    // reports all of them in the same pixels.
+    let scale = |monitor: &tauri::Monitor| {
+        if cfg!(target_os = "macos") {
+            monitor.scale_factor()
+        } else {
+            1.0
+        }
+    };
     let cursor = app.cursor_position().ok()?;
+    let cursor_scale = primary.as_ref().map_or(1.0, scale);
     app.available_monitors()
         .ok()?
         .into_iter()
         .find(|monitor| {
-            let position = monitor.position();
-            let size = monitor.size();
-            cursor.x >= f64::from(position.x)
-                && cursor.x < f64::from(position.x) + f64::from(size.width)
-                && cursor.y >= f64::from(position.y)
-                && cursor.y < f64::from(position.y) + f64::from(size.height)
+            let area = (*monitor.position(), *monitor.size(), scale(monitor));
+            contains(area, (cursor, cursor_scale))
         })
-        .or_else(|| app.primary_monitor().ok().flatten())
+        .or(primary)
+}
+
+/// Whether the cursor is on a display. Each comes with the scale it was reported in.
+fn contains(
+    (position, size, scale): (PhysicalPosition<i32>, PhysicalSize<u32>, f64),
+    (cursor, cursor_scale): (PhysicalPosition<f64>, f64),
+) -> bool {
+    let (x, y) = (cursor.x / cursor_scale, cursor.y / cursor_scale);
+    let (left, top) = (f64::from(position.x) / scale, f64::from(position.y) / scale);
+    let (width, height) = (
+        f64::from(size.width) / scale,
+        f64::from(size.height) / scale,
+    );
+    x >= left && x < left + width && y >= top && y < top + height
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -404,6 +425,45 @@ mod tests {
             ),
             (2758, 55, 244, 96)
         );
+    }
+
+    #[test]
+    fn the_cursor_is_found_on_a_display_with_another_scale() {
+        // As macOS reports them: a Retina laptop, 1512 points wide, with a display to its right.
+        let laptop = (
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(3024, 1964),
+            2.0,
+        );
+        let right_of_laptop = (
+            PhysicalPosition::new(1512, 0),
+            PhysicalSize::new(1920, 1080),
+            1.0,
+        );
+        // The other way round, the laptop is right of a main display that is 1920 points wide.
+        let main = (
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(1920, 1080),
+            1.0,
+        );
+        let right_of_main = (
+            PhysicalPosition::new(3840, 0),
+            PhysicalSize::new(3024, 1964),
+            2.0,
+        );
+        for (first, second, border) in [
+            (laptop, right_of_laptop, 1512.0),
+            (main, right_of_main, 1920.0),
+        ] {
+            for x in [0.0, border - 1.0, border, border + 700.0] {
+                // The first display is the main one, and the cursor is reported in its scale.
+                let scale = first.2;
+                let cursor = PhysicalPosition::new(x * scale, 500.0 * scale);
+                let on_second = x >= border;
+                assert_eq!(contains(first, (cursor, scale)), !on_second, "{x}");
+                assert_eq!(contains(second, (cursor, scale)), on_second, "{x}");
+            }
+        }
     }
 
     #[test]
