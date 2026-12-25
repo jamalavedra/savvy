@@ -1312,7 +1312,6 @@ describe("App", () => {
       if (effect.kind !== "phase") return;
       expect(effect.generationId).toBe(2);
       expect(effect.cursor.generationId).toBe(2);
-      expect(effect.cursor.sequence).toBe(5);
       expect(
         reduceMeetingEvent(effect.cursor, { ...thinkingEvent, generationId: 1 })
           .kind,

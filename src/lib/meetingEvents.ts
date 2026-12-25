@@ -18,6 +18,7 @@ export type ThinkingState = {
 export type GenerationCursor = {
   sessionId: string;
   generationId: number;
+  /** Of the last transcript event: advice can overtake a turn that is still being saved. */
   sequence: number;
   terminalGenerationId: number;
 };
@@ -80,7 +81,7 @@ export function reduceMeetingEvent(
       cursor: {
         sessionId: event.sessionId,
         generationId: event.generationId,
-        sequence: Math.max(current.sequence, event.sequence),
+        sequence: sameSession ? current.sequence : 0,
         terminalGenerationId: sameSession ? current.terminalGenerationId : 0,
       },
       thinking: {
@@ -95,10 +96,7 @@ export function reduceMeetingEvent(
   if (event.type === "recommendationThinking") {
     return {
       kind: "phase",
-      cursor: {
-        ...current,
-        sequence: Math.max(current.sequence, event.sequence),
-      },
+      cursor: current,
       generationId: event.generationId,
     };
   }
@@ -107,7 +105,7 @@ export function reduceMeetingEvent(
     cursor: {
       sessionId: event.sessionId,
       generationId: event.generationId,
-      sequence: Math.max(current.sequence, event.sequence),
+      sequence: current.sequence,
       terminalGenerationId: Math.max(
         current.terminalGenerationId,
         event.generationId,
@@ -123,10 +121,8 @@ export function meetingEventIsStale(event: MeetingEvent, current: StaleCursor) {
   if (event.type === "transcript") return event.sequence <= current.sequence;
   if (event.type === "recommendationStarted") {
     return (
-      event.generationId < current.generationId ||
-      event.generationId <= (current.terminalGenerationId ?? 0) ||
-      (event.generationId === current.generationId &&
-        event.sequence <= current.sequence)
+      event.generationId <= current.generationId ||
+      event.generationId <= (current.terminalGenerationId ?? 0)
     );
   }
   return (
