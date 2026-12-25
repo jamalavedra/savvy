@@ -7,6 +7,17 @@ fn markdown_whitespace(character: char) -> bool {
     (character.is_whitespace() && character != '\u{85}') || character == '\u{feff}'
 }
 
+/// Splits a Markdown list item into its marker, such as "-", "2." or "2)", and its text.
+fn list_item(line: &str) -> Option<(&str, &str)> {
+    let (marker, text) = line.split_once(markdown_whitespace)?;
+    let is_number = |number: &str| {
+        !number.is_empty() && number.chars().all(|character| character.is_ascii_digit())
+    };
+    let is_marker =
+        matches!(marker, "-" | "*" | "+") || marker.strip_suffix(['.', ')']).is_some_and(is_number);
+    is_marker.then(|| (marker, text.trim_start_matches(markdown_whitespace)))
+}
+
 /// Keep metadata only while its canonical rendering still matches the document.
 /// Edited/imported Markdown is the source of runtime policy, never old JSON fields.
 // ponytail: supports H2 policy sections and H3 discussion outline only; use a
@@ -24,6 +35,7 @@ pub fn synchronize(brief: &mut NegotiationBrief) -> Result<(), String> {
     let mut agenda: Vec<OutlineSection> = Vec::new();
     let mut policy_lines = 0;
     let mut paragraph_break = true;
+    let mut text_column = 0;
     for raw in brief.document_content.lines() {
         let line = raw.trim_matches(markdown_whitespace);
         if let Some((character, length)) = fence {
@@ -102,11 +114,22 @@ pub fn synchronize(brief: &mut NegotiationBrief) -> Result<(), String> {
         if policy_lines > 2_000 || line.len() > 8_000 {
             return Err("brief policy exceeds 2,000 lines or 8,000 bytes per item".into());
         }
-        let item = line
-            .strip_prefix("- ")
-            .or_else(|| line.strip_prefix("* "))
-            .or_else(|| line.strip_prefix("+ "))
-            .unwrap_or(line);
+        let indent = raw.chars().take_while(|c| markdown_whitespace(*c)).count();
+        let item = match list_item(line) {
+            // The second line of a rule can start with a number too ("… before\n  15. March").
+            // As in CommonMark, only a 1 starts a list in the middle of the text above it.
+            Some((marker, text))
+                if paragraph_break
+                    || indent < text_column
+                    || matches!(marker, "-" | "*" | "+" | "1." | "1)") =>
+            {
+                text
+            }
+            _ => line,
+        };
+        if paragraph_break || item != line {
+            text_column = indent + line.chars().count() - item.chars().count();
+        }
         if section == "discussion outline" {
             if let Some(current) = agenda.last_mut() {
                 if item != line {
@@ -247,14 +270,17 @@ mod tests {
 
     #[test]
     fn edited_and_imported_policy_replaces_stale_constraints_and_binds_review() {
-        let mut brief = crate::imported_brief(None, 1, "review.md".into(), "## Red lines\n- No discount\n## Prohibited claims\n- No guaranteed return\n## Unauthorized commitments\n- No delivery date\n## Risks\n- Renewal delay\n## Discussion outline\n### Timing\nAgree a date\n- Ask about dependencies".into(), "en".into());
+        let mut brief = crate::imported_brief(None, 1, "review.md".into(), "## Red lines\n- No discount\n## Prohibited claims\n- No guaranteed return\n## Unauthorized commitments\n- No delivery date\n## Risks\n- Renewal delay\n## Discussion outline\n### Timing\nAgree a date\n- Ask about dependencies\n1. Ask who signs".into(), "en".into());
         brief.red_lines = vec!["Obsolete restriction".into()];
         synchronize(&mut brief).unwrap();
         assert_eq!(brief.red_lines, ["No discount"]);
         assert_eq!(brief.prohibited_claims, ["No guaranteed return"]);
         assert_eq!(brief.unauthorized_commitments, ["No delivery date"]);
         assert_eq!(brief.risks, ["Renewal delay"]);
-        assert_eq!(brief.agenda[0].talking_points, ["Ask about dependencies"]);
+        assert_eq!(
+            brief.agenda[0].talking_points,
+            ["Ask about dependencies", "Ask who signs"]
+        );
         let turn = savvy_domain::TranscriptTurn {
             id: Uuid::new_v4(),
             session_id: Uuid::new_v4(),
@@ -333,5 +359,34 @@ mod tests {
             "y".repeat(5000)
         );
         assert!(synchronize(&mut brief).is_err());
+    }
+
+    #[test]
+    fn every_item_of_a_list_is_a_rule_of_its_own() {
+        let red_lines = |list: &str| {
+            let document = format!("## Red lines\n{list}");
+            let mut brief =
+                crate::imported_brief(None, 1, "review.md".into(), document, "en".into());
+            synchronize(&mut brief).unwrap();
+            brief.red_lines
+        };
+        for list in [
+            "1. No discount above ten percent\n2. No exclusivity clause",
+            "1) No discount above ten percent\n2) No exclusivity clause",
+            " 9. No discount above\n    ten percent\n10. No exclusivity clause",
+            "- No discount above ten percent\n  1. No exclusivity clause",
+            "-\tNo discount above ten percent\n-\tNo exclusivity clause",
+        ] {
+            assert_eq!(
+                red_lines(list),
+                ["No discount above ten percent", "No exclusivity clause"],
+                "{list}"
+            );
+        }
+        // The second line of a rule can start with a number too.
+        assert_eq!(
+            red_lines("1. No delivery before\n   15. March\n2. No price below\n100 a seat"),
+            ["No delivery before 15. March", "No price below 100 a seat"]
+        );
     }
 }
