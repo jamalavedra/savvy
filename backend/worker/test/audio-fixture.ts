@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
-import { after, before, test } from "node:test";
+import { after, before } from "node:test";
 import { WebSocket } from "ws";
 import { createTestHarness } from "wrangler";
 import { ADMIN_TOKEN, sealEmpty } from "./seal.ts";
