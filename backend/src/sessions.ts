@@ -758,7 +758,12 @@ export function lifecycle(
         )
         .get(session.id)!.lifecycle_command;
       if (command <= last) return sessionView(db, account, id, now);
-      if (version !== session.lease_version)
+      // A mute or stop can cross the pause that its own closing sockets cause.
+      const crossed =
+        action !== "resume" &&
+        session.pause_reason === "disconnected" &&
+        version === session.lease_version - 1n;
+      if (version !== session.lease_version && !crossed)
         throw new ApiError("session_conflict", "invalid session lease");
       if (session.state === "stopped")
         throw new ApiError(

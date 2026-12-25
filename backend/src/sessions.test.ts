@@ -10,6 +10,7 @@ import { insertGrant, balance, reserveBrief } from "./billing.js";
 import { recover } from "./app.js";
 import {
   createSession,
+  reopenSession,
   requireSession,
   sessionView,
   lifecycle,
@@ -240,6 +241,32 @@ test("abnormal audio disconnect releases the reservation and allows a same-lease
     generation: second,
   });
   assert.equal(h.view().state, "active");
+});
+
+test("a mute or stop counts even if its own closing connections paused the meeting first", (t) => {
+  for (const [action, state] of [
+    ["pause", "paused"],
+    ["stop", "stopped"],
+  ] as const) {
+    const h = fixture(t);
+    const { id, lease_version: sent } = h.create();
+    h.feed(5000n);
+    const refuses = (command: typeof action | "resume", version: bigint) =>
+      assert.throws(() => lifecycle(h.state, 1n, ID, command, version, 1n), {
+        code: "session_conflict",
+      });
+    refuses(action, sent - 1n);
+    const generation = sourceGeneration(h.state, id, "microphone");
+    settleDisconnectedSource(h.state, 1n, ID, "microphone", generation);
+    assert.equal(h.view().leaseVersion, sent + 1n);
+    refuses(action, sent - 1n);
+    refuses("resume", sent);
+    const view = lifecycle(h.state, 1n, ID, action, sent, 1n);
+    assert.equal(view.settledMs, 5000n);
+    const row = requireSession(h.db, 1n, ID);
+    assert.equal(row.state, state);
+    assert.deepEqual(reopenSession(h.state, row), row);
+  }
 });
 
 test("supplier write latency cannot shift pacing or bill the pre-delivery gap", (t) => {
