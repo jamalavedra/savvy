@@ -70,11 +70,11 @@ The same cases exist in Catalan and Spanish, because the triggers do.
 
 A show answer still has to pass validation before it becomes a card:
 
-- The response language must match the brief's response-language setting.
+- If you picked a conversation language, the answer must be in that language.
 - Every transcript turn it cites must be one it was given. An unknown turn id rejects the answer.
 - A scan answer must cite at least one of the focal turns that caused the scan. Otherwise Savvy rejects it as unrelated to the scan.
-- Savvy drops evidence ids absent from the request and keeps the real citations.
-- The line to say must be under 90 words. The prompt asks for under 60, entirely in the response language.
+- Every document excerpt it cites must be one it was given. An unknown id rejects the answer.
+- The line to say must be under 90 words. The prompt asks for under 60, all in one language.
 
 ## The grounding score
 

@@ -85,7 +85,7 @@ const cover = (
 const figure = (
   <Figure
     caption="Neither is a vault. Otter keeps it all in one place; Savvy spreads it across three."
-    label="Two diagrams. On the left, a call's audio, transcript and summary all flow into one box labelled the vendor. On the right, the audio flows to your transcription provider, excerpts and recent turns flow to your model provider, and the files stay on your Mac, deleted after 30 days."
+    label="Two diagrams. On the left, a call's audio, transcript and summary all flow into one box labelled the vendor. On the right, the audio flows to your transcription provider, excerpts and recent turns flow to your model provider, and recordings and transcripts stay on your Mac, deleted after 30 days."
   >
     <text className="h" textAnchor="middle" x="140" y="34">
       Otter
@@ -139,13 +139,13 @@ const figure = (
       model plan
     </text>
     <text className="t" x="450" y="160">
-      sees excerpts + recent turns
+      excerpts + recent turns
     </text>
     <text className="h" x="450" y="212">
       your Mac
     </text>
     <text className="t" x="450" y="232">
-      files, deleted after 30 days
+      recordings, kept 30 days
     </text>
   </Figure>
 );
