@@ -312,17 +312,22 @@ function App() {
     [overlayWindow],
   );
   const handleStartRequest = useEffectEvent(() => {
-    if (onboarding !== "done") {
-      // Tray and shortcut starts land here too; while setup is showing, surface
-      // it instead of starting a meeting underneath it.
-      if (window.__TAURI_INTERNALS__) {
-        const mainWindow = getCurrentWindow();
-        void mainWindow.show().then(() => mainWindow.setFocus());
-      }
+    if (onboarding === "done" && meeting.session) {
+      void endActiveMeeting();
       return;
     }
-    if (meeting.session) void endActiveMeeting();
-    else void startActiveMeeting();
+    // Tray and shortcut starts work while the window is hidden, and setup, the
+    // readiness check and the reason a meeting cannot start yet all show there.
+    if (window.__TAURI_INTERNALS__) {
+      const mainWindow = getCurrentWindow();
+      void mainWindow
+        .show()
+        .then(() => mainWindow.setFocus())
+        .catch((reason) =>
+          setError(reason instanceof Error ? reason.message : String(reason)),
+        );
+    }
+    if (onboarding === "done") startActiveMeeting();
   });
   useEffect(() => {
     if (!meeting.thinking) return;
@@ -848,15 +853,6 @@ function App() {
     } else {
       setReadinessBrief(selected ? { ...selected } : null);
       setReadinessOpen(true);
-    }
-    if (window.__TAURI_INTERNALS__) {
-      const mainWindow = getCurrentWindow();
-      void mainWindow
-        .show()
-        .then(() => mainWindow.setFocus())
-        .catch((reason) =>
-          setError(reason instanceof Error ? reason.message : String(reason)),
-        );
     }
   }
 

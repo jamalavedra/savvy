@@ -22,6 +22,13 @@ import { listen } from "@tauri-apps/api/event";
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async () => () => undefined),
 }));
+const mainWindow = vi.hoisted(() => ({
+  show: vi.fn(async () => undefined),
+  setFocus: vi.fn(async () => undefined),
+}));
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => mainWindow,
+}));
 import { requestPermissionDecision } from "./lib/permissions";
 import type { AppSettings, MeetingEvent, TranscriptTurn } from "./types";
 
@@ -1007,6 +1014,21 @@ describe("App", () => {
     await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
     await emitTauri("savvy://start-listening", null);
     await waitFor(() => expect(stop).toHaveBeenCalledWith(session.id));
+  });
+
+  it("shows the window when the shortcut or tray cannot start a meeting yet", async () => {
+    await stubTauri();
+    mainWindow.show.mockClear();
+    vi.mocked(api.getPreparationSnapshot).mockReturnValue(
+      new Promise(() => undefined),
+    );
+    render(<App />);
+    await screen.findByRole("button", { name: "General" });
+    await emitTauri("savvy://start-listening", null);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Meeting context is still loading.",
+    );
+    expect(mainWindow.show).toHaveBeenCalledOnce();
   });
 
   it("lets Stop run again after a stop fails", async () => {
