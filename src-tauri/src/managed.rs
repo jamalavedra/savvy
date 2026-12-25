@@ -1763,11 +1763,29 @@ fn create_session_with_funding(
     )?;
     let view: SessionView = serde_json::from_value(response)
         .map_err(|error| format!("the Savvy service returned an invalid session: {error}"))?;
+    confirm_payer(session_id, &view, &binding.choice)?;
+    let _guard = REFRESH_LOCK.lock().map_err(|_| "credential lock")?;
+    if binding.generation != AUTH_GENERATION.load(Ordering::SeqCst) {
+        return Err(sign_in_required_error());
+    }
+    SESSION_FUNDING
+        .lock()
+        .map_err(|_| "funding lock")?
+        .insert(session_id.to_owned(), binding);
+    Ok(view)
+}
+
+/// Stops the session and fails unless the service answered with the selected payer.
+fn confirm_payer(
+    session_id: &str,
+    view: &SessionView,
+    selected: &FundingChoice,
+) -> Result<(), String> {
     if view
         .funding
         .as_ref()
-        .is_some_and(|choice| *choice != binding.choice)
-        || (matches!(binding.choice, FundingChoice::Organization { .. }) && view.funding.is_none())
+        .is_some_and(|choice| choice != selected)
+        || (matches!(selected, FundingChoice::Organization { .. }) && view.funding.is_none())
     {
         let _ = service_post(
             &format!("/v1/sessions/{session_id}/stop"),
@@ -1778,15 +1796,7 @@ fn create_session_with_funding(
             "The service did not confirm the selected payer. No audio was started.",
         ));
     }
-    let _guard = REFRESH_LOCK.lock().map_err(|_| "credential lock")?;
-    if binding.generation != AUTH_GENERATION.load(Ordering::SeqCst) {
-        return Err(sign_in_required_error());
-    }
-    SESSION_FUNDING
-        .lock()
-        .map_err(|_| "funding lock")?
-        .insert(session_id.to_owned(), binding);
-    Ok(view)
+    Ok(())
 }
 
 fn session_action(session_id: &str, action: &str) -> Result<SessionView, String> {
@@ -1811,8 +1821,20 @@ pub fn session_action_ordered(
         .map_err(|error| format!("the Savvy service returned an invalid session: {error}"))
 }
 
-pub fn resume_session(session_id: &str) -> Result<SessionView, String> {
-    session_action(session_id, "resume")
+/// Resumes the hosted session and keeps the service's answer for `take_prepared`. It has the
+/// new lease, the payer and the state, so capture opens without another request.
+pub fn resume_session(session_id: &str) -> Result<(), String> {
+    let _operation = ServiceOperation::begin()?;
+    let generation = AUTH_GENERATION.load(Ordering::SeqCst);
+    let session = session_action(session_id, "resume")?;
+    let payer = SESSION_FUNDING
+        .lock()
+        .map_err(|_| "funding lock")?
+        .get(session_id)
+        .map(|binding| binding.choice.clone())
+        .ok_or_else(sign_in_required_error)?;
+    confirm_payer(session_id, &session, &payer)?;
+    keep_prepared(session_id, session, generation)
 }
 
 /// Blocks on two service round-trips (reattach, then stop); callers on the UI
@@ -1839,9 +1861,6 @@ static SESSION_VIEWS: Mutex<Vec<SessionView>> = Mutex::new(Vec::new());
 static PREPARED: Mutex<Vec<(String, SessionView, String, String)>> = Mutex::new(Vec::new());
 static ACTIVE_REQUESTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-pub fn prepare_session(id: &str) -> Result<(), String> {
-    prepare_session_with_funding(id, None)
-}
 pub fn prepare_session_with_funding(
     id: &str,
     expected: Option<&FundingChoice>,
@@ -1849,6 +1868,10 @@ pub fn prepare_session_with_funding(
     let _operation = ServiceOperation::begin()?;
     let generation = AUTH_GENERATION.load(Ordering::SeqCst);
     let session = create_session_with_funding(id, expected)?;
+    keep_prepared(id, session, generation)
+}
+/// Keeps an authorized session and its relay token until `take_prepared` claims them.
+fn keep_prepared(id: &str, session: SessionView, generation: u64) -> Result<(), String> {
     let (url, token) = match relay_credentials() {
         Ok(value) => value,
         Err(error) => {
@@ -2046,8 +2069,8 @@ pub fn billing_url(product: &str, key: &str) -> Result<String, String> {
 mod issuer_tests {
     use super::*;
     use std::{
-        io::{Read, Write},
-        sync::{atomic::AtomicBool, Arc},
+        io::{BufRead, Read, Write},
+        sync::{atomic::AtomicBool, Arc, MutexGuard},
     };
     #[test]
     fn json_responses_are_bounded_before_decoding() {
@@ -2363,7 +2386,7 @@ mod issuer_tests {
                 )
                 .unwrap();
                 let session_id = uuid::Uuid::new_v4();
-                prepare_session(&session_id.to_string()).unwrap();
+                prepare_session_with_funding(&session_id.to_string(), None).unwrap();
                 let error = meeting_context_request(session_id, &reviewed, &context)
                     .and_then(|request| check_meeting_context(&request))
                     .unwrap_err();
@@ -2518,6 +2541,7 @@ mod issuer_tests {
             revocations: Arc::new(Mutex::new(vec![])),
             revocation_write_failure: Arc::new(AtomicBool::new(false)),
         };
+        let _turn = account_turn();
         TEST_CONTEXT.with(|current| *current.borrow_mut() = Some(context.clone()));
         let mut browser = BrowserFlow {
             processing: false,
@@ -3173,6 +3197,120 @@ mod issuer_tests {
         TEST_CONTEXT.with(|current| *current.borrow_mut() = None);
         stop.store(true, Ordering::SeqCst);
         worker.join().unwrap();
+    }
+
+    /// Account state is process-wide, so tests that sign in take turns and start signed out.
+    fn account_turn() -> MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        let turn = TURN.lock().unwrap_or_else(|error| error.into_inner());
+        clear_account_state();
+        *ACCOUNT_IDENTITY.lock().unwrap() = None;
+        *ACCESS_TOKEN.lock().unwrap() = None;
+        turn
+    }
+
+    /// Signs in to a service that gives `answers` in order and then refuses connections. The
+    /// returned function lists the requests it has seen.
+    fn scripted_service<const N: usize>(
+        answers: [(u16, serde_json::Value); N],
+    ) -> (MutexGuard<'static, ()>, impl Fn() -> Vec<String>) {
+        let turn = account_turn();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let requests = seen.clone();
+        std::thread::spawn(move || {
+            for (status, body) in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut head).unwrap(), 0);
+                }
+                let length = head.lines().find_map(|line| {
+                    let line = line.to_lowercase();
+                    line.strip_prefix("content-length: ")?.parse().ok()
+                });
+                reader
+                    .read_exact(&mut vec![0; length.unwrap_or(0)])
+                    .unwrap();
+                let line = head.split(" HTTP/").next().unwrap().to_owned();
+                requests.lock().unwrap().push(line);
+                let body = body.to_string();
+                write!(stream, "HTTP/1.1 {status} Test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let context = TestContext {
+            config: ManagedConfig {
+                service_url: url.clone(),
+                issuer_url: url.clone(),
+                client_id: "fixture-native".into(),
+                audience: "fixture-audience".into(),
+            },
+            credential: Arc::new(Mutex::new(Some("refresh".into()))),
+            revocations: Arc::default(),
+            revocation_write_failure: Arc::default(),
+        };
+        TEST_CONTEXT.with(|current| *current.borrow_mut() = Some(context));
+        *ACCOUNT_IDENTITY.lock().unwrap() = Some((url, "account".into()));
+        cache_access_token("access".into(), 600).unwrap();
+        (turn, move || seen.lock().unwrap().clone())
+    }
+
+    fn hosted_session(state: &str, lease: u64) -> (u16, serde_json::Value) {
+        let session = serde_json::json!({
+            "sessionId": "meeting", "state": state, "leaseVersion": lease, "settledMs": 0,
+            "meetingMsAvailable": 3_600_000, "warning": null, "funding": {"kind": "personal"},
+        });
+        (200, session)
+    }
+
+    #[test]
+    fn resuming_sends_two_requests_and_keeps_the_new_lease() {
+        let (_turn, requests) =
+            scripted_service([hosted_session("paused", 2), hosted_session("active", 3)]);
+        resume_session("meeting").unwrap();
+        assert_eq!(
+            requests(),
+            ["POST /v1/sessions", "POST /v1/sessions/meeting/resume"]
+        );
+        let (session, _, _) = take_prepared("meeting").unwrap();
+        assert_eq!(session.state, "active");
+        assert_eq!(session.lease_version, 3);
+    }
+
+    #[test]
+    fn one_failed_request_after_resuming_does_not_end_the_meeting() {
+        let busy = serde_json::json!({"code": "provider_unavailable", "message": "busy"});
+        let (_turn, requests) = scripted_service([
+            hosted_session("paused", 2),
+            hosted_session("active", 3),
+            (503, busy),
+            hosted_session("active", 3),
+        ]);
+        resume_session("meeting").unwrap();
+        take_prepared("meeting").unwrap();
+        // Each audio stream asks for the session before it connects, and asks again after a
+        // failure that is not terminal.
+        let error = create_session("meeting").unwrap_err();
+        assert!(!crate::is_terminal_managed_failure(&error), "{error}");
+        assert_eq!(create_session("meeting").unwrap().lease_version, 3);
+        assert!(!requests().iter().any(|line| line.ends_with("/stop")));
+    }
+
+    #[test]
+    fn a_meeting_resumed_under_another_payer_is_stopped() {
+        let (status, mut resumed) = hosted_session("active", 3);
+        resumed["funding"] = serde_json::json!({"kind": "organization", "organizationId": "7"});
+        let (_turn, requests) = scripted_service([
+            hosted_session("paused", 2),
+            (status, resumed),
+            hosted_session("stopped", 4),
+        ]);
+        let error = resume_session("meeting").unwrap_err();
+        assert!(error.starts_with("funding_mismatch:"), "{error}");
+        assert!(requests()[2].ends_with("/stop"));
+        assert!(take_prepared("meeting").is_err());
     }
 }
 
