@@ -1056,9 +1056,10 @@ fn parse_deepgram(
         text: text.to_owned(),
         language: transcript_language(
             configured_language,
-            value
-                .get("channel")
-                .and_then(|channel| channel.get("detected_language"))
+            // The languages of this answer, the main one first. Only `multi` reports them.
+            alternative
+                .get("languages")
+                .and_then(|languages| languages.get(0))
                 .and_then(Value::as_str),
         ),
         start_ms,
@@ -2032,6 +2033,22 @@ mod tests {
     fn sends_the_selected_conversation_language_to_deepgram() {
         let url = streaming_url(StreamingProvider::Deepgram, "nova-3", "ca");
         assert!(url.contains("language=ca"));
+    }
+
+    #[test]
+    fn auto_detect_takes_the_language_that_deepgram_heard() {
+        // The shape of a live answer. Deepgram lists the main language first.
+        let answer = r#"{"type":"Results","is_final":true,"channel":{"alternatives":[
+            {"transcript":"Buenos días.","confidence":0.99,"languages":["es","en"]}]}}"#;
+        for (configured, expected) in [("multi", "es"), ("ca", "ca")] {
+            let heard = parse_provider_message(
+                StreamingProvider::Deepgram,
+                answer,
+                configured,
+                AudioSource::System,
+            );
+            assert_eq!(heard.unwrap().language, expected);
+        }
     }
 
     #[test]
