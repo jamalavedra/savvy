@@ -6526,7 +6526,7 @@ fn generate_provider_recommendation(
             option,
             PROVIDER_OUTPUT_SCHEMA,
             30,
-            app,
+            &app.state::<AppState>(),
             token,
         )?
     };
@@ -6958,12 +6958,11 @@ fn run_claude_live_json<T: DeserializeOwned>(
     context_window: &str,
     schema: &str,
     timeout_seconds: u64,
-    app: &AppHandle,
+    state: &AppState,
     token: GenerationToken,
 ) -> Result<T, String> {
     use std::process::Stdio;
 
-    let state = app.state::<AppState>();
     let is_current = || {
         state.live_meeting.lock().is_ok_and(|meeting| {
             meeting
@@ -7001,6 +7000,10 @@ fn run_claude_live_json<T: DeserializeOwned>(
                 "--disable-slash-commands",
                 "--no-session-persistence",
             ])
+            // Left alone, Claude Code thinks at the level the customer saved for coding, or at
+            // high, and a live answer comes late. `--effort` would set it too, but before 2.1.257
+            // that flag also changed the level of the customer's own later sessions.
+            .env("CLAUDE_CODE_EFFORT_LEVEL", "medium")
             .current_dir(&directory)
             .stdin(Stdio::piped())
             .stdout(Stdio::from(output))
@@ -8375,6 +8378,78 @@ mod tests {
         assert!(matches!(result, Err(CodexFailure::Superseded)));
         drop(running);
         assert!(lock_current_run(&lock, &|| true).is_ok());
+    }
+
+    /// The app finds Claude Code through the home folder, so this test runs itself again in a home
+    /// with a stand-in for it. The stand-in notes every call and the level that came with it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_live_claude_answers_ask_for_medium_effort() {
+        use std::os::unix::fs::PermissionsExt;
+        const STAND_IN: &str = r#"#!/bin/sh
+cat > /dev/null
+echo "${0##*/} $1 $CLAUDE_CODE_EFFORT_LEVEL" >> "$HOME/calls"
+echo '{"structured_output": {"action": "skip", "say": "", "avoid": "", "rationale": "",
+  "language": "English", "evidenceIds": [], "turnIds": [], "memoryUpdates": [], "validForMs": 1000}}'
+"#;
+        if std::env::var_os("SAVVY_TEST_STAND_IN").is_some() {
+            return call_claude_in_every_way();
+        }
+        let home = std::env::temp_dir().join(format!("savvy-claude-home-{}", Uuid::new_v4()));
+        let programs = home.join(".local/bin");
+        fs::create_dir_all(&programs).unwrap();
+        for name in ["claude", "codex"] {
+            fs::write(programs.join(name), STAND_IN).unwrap();
+            fs::set_permissions(programs.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("tests::only_live_claude_answers_ask_for_medium_effort")
+            .env("SAVVY_TEST_STAND_IN", "1")
+            .env("HOME", &home)
+            .env("CLAUDE_CODE_EFFORT_LEVEL", "inherited")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            fs::read_to_string(home.join("calls")).unwrap(),
+            "codex --version inherited\ncodex login inherited\n\
+             claude --version inherited\nclaude auth inherited\n\
+             claude -p inherited\nclaude -p medium\n",
+            "status checks, then a brief, then a live answer"
+        );
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    /// The status checks, a brief and a live answer, through the functions the app uses.
+    #[cfg(target_os = "macos")]
+    fn call_claude_in_every_way() {
+        recommendation_provider_status();
+
+        let brief = ProviderRequest {
+            schema: BRIEF_OUTPUT_SCHEMA,
+            result_name: "brief",
+            timeout_seconds: 30,
+            reasoning_effort: "medium",
+            cancellation: None,
+        };
+        run_provider_json::<serde_json::Value>("claude", "", "claude-sonnet-5", "200k", brief)
+            .unwrap();
+
+        let app = app_with(Storage::in_memory().unwrap(), Path::new(""));
+        let state = app.state::<AppState>();
+        let mut live = scan_meeting(&[2_000]);
+        let token = live.coordinator.start_generation(Trigger::Question);
+        *state.live_meeting.lock().unwrap() = Some(live);
+        run_claude_live_json::<ProviderAdvice>(
+            "",
+            "claude-sonnet-5",
+            "200k",
+            PROVIDER_OUTPUT_SCHEMA,
+            30,
+            &state,
+            token,
+        )
+        .unwrap();
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
