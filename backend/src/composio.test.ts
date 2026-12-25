@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
 import { migrateService, openServiceDatabase } from "./db.js";
 import { ComposioSources, SOURCE_LIMIT, sourceResult } from "./composio.js";
 import { ApiError } from "./errors.js";
@@ -161,6 +163,32 @@ test("the shared source provider catalog is well formed", () => {
     assert.ok(entry.label, `${entry.id} needs a label`);
     assert.ok(entry.kinds.length > 0, `${entry.id} needs record kinds`);
   }
+});
+
+test("the live check explains what an unfinished fixture needs without quoting it", () => {
+  const path = (name: string) => fileURLToPath(new URL(name, import.meta.url));
+  const example = path("../e2e/connected-live.example.json");
+  const stopped = (fixture: string) =>
+    spawnSync(
+      process.execPath,
+      ["--import", "tsx", path("./composio.live.ts")],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          COMPOSIO_API_KEY: "synthetic",
+          SAVVY_CONNECTED_LIVE_FIXTURE: fixture,
+        },
+      },
+    ).stderr;
+  assert.equal(
+    stopped(example),
+    "Live connected-source check stopped: salesforce:account needs recordId\n",
+  );
+  assert.equal(
+    stopped(path("./composio.live.ts")),
+    "Live connected-source check stopped: SyntaxError\n",
+  );
 });
 
 test("sessions expose only source toolkits and no remote sandbox", async (t) => {

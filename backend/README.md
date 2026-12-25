@@ -198,7 +198,8 @@ known, searchable record per kind. Set `COMPOSIO_API_KEY` and
 `SAVVY_CONNECTED_LIVE_FIXTURE` to the private fixture path, then run
 `test:connected-live`. It checks account status, search and fetch for all 10 released kinds,
 including source URL, modification time, expected text and size. It prints only case
-names and pass/fail status; keep the fixture and key outside version control.
+names, pass/fail status and what is missing, never a value from the fixture; keep the
+fixture and key outside version control.
 
 `test:native-auth` runs the real sign-in page with delivered local email, then hands
 the callback to the Rust transport test. Rust owns PKCE and token exchange.
