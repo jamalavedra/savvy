@@ -5373,15 +5373,13 @@ fn transcript_turn(
     }
 }
 
-/// A turn ends when it arrived, not when it was released. It starts no earlier than its first
-/// words, because a supplier's result can begin in the silence before them.
+/// A turn lasts from its first words until it arrived, not until it was released. Both sides' first
+/// words are timed by their sound, so that turns are saved in the order they were spoken.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn turn_times(transcript: &LiveTranscript, started: std::time::Instant) -> (u64, u64) {
     let since_start = |at: std::time::Instant| at.duration_since(started).as_millis() as u64;
     let end_ms = since_start(transcript.arrived_at);
-    let duration = transcript.end_ms.saturating_sub(transcript.start_ms);
-    let start_ms = end_ms.saturating_sub(duration);
-    (start_ms.max(since_start(transcript.heard_at)), end_ms)
+    (since_start(transcript.heard_at()).min(end_ms), end_ms)
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -8342,28 +8340,31 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
-    fn a_reply_is_saved_after_the_sentence_it_answers() {
-        let started = std::time::Instant::now();
-        let at = |ms| started + std::time::Duration::from_millis(ms);
-        let turn = |source, start_ms, end_ms, heard_ms, arrived_ms| LiveTranscript {
+    fn turns_are_saved_in_the_order_they_were_spoken() {
+        let mut turn = LiveTranscript {
             kind: savvy_transcription::TranscriptEventKind::TurnFinal,
-            source,
+            source: AudioSource::System,
             text: "text".into(),
             language: "en".into(),
-            start_ms,
-            end_ms,
+            start_ms: 0,
+            end_ms: 0,
             confidence: 0.9,
-            heard_at: at(heard_ms),
-            arrived_at: at(arrived_ms),
+            heard_ms: 0,
+            arrived_at: std::time::Instant::now(),
         };
-        // The microphone's result starts 0.5 s before the words, the reply's 3 s before them.
-        let sentence = turn(AudioSource::Microphone, 7_500, 10_300, 8_900, 10_700);
-        let reply = turn(AudioSource::System, 7_600, 11_900, 11_500, 12_300);
-        assert_eq!(turn_times(&sentence, started), (8_900, 10_700));
-        assert_eq!(turn_times(&reply, started), (11_500, 12_300));
-        // Words heard at once keep the length the supplier gives them.
-        let long = turn(AudioSource::System, 20_000, 22_000, 20_100, 23_000);
-        assert_eq!(turn_times(&long, started), (21_000, 23_000));
+        let clock_start = turn.heard_at();
+        let meeting_start = clock_start + std::time::Duration::from_secs(5);
+        let mut saved = |heard_ms, arrived_ms| {
+            turn.heard_ms = heard_ms;
+            turn.arrived_at = clock_start + std::time::Duration::from_millis(arrived_ms);
+            turn_times(&turn, meeting_start)
+        };
+        assert_eq!(saved(8_400, 10_700), (3_400, 5_700));
+        // The text of a short question arrives after the first text of the answer to it.
+        assert_eq!(saved(11_300, 12_100), (6_300, 7_100));
+        assert_eq!(saved(11_700, 15_900), (6_700, 10_900));
+        // Said while the meeting was still starting.
+        assert_eq!(saved(4_900, 6_000), (0, 1_000));
     }
 
     #[test]
