@@ -485,7 +485,9 @@ test(
       await google.goto(googleLink);
       await google.getByRole("link", { name: "Sign in", exact: true }).click();
       await google.route("**/api/auth/sign-in/social", async (route) => {
-        assert.equal(route.request().postDataJSON().callbackURL, "/team/join");
+        const sent = route.request().postDataJSON();
+        assert.equal(sent.callbackURL, "/team/join");
+        assert.equal(sent.errorCallbackURL, "/sign-in?returnTo=%2Fteam%2Fjoin");
         await route.fulfill({
           json: {
             url: "https://fixture-google.test/authorize",

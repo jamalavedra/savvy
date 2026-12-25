@@ -304,9 +304,31 @@ test(
           url.searchParams.set(key, value);
         if (colorScheme === "light") url.searchParams.set("prompt", "create");
         await page.goto(url.href);
+        // Canceling at Google must keep the app's request, which the rest of this uses.
+        await page.route("https://accounts.google.com/**", (route) => {
+          const { searchParams } = new URL(route.request().url());
+          const back = new URL(
+            env.BETTER_AUTH_URL + "/api/auth/callback/google",
+          );
+          back.searchParams.set("error", "access_denied");
+          back.searchParams.set("state", searchParams.get("state")!);
+          return route.fulfill({
+            status: 302,
+            headers: { location: back.href },
+          });
+        });
+        const google = page.getByRole("button", {
+          name: "Sign in with Google",
+          exact: true,
+        });
+        await google.click();
         await page
-          .getByRole("button", { name: "Sign in with Google", exact: true })
+          .getByRole("alert")
+          .filter({ hasText: "Google sign-in was not completed." })
           .waitFor();
+        await page.reload();
+        await google.waitFor();
+        assert.equal(await page.getByRole("alert").count(), 0);
         await page
           .getByLabel("Email", { exact: true })
           .fill(`browser-${colorScheme}@example.test`);
