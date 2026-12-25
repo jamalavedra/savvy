@@ -14,6 +14,7 @@ fn main() {
         std::process::exit(code);
     }
     the_reader_says_why_it_refused_a_document();
+    an_output_over_the_limit_is_too_large_and_not_a_changed_file();
 }
 
 /// A page without text, as a scanner saves it.
@@ -65,4 +66,27 @@ fn the_reader_says_why_it_refused_a_document() {
             "{message}"
         );
     }
+}
+
+/// The reader accepts this book. Only what it writes for the app is too large.
+fn an_output_over_the_limit_is_too_large_and_not_a_changed_file() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("long.epub");
+    let mut book = zip::ZipWriter::new(File::create(&path).unwrap());
+    // Not compressed, because the reader refuses text that shrinks to under 1% of its size.
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for chapter in ["1.html", "2.html"] {
+        book.start_file(chapter, options).unwrap();
+        // The text alone fills the 8 MiB limit, so the reader goes over it just before it exits.
+        let text = "x".repeat(4 * 1024 * 1024);
+        write!(book, "<p>{text}</p>").unwrap();
+    }
+    book.finish().unwrap();
+
+    let error = extract_document(&path, document_kind(&path).unwrap()).unwrap_err();
+    let message = error.explain(Path::new("long.epub"));
+    assert!(
+        message.starts_with("long.epub is too large or complex to read"),
+        "{message}"
+    );
 }

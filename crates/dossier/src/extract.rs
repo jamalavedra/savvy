@@ -112,14 +112,26 @@ fn extract_isolated(
         .spawn()
         .map_err(|e| read_error(original, e))?;
     let deadline = Instant::now() + Duration::from_secs(15);
+    let mut next_check = Instant::now() + Duration::from_millis(25);
     loop {
-        let memory = Command::new("/bin/ps")
-            .args(["-o", "rss=", "-p", &child.id().to_string()])
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
+        // Most documents take less than 25 ms, so look for the exit often. Checking the limits
+        // starts a process, so do that less often.
+        let status = child.try_wait().map_err(|e| read_error(original, e))?;
+        if status.is_none() && Instant::now() < next_check {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        let memory = match status {
+            // The reader is gone, and its process ID may already belong to another process.
+            Some(_) => 0,
+            None => Command::new("/bin/ps")
+                .args(["-o", "rss=", "-p", &child.id().to_string()])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0),
+        };
         if Instant::now() >= deadline
             || memory > 512 * 1024
             || output
@@ -131,7 +143,7 @@ fn extract_isolated(
             let _ = child.wait();
             return Err(ExtractionError::Limit(original.into()));
         }
-        if let Some(status) = child.try_wait().map_err(|e| read_error(original, e))? {
+        if let Some(status) = status {
             if !status.success() {
                 return Err(match status.code() {
                     Some(EXIT_LIMIT) => ExtractionError::Limit(original.into()),
@@ -146,7 +158,7 @@ fn extract_isolated(
                 .map_err(|e| read_error(original, e))?;
             return parse_output(output.take(8 * 1024 * 1024)).map_err(|e| read_error(original, e));
         }
-        std::thread::sleep(Duration::from_millis(25));
+        next_check = Instant::now() + Duration::from_millis(25);
     }
 }
 
