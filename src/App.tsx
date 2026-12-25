@@ -936,10 +936,9 @@ function App() {
             !appSettings.microphoneOnly &&
             !(await checkScreenRecordingPermission())
           ) {
-            await requestPermissionDecision(
-              requestScreenRecordingPermission,
-              checkScreenRecordingPermission,
-            );
+            // Don't wait for a yes: once asked, macOS repeats its first answer until Savvy quits.
+            // The capture tries for itself and warns if it isn't allowed.
+            await requestScreenRecordingPermission();
           }
         }
       }
