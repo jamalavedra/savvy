@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import sourceProviders from "./source-providers.json" with { type: "json" };
 import type { ServiceState } from "./state.js";
 import { withDeadline } from "./deadline.js";
-import { ApiError, readLimited } from "./errors.js";
+import { ApiError, errorName, readLimited } from "./errors.js";
 import { reserveAttempt } from "./billing.js";
 
 export const SOURCE_LIMIT = 256 * 1024;
@@ -1109,12 +1109,22 @@ export function sources(state: ServiceState): ComposioSources {
   return instance;
 }
 
-export async function sourceResult<T>(operation: () => Promise<T>): Promise<T> {
+export async function sourceResult<T>(
+  route: string,
+  provider: unknown,
+  operation: () => Promise<T>,
+): Promise<T> {
   try {
     return await operation();
   } catch (error) {
     if (error instanceof ApiError) throw error;
-    console.error("connected source request failed");
+    const { status, statusCode } = Object(error) as Record<string, unknown>;
+    console.error("connected source request failed", {
+      route,
+      provider: KNOWN_PROVIDERS.find((name) => name === provider),
+      error: errorName(error),
+      status: [status, statusCode].find((code) => typeof code === "number"),
+    });
     throw new ApiError(
       "provider_unavailable",
       "connected source is unavailable",

@@ -759,6 +759,7 @@ test("connected CRM and document reach managed advice; outage uses a marked loca
   );
 
   unavailable = true;
+  const errors = t.mock.method(console, "error", () => {});
   const failed = await h.post("/v1/sources/fetch", {
     provider: "hubspot",
     kind: "company",
@@ -766,6 +767,9 @@ test("connected CRM and document reach managed advice; outage uses a marked loca
     recordId: "crm-1",
   });
   assert.equal(failed.status, 503);
+  const { route, provider } = errors.mock.calls[0]!.arguments[1];
+  assert.deepEqual([route, provider], ["/v1/sources/fetch", "hubspot"]);
+  errors.mock.restore();
   const unavailableSnapshot = await runNative?.("outage");
   if (unavailableSnapshot) {
     assert.ok(

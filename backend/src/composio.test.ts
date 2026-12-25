@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
 import { migrateService, openServiceDatabase } from "./db.js";
-import { ComposioSources, SOURCE_LIMIT } from "./composio.js";
+import { ComposioSources, SOURCE_LIMIT, sourceResult } from "./composio.js";
 import { ApiError } from "./errors.js";
 import type { ServiceState } from "./state.js";
 
@@ -225,6 +225,59 @@ test("the Composio SDK calls nothing but Composio's API", async (t) => {
   status = 400;
   await assert.rejects(service.connections(1n));
   assert.deepEqual(hosts, ["backend.composio.dev", "backend.composio.dev"]);
+});
+
+test("an unexpected source failure is logged by name and status without its text", async (t) => {
+  const errors = t.mock.method(console, "error", () => {});
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json(
+      { error: { message: "Invalid API key private-key" } },
+      { status: 401 },
+    ),
+  );
+  const service = new ComposioSources(
+    {
+      config: { issuer: ISSUER },
+      db: fixture(t).db,
+      clock: () => 1_000n,
+    } as unknown as ServiceState,
+    "synthetic",
+  );
+  for (const [provider, operation] of [
+    ["notion", () => service.connections(1n)],
+    [
+      "private-provider",
+      async () => {
+        throw new TypeError("private-record");
+      },
+    ],
+  ] as const)
+    await assert.rejects(
+      sourceResult("/v1/sources/connect", provider, operation),
+      {
+        code: "provider_unavailable",
+        message: "connected source is unavailable",
+      },
+    );
+  const route = "/v1/sources/connect";
+  assert.deepEqual(
+    errors.mock.calls.map((call) => call.arguments),
+    [
+      [
+        "connected source request failed",
+        {
+          route,
+          provider: "notion",
+          error: "AuthenticationError",
+          status: 401,
+        },
+      ],
+      [
+        "connected source request failed",
+        { route, provider: undefined, error: "TypeError", status: undefined },
+      ],
+    ],
+  );
 });
 
 test("an email-only Google grant requires reconnect before Drive reads", async (t) => {
