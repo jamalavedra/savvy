@@ -464,6 +464,7 @@ button.setting-row:hover {
 }
 
 .ui-input:disabled,
+.ui-input[aria-disabled="true"],
 .ui-textarea:disabled {
   cursor: not-allowed;
   opacity: 0.6;

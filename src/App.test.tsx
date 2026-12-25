@@ -558,6 +558,56 @@ describe("App", () => {
     ).not.toBeChecked();
   });
 
+  it("keeps the document list, its folders and the focus while a choice is saved", async () => {
+    const { clients } = await api.getDashboard();
+    const documents = await api.listClientDocuments(clients[0].id);
+    const read = vi
+      .spyOn(api, "listClientDocuments")
+      .mockResolvedValue(documents);
+    let finish!: () => void;
+    // The native side stores a new index time with every scan of the folder.
+    vi.spyOn(api, "setClientDocumentSelection").mockImplementation(
+      (_id, excludedPaths) =>
+        new Promise((resolve) => {
+          finish = () =>
+            resolve({ ...clients[0], excludedPaths, lastIndexedAt: "later" });
+        }),
+    );
+    render(<App />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Show documents" }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /^Notes/ }));
+    const choice = screen.getByRole("checkbox", { name: /q2-usage-export/ });
+    choice.focus();
+    fireEvent.click(choice);
+    // A disabled checkbox would lose the keyboard focus for good.
+    expect(choice).toBeEnabled();
+    expect(choice).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(screen.getByRole("checkbox", { name: /msa-2024/ }));
+    await act(async () => finish());
+    await waitFor(() => expect(choice).not.toBeChecked());
+    expect(choice).toHaveFocus();
+    expect(screen.getByRole("checkbox", { name: /msa-2024/ })).toBeChecked();
+    expect(read).toHaveBeenCalledTimes(1);
+
+    read.mockResolvedValue([
+      ...documents,
+      { relativePath: "Finance/q3.csv", kind: "csv", included: true },
+    ]);
+    vi.spyOn(api, "getDashboard").mockResolvedValue({
+      ...(await api.getDashboard()),
+      clients: [{ ...clients[0], lastIndexedAt: "indexed again" }],
+    });
+    fireEvent(window, new Event("focus"));
+    expect(await screen.findByRole("checkbox", { name: /q3/ })).toBeChecked();
+    expect(choice).toHaveFocus();
+    expect(screen.getByRole("button", { name: /^Notes/ })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+  });
+
   it("blocks assistance across navigation while context selection is pending or failed, then retries", async () => {
     const saveOriginal = api.setClientDocumentSelection;
     let reject!: (reason: Error) => void;

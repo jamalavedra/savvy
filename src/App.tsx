@@ -631,7 +631,10 @@ function App() {
           ? {
               ...current,
               clients: current.clients.map((client) =>
-                client.id === updated.id ? updated : client,
+                client.id === updated.id
+                  ? // A choice changes no file, so an open list need not be read again.
+                    { ...updated, lastIndexedAt: client.lastIndexedAt }
+                  : client,
               ),
             }
           : current,
@@ -1560,7 +1563,7 @@ function PrepareView({
           {activeClient && documentsOpen && (
             <div id="client-documents-panel" className="prepare-card-body">
               <ClientDocumentList
-                key={`${activeClient.id}:${activeClient.lastIndexedAt ?? ""}`}
+                key={activeClient.id}
                 client={activeClient}
                 disabled={busy || settingsBusy}
                 onSelectionChange={onSelectionChange}
@@ -2033,9 +2036,11 @@ function ClientDocumentList({
     return () => {
       cancelled = true;
     };
-  }, [client.id, loadAttempt]);
+    // A folder that was indexed again may hold other files.
+  }, [client.id, client.lastIndexedAt, loadAttempt]);
 
   async function applySelection(next: ClientDocument[]) {
+    if (disabled) return;
     const excluded = next
       .filter((document) => document.kind !== null && !document.included)
       .map((document) => document.relativePath);
@@ -2130,7 +2135,9 @@ function ClientDocumentList({
                     type="checkbox"
                     aria-label={`${group.label} folder`}
                     checked={allIncluded}
-                    disabled={disabled || groupSupported.length === 0}
+                    // A choice being saved must not take the keyboard focus away.
+                    aria-disabled={disabled}
+                    disabled={groupSupported.length === 0}
                     ref={(element) => {
                       if (element) {
                         element.indeterminate =
@@ -2180,7 +2187,8 @@ function ClientDocumentList({
                         <Input
                           type="checkbox"
                           checked={document.included}
-                          disabled={disabled || unsupported}
+                          aria-disabled={disabled}
+                          disabled={unsupported}
                           onChange={(event) =>
                             void applySelection(
                               documents.map((item) =>
