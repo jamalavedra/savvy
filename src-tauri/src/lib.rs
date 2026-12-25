@@ -1559,6 +1559,9 @@ async fn get_preparation_snapshot(
     let client_id = client_id
         .map(|id| Uuid::parse_str(&id).map_err(|error| error.to_string()))
         .transpose()?;
+    if let Err(error) = finish_idle_interrupted_brief(&state, client_id) {
+        log::warn!("an interrupted brief could not be saved: {error}");
+    }
     let (client, brief) = {
         let mut storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
         // Retire the legacy shared guideline cache; meetings use a fresh snapshot.
@@ -2852,8 +2855,20 @@ async fn generate_brief_draft(
     }
     let scope_guard = BriefScope(client_id);
     validate_brief_prompt(&instructions)?;
+    let payer = brief_payer(managed_work.is_some())?;
+    let standalone_directory = briefs_directory(&state)?;
     let (client, next_version) = {
         let storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
+        let directory = brief_scope_directory(&standalone_directory, client_id);
+        let interrupted = finish_interrupted_brief(&storage, &directory).map_err(|error| {
+            format!("Savvy could not finish saving your previous brief. Fix this, then try again: {error}")
+        })?;
+        // The same request again gets the brief that was already generated and paid for.
+        if let Some((brief, paid_by)) = interrupted {
+            if paid_by == payer && brief.custom_instructions == instructions.trim() {
+                return Ok(brief);
+            }
+        }
         let client = client_id
             .map(|id| {
                 storage
@@ -2875,7 +2890,6 @@ async fn generate_brief_draft(
         .lock()
         .map_err(|_| "settings lock poisoned")?
         .clone();
-    let standalone_directory = briefs_directory(&state)?;
     let (brief, _scope_guard) = tauri::async_runtime::spawn_blocking(move || {
         let result = generate_brief_from_sources(
             client,
@@ -2900,9 +2914,80 @@ async fn generate_brief_draft(
         ));
     }
     if let Some(parent) = brief.document_path.as_ref().and_then(|p| p.parent()) {
-        let _ = fs::remove_file(parent.join(".pending-brief.json"));
+        let _ = fs::remove_file(parent.join(PENDING_BRIEF));
     }
     Ok(brief)
+}
+
+/// Holds a generated brief until its document and history are saved.
+const PENDING_BRIEF: &str = ".pending-brief.json";
+
+/// Who pays for a brief that is requested now. With your own providers, nobody.
+fn brief_payer(managed: bool) -> Result<serde_json::Value, String> {
+    if managed {
+        managed::brief_recovery_binding()
+    } else {
+        Ok(serde_json::Value::Null)
+    }
+}
+
+/// Finishes an interrupted save, unless a brief for this client is being generated right now.
+fn finish_idle_interrupted_brief(state: &AppState, client_id: Option<Uuid>) -> Result<(), String> {
+    // Held until the end, so that no generation can start in between.
+    let scopes = BRIEF_SCOPES.lock().map_err(|_| "brief scope lock")?;
+    if scopes.contains_key(&client_id) {
+        return Ok(());
+    }
+    let directory = brief_scope_directory(&briefs_directory(state)?, client_id);
+    let storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
+    finish_interrupted_brief(&storage, &directory).map(|_| ())
+}
+
+/// Finishes the save that a crash or a full disk interrupted, so that a brief which was paid for
+/// is neither lost nor in the way of the next one. Returns it with its payer.
+fn finish_interrupted_brief(
+    storage: &Storage,
+    directory: &Path,
+) -> Result<Option<(NegotiationBrief, serde_json::Value)>, String> {
+    let pending_path = directory.join(PENDING_BRIEF);
+    if !pending_path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&pending_path).map_err(|error| error.to_string())?;
+    let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).and_then(|value| {
+        let payer = value.get("_savvyFunding").cloned().unwrap_or_default();
+        serde_json::from_value::<NegotiationBrief>(value).map(|brief| (brief, payer))
+    });
+    let (mut brief, payer) = match parsed {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            // There is no brief in it to save. Keep the file, but out of the way.
+            let kept = directory.join(format!(".damaged-brief-{}.json", Uuid::new_v4()));
+            fs::rename(&pending_path, &kept).map_err(|error| error.to_string())?;
+            log::error!("kept an unreadable brief as {}: {error}", kept.display());
+            return Ok(None);
+        }
+    };
+    let saved = storage
+        .get_brief(brief.id)
+        .map_err(|error| error.to_string())?;
+    if let Some(saved) = saved {
+        brief = saved;
+    } else {
+        save_generated_document(&mut brief, directory)?;
+        // An imported brief may have taken the version in the meantime.
+        let latest = storage
+            .latest_brief_for_client(brief.client_id)
+            .map_err(|error| error.to_string())?;
+        if let Some(latest) = latest {
+            brief.version = brief.version.max(latest.version + 1);
+        }
+        storage
+            .save_brief(&brief)
+            .map_err(|error| error.to_string())?;
+    }
+    remove_file_if_present(&pending_path)?;
+    Ok(Some((brief, payer)))
 }
 
 fn find_brief_job(
@@ -2965,28 +3050,8 @@ fn generate_brief_from_sources(
     job.check()?;
     let directory = brief_scope_directory(&standalone_directory, client.as_ref().map(|c| c.id));
     create_private_directory(&directory).map_err(|e| e.to_string())?;
-    let pending_path = directory.join(".pending-brief.json");
-    let pending_owner = if settings.service_mode.is_managed() {
-        managed::brief_recovery_binding()?
-    } else {
-        serde_json::Value::Null
-    };
-    if pending_path.exists() {
-        let value: serde_json::Value =
-            serde_json::from_slice(&fs::read(&pending_path).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-        validate_pending_brief_funding(&value, &pending_owner)?;
-        let mut saved: NegotiationBrief =
-            serde_json::from_value(value).map_err(|e| e.to_string())?;
-        if saved.custom_instructions != instructions.trim() {
-            return Err(
-                "Retry the previous brief to finish saving it before generating another.".into(),
-            );
-        }
-        job.commit(true)?;
-        save_generated_document(&mut saved, &directory)?;
-        return Ok(saved);
-    }
+    let pending_path = directory.join(PENDING_BRIEF);
+    let pending_owner = brief_payer(settings.service_mode.is_managed())?;
     let client_evidence = client
         .as_ref()
         .map(|client| {
@@ -3077,21 +3142,6 @@ fn generate_brief_from_sources(
     Ok(brief)
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
-fn validate_pending_brief_funding(
-    value: &serde_json::Value,
-    expected: &serde_json::Value,
-) -> Result<(), String> {
-    if value
-        .get("_savvyFunding")
-        .unwrap_or(&serde_json::Value::Null)
-        != expected
-    {
-        return Err("Saved brief funding differs from the current identity or payer. The pending file is preserved; finish saving it with its original account and payer. Older managed drafts without funding metadata must be recovered from their local pending file.".into());
-    }
-    Ok(())
-}
-
 fn checked_brief_markdown(brief: &NegotiationBrief) -> Result<String, String> {
     let markdown = render_brief_markdown(brief);
     if markdown.len() as u64 > MAX_BRIEF_DOCUMENT_BYTES {
@@ -3104,17 +3154,16 @@ fn checked_brief_markdown(brief: &NegotiationBrief) -> Result<String, String> {
 
 fn save_generated_document(brief: &mut NegotiationBrief, directory: &Path) -> Result<(), String> {
     let path = directory.join(format!("savvy-brief-v{}-{}.md", brief.version, brief.id));
-    let markdown = checked_brief_markdown(brief)?;
+    let mut markdown = checked_brief_markdown(brief)?;
     if path.exists() {
-        if read_brief_document(&path)? != markdown {
-            return Err("Saved brief document changed; recovery will not overwrite it.".into());
-        }
+        // An interrupted save got this far. If the document was edited since, the edit counts.
+        markdown = read_brief_document(&path)?;
     } else {
         write_new_file_atomically(&path, &markdown)?;
     }
     brief.document_path = Some(path);
     brief.document_content = markdown;
-    Ok(())
+    brief_document::synchronize(brief)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -3588,6 +3637,10 @@ fn import_brief_document(
     take_path_grant(&state, Path::new(&path))?;
     let path = selected_brief_path(path)?;
     let document_content = read_brief_document(&path)?;
+    // One that still waits to be saved is older, so it must not become the current brief later.
+    if let Err(error) = finish_idle_interrupted_brief(&state, client_id) {
+        log::warn!("an interrupted brief could not be saved: {error}");
+    }
     let response_language = state
         .settings
         .lock()
@@ -7489,23 +7542,6 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn pending_brief_recovery_keeps_the_original_identity_and_payer() {
-        let owner = serde_json::json!({"identity":["https://issuer.example","person-a"],"funding":{"kind":"organization","organizationId":"7"}});
-        let pending = serde_json::json!({"_savvyFunding":owner,"title":"Already paid"});
-        assert!(super::validate_pending_brief_funding(&pending, &owner).is_ok());
-        for other in [
-            serde_json::Value::Null,
-            serde_json::json!({"identity":["https://issuer.example","person-b"],"funding":{"kind":"organization","organizationId":"7"}}),
-            serde_json::json!({"identity":["https://issuer.example","person-a"],"funding":{"kind":"personal"}}),
-            serde_json::json!({"identity":["https://other.example","person-a"],"funding":{"kind":"organization","organizationId":"7"}}),
-        ] {
-            assert!(super::validate_pending_brief_funding(&pending, &other).is_err());
-        }
-        let legacy = serde_json::json!({"title":"Local legacy brief"});
-        assert!(super::validate_pending_brief_funding(&legacy, &serde_json::Value::Null).is_ok());
-        assert!(super::validate_pending_brief_funding(&legacy, &owner).is_err());
-    }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     #[ignore = "driven by the backend connected-source E2E fixture"]
@@ -9726,6 +9762,111 @@ mod tests {
         assert_eq!(scanned.scan().index_status, IndexStatus::Ready);
         let off = [(recording.to_path_buf(), false)];
         assert_eq!(listed(), [&others[..], &off].concat());
+        scanned.remove();
+    }
+
+    /// Leaves a brief behind as a crash does, before its document or its history are saved.
+    fn interrupt_brief(scanned: &ScannedClient, instructions: &str, payer: &str) -> Uuid {
+        let state = scanned.app.state::<AppState>();
+        let root = briefs_directory(&state).unwrap();
+        let directory = brief_scope_directory(&root, Some(scanned.client.id));
+        create_private_directory(&directory).unwrap();
+        let mut brief = map_generated_brief(
+            GeneratedBrief {
+                facts_to_use: vec![],
+                ..generated_brief(Uuid::new_v4())
+            },
+            Some(scanned.client.id),
+            1,
+            instructions.into(),
+            &[],
+        )
+        .unwrap();
+        brief.title = format!("Paid for {instructions}");
+        let mut pending = serde_json::to_value(&brief).unwrap();
+        pending["_savvyFunding"] = serde_json::from_str(payer).unwrap();
+        fs::write(directory.join(PENDING_BRIEF), pending.to_string()).unwrap();
+        brief.id
+    }
+
+    #[test]
+    fn an_interrupted_brief_is_saved_when_prepare_opens() {
+        let scanned = ScannedClient::new();
+        let prepare = || {
+            let id = Some(scanned.client.id.to_string());
+            let snapshot = get_preparation_snapshot(id, scanned.app.state());
+            tauri::async_runtime::block_on(snapshot)
+                .unwrap()
+                .brief
+                .unwrap()
+        };
+        let interrupted = interrupt_brief(&scanned, "Renewal", "null");
+        let first = prepare();
+        assert_eq!((first.id, first.version), (interrupted, 1));
+        let document = first.document_path.unwrap();
+        let markdown = fs::read_to_string(&document).unwrap();
+        assert_eq!(markdown, first.document_content);
+        let pending = document.with_file_name(PENDING_BRIEF);
+        assert!(!pending.exists());
+
+        // The document was written, and then edited. The version is taken by the first brief.
+        let second = interrupt_brief(&scanned, "Pilot", "null");
+        let written = document.with_file_name(format!("savvy-brief-v1-{second}.md"));
+        fs::write(&written, "# Pilot\n\n## Risks\n\n- Edited risk\n").unwrap();
+        let brief = prepare();
+        assert_eq!((brief.id, brief.version), (second, 2));
+        assert_eq!(brief.risks, ["Edited risk"]);
+        assert_eq!(brief.document_path, Some(written));
+
+        // A brief that the user imports after the interruption stays the current one.
+        let third = interrupt_brief(&scanned, "Terms", "null");
+        let own = scanned.root.canonicalize().unwrap().join("own.md");
+        fs::write(&own, "# My plan").unwrap();
+        let state = scanned.app.state::<AppState>();
+        state.granted_paths.lock().unwrap().insert(own.clone());
+        let (id, own) = (scanned.client.id.to_string(), own.to_string_lossy());
+        let imported = import_brief_document(Some(id), own.into_owned(), state).unwrap();
+        assert_eq!(prepare().id, imported.id);
+        assert!(scanned.storage().get_brief(third).unwrap().is_some());
+
+        // Nothing can be saved from a cut-off file, so it only has to get out of the way.
+        fs::write(&pending, "{").unwrap();
+        assert_eq!(prepare().id, imported.id);
+        assert!(!pending.exists());
+        scanned.remove();
+    }
+
+    #[test]
+    fn an_interrupted_brief_never_blocks_or_answers_another_request() {
+        let scanned = ScannedClient::new();
+        // Without documents a new brief ends before any provider is asked for one.
+        fs::remove_dir_all(&scanned.client.folder_path).unwrap();
+        fs::create_dir(&scanned.client.folder_path).unwrap();
+        let request = |instructions: &str| {
+            let id = Some(scanned.client.id.to_string());
+            let state = scanned.app.state();
+            let draft = generate_brief_draft(id, instructions.into(), None, None, state);
+            tauri::async_runtime::block_on(draft)
+        };
+        let seat = r#"{"funding":{"kind":"organization","organizationId":"7"}}"#;
+        for (instructions, payer, answered) in [
+            ("Renewal", "null", true),
+            ("Renewal, objective: new dates", "null", false),
+            ("Renewal", seat, false),
+        ] {
+            let interrupted = interrupt_brief(&scanned, "Renewal", payer);
+            let result = request(instructions);
+            if answered {
+                assert_eq!(result.unwrap().id, interrupted);
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    error.contains("no extractable supported documents"),
+                    "{error}"
+                );
+            }
+            assert!(scanned.storage().get_brief(interrupted).unwrap().is_some());
+        }
         scanned.remove();
     }
 
