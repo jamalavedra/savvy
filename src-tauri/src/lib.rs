@@ -3034,7 +3034,8 @@ fn finish_idle_interrupted_brief(state: &AppState, client_id: Option<Uuid>) -> R
 }
 
 /// Finishes the save that a crash or a full disk interrupted, so that a brief which was paid for
-/// is neither lost nor in the way of the next one. Returns it with its payer.
+/// is neither lost nor in the way of the next one. Returns it with its payer, unless the user has
+/// chosen another brief since. Then it only becomes a file next to that one.
 fn finish_interrupted_brief(
     storage: &Storage,
     directory: &Path,
@@ -3065,11 +3066,14 @@ fn finish_interrupted_brief(
         brief = saved;
     } else {
         save_generated_document(&mut brief, directory)?;
-        // An imported brief may have taken the version in the meantime.
         let latest = storage
             .latest_brief_for_client(brief.client_id)
             .map_err(|error| error.to_string())?;
         if let Some(latest) = latest {
+            if latest.created_at > brief.created_at {
+                remove_file_if_present(&pending_path)?;
+                return Ok(None);
+            }
             brief.version = brief.version.max(latest.version + 1);
         }
         storage
@@ -10418,9 +10422,24 @@ mod tests {
         assert_eq!(prepare().id, imported.id);
         assert!(scanned.storage().get_brief(third).unwrap().is_some());
 
+        // Up to 0.1.5 an import left the interrupted brief waiting. It becomes a file only.
+        let fourth = interrupt_brief(&scanned, "Exit", "null");
+        let mut chosen = imported.clone();
+        chosen.id = Uuid::new_v4();
+        chosen.version += 1;
+        chosen.created_at = Utc::now();
+        scanned.storage().save_brief(&chosen).unwrap();
+        assert_eq!(prepare().id, chosen.id);
+        assert!(!pending.exists());
+        let folder = fs::read_dir(document.parent().unwrap()).unwrap();
+        let file = |name: String| name.ends_with(&format!("{fourth}.md"));
+        assert!(folder
+            .flatten()
+            .any(|entry| file(entry.file_name().into_string().unwrap())));
+
         // Nothing can be saved from a cut-off file, so it only has to get out of the way.
         fs::write(&pending, "{").unwrap();
-        assert_eq!(prepare().id, imported.id);
+        assert_eq!(prepare().id, chosen.id);
         assert!(!pending.exists());
         scanned.remove();
     }
