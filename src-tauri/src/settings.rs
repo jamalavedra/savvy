@@ -143,6 +143,15 @@ fn set_aside(path: &Path, problem: &str) {
 }
 
 fn normalize(mut settings: AppSettings) -> AppSettings {
+    // Setup used to save the name of the entry that stands for no choice.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    for device in [
+        &mut settings.selected_microphone,
+        &mut settings.selected_output_device,
+        &mut settings.selected_system_output_device,
+    ] {
+        device.take_if(|name| name == savvy_audio::SYSTEM_DEFAULT);
+    }
     if settings.transcription_provider == "assemblyAi"
         && settings.transcription_model == "universal-3-5-pro"
     {
@@ -244,6 +253,21 @@ mod tests {
             assert_eq!(contents.filter(|content| content == damaged).count(), 1);
             fs::remove_dir_all(&directory).unwrap();
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn the_system_default_is_no_device_choice() {
+        let device = |name: &str| Some(name.to_owned());
+        let settings = normalize(AppSettings {
+            selected_microphone: device("System default"),
+            selected_output_device: device("USB headset"),
+            selected_system_output_device: device("System default"),
+            ..AppSettings::default()
+        });
+        assert_eq!(settings.selected_microphone, None);
+        assert_eq!(settings.selected_output_device, device("USB headset"));
+        assert_eq!(settings.selected_system_output_device, None);
     }
 
     #[test]
