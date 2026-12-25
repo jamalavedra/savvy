@@ -5,6 +5,7 @@ use std::{
     fs::{self, File},
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
 };
 use thiserror::Error;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
@@ -98,10 +99,7 @@ fn extract_isolated(
     snapshot: &Path,
     original: &Path,
 ) -> Result<Vec<ExtractedSection>, ExtractionError> {
-    use std::{
-        process::{Command, Stdio},
-        time::{Duration, Instant},
-    };
+    use std::time::{Duration, Instant};
     let output = tempfile::tempfile().map_err(|e| read_error(original, e))?;
     let mut child = Command::new(std::env::current_exe().map_err(|e| read_error(original, e))?)
         .arg("--savvy-extract")
@@ -115,7 +113,7 @@ fn extract_isolated(
     let mut next_check = Instant::now() + Duration::from_millis(25);
     loop {
         // Most documents take less than 25 ms, so look for the exit often. Checking the limits
-        // starts a process, so do that less often.
+        // can start a process, so do that less often.
         let status = child.try_wait().map_err(|e| read_error(original, e))?;
         if status.is_none() && Instant::now() < next_check {
             std::thread::sleep(Duration::from_millis(2));
@@ -124,13 +122,7 @@ fn extract_isolated(
         let memory = match status {
             // The reader is gone, and its process ID may already belong to another process.
             Some(_) => 0,
-            None => Command::new("/bin/ps")
-                .args(["-o", "rss=", "-p", &child.id().to_string()])
-                .output()
-                .ok()
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(0),
+            None => memory_in_use(&child),
         };
         if Instant::now() >= deadline
             || memory > 512 * 1024
@@ -160,6 +152,33 @@ fn extract_isolated(
         }
         next_check = Instant::now() + Duration::from_millis(25);
     }
+}
+
+/// The memory that the isolated reader uses, in KiB, or 0 if the system does not say.
+#[cfg(not(windows))]
+fn memory_in_use(reader: &Child) -> u64 {
+    Command::new("/bin/ps")
+        .args(["-o", "rss=", "-p", &reader.id().to_string()])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// The memory that the isolated reader uses, in KiB, or 0 if the system does not say.
+#[cfg(windows)]
+fn memory_in_use(reader: &Child) -> u64 {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // A failed call leaves the counters at 0.
+    unsafe { K32GetProcessMemoryInfo(reader.as_raw_handle(), &mut counters, size) };
+    // What the reader asked for, also if Windows has moved part of it out of physical memory.
+    counters.PagefileUsage as u64 / 1024
 }
 
 /// Parses what the isolated reader wrote. Without the buffer, `serde_json` asks the file for one
@@ -352,13 +371,9 @@ fn extract_xlsx(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionError> {
     let mut workbook = Xlsx::new(checked).map_err(|error| read_error(path, error))?;
     let mut sections = Vec::new();
     for sheet_name in workbook.sheet_names().to_vec() {
-        let range =
-            workbook
-                .worksheet_range(&sheet_name)
-                .map_err(|error| ExtractionError::Read {
-                    path: path.to_path_buf(),
-                    message: error.to_string(),
-                })?;
+        let range = workbook
+            .worksheet_range(&sheet_name)
+            .map_err(|error| read_error(path, error))?;
         let first_row = range.start().map_or(1, |(row, _)| row + 1);
         for (batch, rows) in range.rows().collect::<Vec<_>>().chunks(50).enumerate() {
             let row_start = first_row + (batch * 50) as u32;
