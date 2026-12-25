@@ -1138,6 +1138,50 @@ test("HTML that never ends cannot hold up the service", async (t) => {
   }
 });
 
+test("a Gmail message keeps all its text parts in order, one version of each", async (t) => {
+  const h = fixture(t);
+  const attachment = {
+    mimeType: "application/pdf",
+    filename: "quote.pdf",
+    body: { attachmentId: "attachment-1" },
+  };
+  const alternative = (...parts: object[]) => ({
+    mimeType: "multipart/alternative",
+    parts,
+  });
+  for (const [parts, text] of [
+    [
+      [part("text/plain", "Before"), attachment, part("text/plain", "After")],
+      "Before\n\nAfter",
+    ],
+    [
+      [
+        alternative(
+          part("text/html", "<p>Budget approved, as HTML</p>"),
+          part("text/plain", "Budget approved"),
+        ),
+        part("text/plain", "-- list footer"),
+      ],
+      "Budget approved\n\n-- list footer",
+    ],
+    [
+      [
+        alternative(part("text/plain", " "), {
+          mimeType: "multipart/related",
+          parts: [part("text/html", "<p>Only as HTML</p>"), attachment],
+        }),
+      ],
+      "Only as HTML",
+    ],
+  ] as const)
+    assert.equal(
+      await imported(h, "gmail", {
+        messages: [{ payload: { mimeType: "multipart/mixed", parts } }],
+      }),
+      text,
+    );
+});
+
 test("a mail thread keeps a message without text and is refused only without any", async (t) => {
   const h = fixture(t);
   const empty = {

@@ -241,21 +241,20 @@ function threadText(messages: string[]): string {
     .map((text) => (text.trim() ? text : "(no text)"))
     .join("\n\n---\n\n");
 }
-function gmailText(payload: Record<string, unknown>): string {
-  const parts = Array.isArray(payload.parts) ? list(payload.parts) : [];
-  const plain = [payload, ...parts].find(
-    (item) =>
-      item.mimeType === "text/plain" && str(record(item.body ?? {}).data),
-  );
-  if (plain) return base64Text(str(record(plain.body).data));
-  const html = [payload, ...parts].find(
-    (item) =>
-      item.mimeType === "text/html" && str(record(item.body ?? {}).data),
-  );
-  if (html) return cleanHtml(base64Text(str(record(html.body).data)));
-  if (str(record(payload.body ?? {}).data))
-    return base64Text(str(record(payload.body).data));
-  return parts.map(gmailText).find(Boolean) ?? "";
+/** A message's text: its parts in order, but only one version of an alternative. */
+function gmailText(part: Record<string, unknown>): string {
+  if (Array.isArray(part.parts) && part.parts.length) {
+    const parts = list(part.parts)
+      .map((item) => ({ type: item.mimeType, text: gmailText(item) }))
+      .filter(({ text }) => text.trim());
+    if (part.mimeType !== "multipart/alternative")
+      return parts.map(({ text }) => text).join("\n\n");
+    const plain = parts.find(({ type }) => type === "text/plain");
+    return (plain ?? parts[0])?.text ?? "";
+  }
+  const text = base64Text(str(record(part.body ?? {}).data));
+  if (part.mimeType === "text/html") return cleanHtml(text);
+  return part.mimeType === "text/plain" ? text : "";
 }
 
 export class ComposioSources {
