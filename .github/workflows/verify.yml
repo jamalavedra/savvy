@@ -51,6 +51,9 @@ jobs:
     name: Windows checks
     # pnpm 10's node-gyp 11 cannot build better-sqlite3 with the VS 2026-only image.
     runs-on: windows-2022
+    # The D: drive unpacks the crates in 6 s, the C: drive in 22 s.
+    env: &windows-env
+      CARGO_HOME: D:\cargo
     steps: &native-steps
       - &checkout
         name: Checkout repository
@@ -61,18 +64,20 @@ jobs:
       - &setup-pnpm
         name: Setup pnpm
         uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+        with:
+          # Takes 10 s on the Windows D: drive, 20 s on C:.
+          dest: ${{ runner.os == 'Windows' && 'D:\setup-pnpm' || '~/setup-pnpm' }}
 
-      # Both lockfiles are in the key. Otherwise a job that installs only the app could
-      # save the cache first, without the backend's packages.
-      - &setup-node-with-backend
+      # The cache keeps the backend's compiled better-sqlite3, which takes a minute to
+      # build on Windows. Jobs without the backend download their packages faster than
+      # they would restore a cache.
+      - &setup-node-for-backend
         name: Setup Node
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 22
           cache: pnpm
-          cache-dependency-path: |
-            pnpm-lock.yaml
-            backend/pnpm-lock.yaml
+          cache-dependency-path: backend/pnpm-lock.yaml
 
       # Every job has its own cache and restores only what it builds. Only main saves.
       # Other pull requests cannot read a pull request's copy, and it uses up to 3 GB of
@@ -110,6 +115,7 @@ jobs:
   windows-installer:
     name: Windows preview installer
     runs-on: windows-2022
+    env: *windows-env
     steps:
       - *checkout
       - *setup-pnpm
@@ -119,7 +125,6 @@ jobs:
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 22
-          cache: pnpm
 
       - *rust-cache
       - *install-app
@@ -212,7 +217,7 @@ jobs:
     steps:
       - *checkout
       - *setup-pnpm
-      - *setup-node-with-backend
+      - *setup-node-for-backend
       - *install-app
       - *install-backend
       - *install-website
@@ -239,7 +244,7 @@ jobs:
     steps:
       - *checkout
       - *setup-pnpm
-      - *setup-node-with-backend
+      - *setup-node-for-backend
       - *install-app
       - *install-backend
 
