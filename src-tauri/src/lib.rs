@@ -5286,8 +5286,12 @@ fn spawn_transcription_stream(
     source: AudioSource,
 ) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
-        loop {
-            let result = stream_transcription(
+        let label = match source {
+            AudioSource::Microphone => "microphone",
+            AudioSource::System => "system audio",
+        };
+        let connect = || {
+            stream_transcription(
                 stream.provider,
                 &stream.model,
                 &stream.language,
@@ -5297,47 +5301,71 @@ fn spawn_transcription_stream(
                 transcripts.clone(),
                 source,
             )
-            .await;
-            let Err(error) = result else {
-                break;
-            };
-            if *stop.borrow() {
-                break;
-            }
-            let label = match source {
-                AudioSource::Microphone => "microphone",
-                AudioSource::System => "system audio",
-            };
-            let error = match error {
-                TranscriptionError::Rejected(reason) => {
-                    log::error!("{label} transcription stopped: {reason}");
-                    let _ = app.emit(
-                        "meeting://provider-error",
-                        format!(
-                            "Live {label} transcription stopped: {reason}. Check the transcription API key in Settings."
-                        ),
-                    );
-                    pause_without_transcription(app.clone(), stream.session_id);
-                    break;
-                }
-                TranscriptionError::Failed(reason) => reason,
-            };
-            log::warn!("{label} transcription disconnected: {error}");
+        };
+        let streamed = stream_until_stopped(&app, stream.session_id, label, stop.clone(), connect);
+        if let Err(reason) = streamed.await {
+            log::error!("{label} transcription stopped: {reason}");
             let _ = app.emit(
                 "meeting://provider-error",
-                format!("Live {label} transcription interrupted; reconnecting: {error}"),
+                format!(
+                    "Live {label} transcription stopped: {reason}. Check the transcription API key in Settings."
+                ),
             );
-            let mut retry_stop = stop.clone();
-            tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
-                changed = retry_stop.changed() => {
-                    if changed.is_err() || *retry_stop.borrow() {
-                        break;
-                    }
+            pause_without_transcription(app, stream.session_id);
+        }
+    })
+}
+
+/// Connects again 15 seconds after each dropped connection, with a warning on screen until the
+/// new one holds. Ends when the meeting stops, or with the reason if the key is refused.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+async fn stream_until_stopped<F>(
+    app: &AppHandle<impl tauri::Runtime>,
+    session_id: Uuid,
+    label: &str,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    connect: impl Fn() -> F,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), TranscriptionError>>,
+{
+    let mut warning = None;
+    loop {
+        let clear_warning = async {
+            if let Some(message) = warning.take() {
+                // Connected by then, and for two seconds: a provider can accept a connection
+                // and refuse it right after.
+                let holds =
+                    savvy_transcription::CONNECT_TIMEOUT + std::time::Duration::from_secs(2);
+                tokio::time::sleep(holds).await;
+                let recovered = serde_json::json!({"sessionId": session_id, "message": message});
+                let _ = app.emit("meeting://stream-recovered", recovered);
+            }
+            std::future::pending().await
+        };
+        let result = tokio::select! {
+            result = connect() => result,
+            never = clear_warning => never,
+        };
+        let reason = match result {
+            Ok(()) => return Ok(()),
+            Err(_) if *stop.borrow() => return Ok(()),
+            Err(TranscriptionError::Rejected(reason)) => return Err(reason),
+            Err(TranscriptionError::Failed(reason)) => reason,
+        };
+        log::warn!("{label} transcription disconnected: {reason}");
+        let message = format!("Live {label} transcription interrupted; reconnecting: {reason}");
+        let _ = app.emit("meeting://provider-error", &message);
+        warning = Some(message);
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return Ok(());
                 }
             }
         }
-    })
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -8307,6 +8335,50 @@ mod tests {
 
     fn idle_stream() -> TranscriptionStream {
         stopped_stream().0
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnected_stream_takes_back_its_own_warning() {
+        use std::time::Duration;
+        use tauri::Listener;
+        let app = tauri::test::mock_app();
+        let began = tokio::time::Instant::now();
+        let (sender, shown) = std::sync::mpsc::channel();
+        for event in ["meeting://provider-error", "meeting://stream-recovered"] {
+            let sender = sender.clone();
+            app.listen_any(event, move |event| {
+                let payload = serde_json::from_str::<serde_json::Value>(event.payload());
+                let _ = sender.send((began.elapsed().as_secs(), payload.unwrap()));
+            });
+        }
+        // The first connection drops, a slow second one is refused, and the third one holds.
+        let tries = std::cell::Cell::new(0);
+        let connect = || {
+            let (seconds, failure) =
+                [(1, "socket closed"), (11, "too many sessions"), (60, "")][tries.get()];
+            tries.set(tries.get() + 1);
+            async move {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                if failure.is_empty() {
+                    return Ok(());
+                }
+                Err(TranscriptionError::Failed(failure.into()))
+            }
+        };
+        let session_id = Uuid::new_v4();
+        let (_stop, stop) = tokio::sync::watch::channel(false);
+        stream_until_stopped(app.handle(), session_id, "microphone", stop, connect)
+            .await
+            .unwrap();
+        let [dropped, refused] = ["socket closed", "too many sessions"].map(|reason| {
+            format!("Live microphone transcription interrupted; reconnecting: {reason}")
+        });
+        let recovered = serde_json::json!({"sessionId": session_id, "message": refused});
+        assert_eq!(
+            shown.try_iter().collect::<Vec<_>>(),
+            [(1, dropped.into()), (27, refused.into()), (54, recovered)]
+        );
     }
 
     #[test]

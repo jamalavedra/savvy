@@ -482,6 +482,9 @@ impl TurnAssembler {
 
 const STREAMING_CHUNK_BYTES: usize = 1_600;
 
+/// `stream_transcription` fails if it has no connection by then.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_transcription(
     provider: StreamingProvider,
@@ -535,7 +538,7 @@ async fn stream_provider_socket(
     }
     while frames.try_recv().is_ok() {}
     let connection = tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(10), connect_async_with_config(request, Some(socket_config()), false)) => result,
+        result = tokio::time::timeout(CONNECT_TIMEOUT, connect_async_with_config(request, Some(socket_config()), false)) => result,
         _ = stop.changed() => return Ok(()),
     };
     let (socket, _) = connection
