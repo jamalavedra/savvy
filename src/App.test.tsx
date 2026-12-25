@@ -654,7 +654,9 @@ describe("App", () => {
       .mockResolvedValue(preparation);
     render(<App />);
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Savvy could not read this folder");
+    expect(alert).toHaveTextContent(
+      `Savvy could not read the ${clients[0].name} folder`,
+    );
     expect(alert).toHaveTextContent(indexProblem);
     expect(alert.closest(".prepare-card")).toHaveTextContent(clients[0].name);
     fireEvent.click(
@@ -666,6 +668,64 @@ describe("App", () => {
       ).toBeEnabled(),
     );
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("reads the client folder again before a meeting and never uses older documents silently", async () => {
+    const { clients } = await api.getDashboard();
+    const ready = {
+      ...(await api.getPreparationSnapshot(clients[0].id)),
+      brief: null,
+    };
+    const failed = {
+      ...ready,
+      client: {
+        ...clients[0],
+        indexStatus: "failed" as const,
+        indexProblem: "Notes/plan.txt has no readable text.",
+      },
+    };
+    let finish!: (value: typeof ready) => void;
+    vi.spyOn(api, "getPreparationSnapshot")
+      .mockResolvedValueOnce(ready)
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+    const start = vi.spyOn(api, "startMeeting");
+    render(<App />);
+    const check = await screen.findByRole("button", {
+      name: "Check readiness",
+    });
+    await waitFor(() => expect(check).toBeEnabled());
+    fireEvent.click(check);
+
+    const documents = () => screen.getByText("Client documents").nextSibling;
+    const startButton = await screen.findByRole("button", {
+      name: "Start meeting",
+    });
+    expect(documents()).toHaveTextContent("Checking…");
+    expect(startButton).toBeDisabled();
+    // The folder was fine when the window opened, but no longer is.
+    await act(async () => finish(failed));
+    expect(documents()).toHaveTextContent("Not up to date");
+    const alert = within(
+      document.querySelector<HTMLElement>(".meeting-readiness")!,
+    ).getByRole("alert");
+    expect(alert).toHaveTextContent("has not picked up recent changes");
+    expect(alert).toHaveTextContent("Notes/plan.txt has no readable text.");
+    expect(startButton).toBeEnabled();
+
+    fireEvent.click(
+      within(alert).getByRole("button", { name: "Retry reading folder" }),
+    );
+    expect(documents()).toHaveTextContent("Checking…");
+    await act(async () => finish(ready));
+    expect(documents()).toHaveTextContent("Up to date");
+    expect(alert).not.toBeInTheDocument();
+    fireEvent.click(startButton);
+    await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
   });
 
   it("does not open readiness or drop the selected brief while preparation is loading", async () => {
@@ -2005,6 +2065,98 @@ describe("App", () => {
     expect(restores()).toHaveLength(0);
     await act(async () => settle());
     await waitFor(() => expect(restores()).toHaveLength(1));
+  });
+
+  const command = { metaKey: true, shiftKey: true };
+  const control = { ctrlKey: true, shiftKey: true };
+  it.each([
+    ["macos", "Option+K", { key: "˚", code: "KeyK", altKey: true }],
+    ["macos", "Command+Shift+/", { key: "?", code: "Slash", ...command }],
+    ["macos", "Command+Shift+F5", { key: "F5", code: "F5", ...command }],
+    // A French keyboard types A where a US keyboard has Q. macOS registers the place.
+    ["macos", "Command+Shift+Q", { key: "A", code: "KeyQ", ...command }],
+    [
+      "windows",
+      "Control+Shift+1",
+      { key: "!", code: "Digit1", keyCode: 49, ...control },
+    ],
+    // Windows registers the letter, and on a Spanish keyboard the code of its Ñ key.
+    [
+      "windows",
+      "Control+Shift+A",
+      { key: "A", code: "KeyQ", keyCode: 65, ...control },
+    ],
+    [
+      "windows",
+      "Control+Shift+`",
+      { key: "Ñ", code: "Semicolon", keyCode: 192, ...control },
+    ],
+  ])(
+    "records the pressed key on %s as %s",
+    async (platform, shortcut, press) => {
+      vi.mocked(listen).mockResolvedValue(vi.fn());
+      vi.spyOn(api, "getAppStatus").mockResolvedValue({ version, platform });
+      const save = vi.spyOn(api, "updateAppSettings");
+      render(<App />);
+      fireEvent.click(await screen.findByRole("button", { name: "General" }));
+      const chip = await screen.findByRole("button", {
+        name: "Change start listening shortcut",
+      });
+      fireEvent.click(chip);
+      await waitFor(() => expect(chip).toHaveTextContent("Press keys…"));
+      fireEvent.keyDown(window, press);
+      fireEvent.keyUp(window, press);
+      await waitFor(() =>
+        expect(save).toHaveBeenCalledWith(
+          expect.objectContaining({ startListeningShortcut: shortcut }),
+        ),
+      );
+    },
+  );
+
+  it("says that another program holds the shortcut until a different one works", async () => {
+    vi.mocked(listen).mockResolvedValue(vi.fn());
+    const shortcutProblem = "This shortcut does not work.";
+    vi.spyOn(api, "getAppStatus").mockResolvedValue({
+      version,
+      platform: "windows",
+      shortcutProblem,
+    });
+    const capture = vi
+      .spyOn(api, "setShortcutRecording")
+      .mockRejectedValueOnce("The settings are busy.")
+      .mockResolvedValue(undefined);
+    render(<App />);
+    const check = await screen.findByRole("button", {
+      name: "Check readiness",
+    });
+    expect(check).not.toHaveAttribute("title");
+    fireEvent.click(screen.getByRole("button", { name: "General" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(shortcutProblem);
+
+    // A click that cannot start recording says why.
+    const chip = screen.getByRole("button", {
+      name: "Change start listening shortcut",
+    });
+    fireEvent.click(chip);
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "The settings are busy.",
+      ),
+    );
+    fireEvent.click(chip);
+    await waitFor(() => expect(chip).toHaveTextContent("Press keys…"));
+    const press = { key: "K", code: "KeyK", keyCode: 75, ...control };
+    fireEvent.keyDown(window, press);
+    fireEvent.keyUp(window, press);
+    await waitFor(() => expect(capture).toHaveBeenLastCalledWith(false));
+    await waitFor(() =>
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Prepare" }));
+    expect(
+      screen.getByRole("button", { name: "Check readiness" }),
+    ).toHaveAttribute("title", "Check readiness (Ctrl+Shift+K)");
   });
 
   it("restores the shortcut once when capture is cancelled with Escape", async () => {

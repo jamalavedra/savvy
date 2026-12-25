@@ -3356,6 +3356,9 @@ button.shortcut-chip {
   flex-direction: column;
   gap: 2px;
 }
+.meeting-readiness > .prepare-card-alert {
+  margin: 0;
+}
 .meeting-readiness > p {
   margin: 0;
   color: var(--text);

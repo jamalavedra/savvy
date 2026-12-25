@@ -69,16 +69,25 @@ impl DossierError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanReport {
     pub documents: Vec<SourceDocument>,
+    /// Documents that `skip` left out. They exist, but were never opened.
+    pub skipped: Vec<PathBuf>,
     pub ignored: Vec<PathBuf>,
 }
 
-pub fn scan_folder(client_id: EntityId, root: &Path) -> Result<ScanReport, DossierError> {
+/// Lists and hashes the documents in `root`. One that `skip` leaves out is only listed, so it
+/// cannot fail the scan and does not count towards the limits on documents and bytes.
+pub fn scan_folder(
+    client_id: EntityId,
+    root: &Path,
+    skip: impl Fn(&Path) -> bool,
+) -> Result<ScanReport, DossierError> {
     let canonical_root = root
         .canonicalize()
         .map_err(|_| DossierError::FolderUnavailable(root.to_path_buf()))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut remaining = MAX_SCAN_BYTES;
     let mut documents = Vec::new();
+    let mut skipped = Vec::new();
     let mut ignored = Vec::new();
 
     for (index, entry) in WalkDir::new(&canonical_root)
@@ -111,6 +120,10 @@ pub fn scan_folder(client_id: EntityId, root: &Path) -> Result<ScanReport, Dossi
             ignored.push(relative_path);
             continue;
         };
+        if skip(&relative_path) {
+            skipped.push(relative_path);
+            continue;
+        }
         let metadata = entry.metadata().map_err(|error| DossierError::Read {
             path: entry.path().to_path_buf(),
             source: io::Error::other(error),
@@ -136,7 +149,11 @@ pub fn scan_folder(client_id: EntityId, root: &Path) -> Result<ScanReport, Dossi
         });
     }
     documents.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    Ok(ScanReport { documents, ignored })
+    Ok(ScanReport {
+        documents,
+        skipped,
+        ignored,
+    })
 }
 
 fn is_visible_entry(entry: &DirEntry) -> bool {
@@ -406,7 +423,7 @@ mod tests {
         fs::write(root.path().join(".secret.txt"), "no").expect("write hidden");
         fs::write(root.path().join("~$brief.docx"), "no").expect("write lock file");
 
-        let report = scan_folder(Uuid::new_v4(), root.path()).expect("scan dossier");
+        let report = scan_folder(Uuid::new_v4(), root.path(), |_| false).expect("scan dossier");
         assert_eq!(report.documents.len(), 1);
         assert_eq!(report.documents[0].relative_path, PathBuf::from("brief.md"));
         assert_eq!(report.ignored, vec![PathBuf::from("ignore.exe")]);
@@ -428,7 +445,7 @@ mod tests {
             fs::write(root.path().join(format!("{index}.txt")), "text").unwrap();
         }
         assert!(matches!(
-            scan_folder(Uuid::nil(), root.path()),
+            scan_folder(Uuid::nil(), root.path(), |_| false),
             Err(DossierError::Limit)
         ));
         let nested = tempfile::tempdir().unwrap();
@@ -438,7 +455,7 @@ mod tests {
         }
         fs::create_dir_all(&path).unwrap();
         assert!(matches!(
-            scan_folder(Uuid::nil(), nested.path()),
+            scan_folder(Uuid::nil(), nested.path(), |_| false),
             Err(DossierError::Limit)
         ));
     }
@@ -450,11 +467,27 @@ mod tests {
         fs::create_dir(root.path().join("Decks")).unwrap();
         let oversized = File::create(root.path().join(&file)).unwrap();
         oversized.set_len(MAX_FILE_BYTES + 1).unwrap();
-        let error = scan_folder(Uuid::nil(), root.path()).unwrap_err();
+        let error = scan_folder(Uuid::nil(), root.path(), |_| false).unwrap_err();
         assert_eq!(
             error.explain(root.path()),
             format!("{} is larger than 100 MB.", file.display())
         );
+    }
+
+    #[test]
+    fn a_skipped_document_is_listed_but_neither_opened_nor_counted() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..MAX_DOCUMENTS {
+            fs::write(root.path().join(format!("{index}.txt")), "text").unwrap();
+        }
+        // Too large, and one document too many.
+        let recording = Path::new("recording.pdf");
+        let oversized = File::create(root.path().join(recording)).unwrap();
+        oversized.set_len(MAX_FILE_BYTES + 1).unwrap();
+        let report = scan_folder(Uuid::nil(), root.path(), |path| path == recording).unwrap();
+        assert_eq!(report.documents.len(), MAX_DOCUMENTS);
+        assert_eq!(report.skipped, [recording]);
+        assert!(report.ignored.is_empty());
     }
 
     #[test]
@@ -476,8 +509,8 @@ mod tests {
         let root = tempfile::tempdir().expect("temp directory");
         fs::write(root.path().join("notes.md"), "same source").expect("write markdown");
         let scope = Uuid::new_v4();
-        let first = scan_folder(scope, root.path()).expect("first scan");
-        let second = scan_folder(scope, root.path()).expect("second scan");
+        let first = scan_folder(scope, root.path(), |_| false).expect("first scan");
+        let second = scan_folder(scope, root.path(), |_| false).expect("second scan");
         assert_eq!(first.documents[0].id, second.documents[0].id);
 
         let locator = SourceLocator::document("notes");
@@ -498,7 +531,7 @@ mod security_tests {
         std::fs::create_dir(&blocked).unwrap();
         std::fs::write(root.path().join("good.md"), "complete").unwrap();
         std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o0)).unwrap();
-        let result = scan_folder(Uuid::nil(), root.path());
+        let result = scan_folder(Uuid::nil(), root.path(), |_| false);
         std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();
         // Root can bypass permission bits; ordinary desktop users cannot.
         if unsafe { libc::geteuid() } != 0 {
@@ -523,7 +556,7 @@ mod security_tests {
             fs::write(root.path().join("Notes/plan.md"), "text").unwrap();
             let locked = root.path().join(locked);
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o0)).unwrap();
-            let error = scan_folder(Uuid::nil(), root.path()).unwrap_err();
+            let error = scan_folder(Uuid::nil(), root.path(), |_| false).unwrap_err();
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
             assert_eq!(error.explain(root.path()), expected);
         }
@@ -534,7 +567,7 @@ mod security_tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("notes.md");
         std::fs::write(&path, "original").unwrap();
-        let scanned = scan_folder(Uuid::nil(), root.path()).unwrap();
+        let scanned = scan_folder(Uuid::nil(), root.path(), |_| false).unwrap();
         std::fs::write(&path, "replacement").unwrap();
         assert!(extract_verified(
             &path,

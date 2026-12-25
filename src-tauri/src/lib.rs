@@ -689,10 +689,11 @@ const SCAN_TURNS: usize = 2;
 const MAX_SCAN_TURNS: usize = 8;
 
 #[tauri::command]
-fn get_app_status() -> AppStatus {
+fn get_app_status(app: AppHandle, state: State<'_, AppState>) -> AppStatus {
     AppStatus {
         version: env!("CARGO_PKG_VERSION").into(),
         platform: std::env::consts::OS.into(),
+        shortcut_problem: shortcut_problem(&app, &state),
     }
 }
 
@@ -1075,7 +1076,7 @@ async fn managed_sign_in_cancel() -> Result<(), String> {
 /// Signing out removes the account credential only; billing, keys, documents,
 /// and history are untouched, and cancellation happens in the billing portal.
 #[tauri::command]
-fn managed_sign_out(state: State<'_, AppState>) -> Result<(), String> {
+async fn managed_sign_out(state: State<'_, AppState>) -> Result<(), String> {
     let _operation = state.app_gate.try_begin()?;
     if state
         .live_meeting
@@ -1085,7 +1086,10 @@ fn managed_sign_out(state: State<'_, AppState>) -> Result<(), String> {
     {
         return Err("End the meeting before signing out.".into());
     }
-    managed::sign_out()
+    // Keep the UI responsive while sign-out waits for a token refresh on a slow network.
+    tauri::async_runtime::spawn_blocking(managed::sign_out)
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 /// Current account summary from the service, or null when signed out.
@@ -1240,7 +1244,7 @@ fn update_settings(
     {
         return Err("Stop the meeting before changing audio or assistance settings.".into());
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let (ServiceMode::Managed, ServiceMode::Byok) =
         (previous.service_mode, settings.service_mode)
     {
@@ -1341,19 +1345,23 @@ fn set_shortcut_recording(
             .map_err(|_| "settings lock poisoned")?
             .start_listening_shortcut
             .clone();
-        let shortcut = raw
-            .parse::<Shortcut>()
-            .map_err(|error| format!("invalid shortcut: {error}"))?;
+        let registered = app.global_shortcut().is_registered(raw.as_str());
         if active {
-            return app
-                .global_shortcut()
-                .unregister(shortcut)
-                .map_err(|error| error.to_string());
+            // Windows refuses to release a shortcut that it gave to another program.
+            if registered {
+                app.global_shortcut()
+                    .unregister(raw.as_str())
+                    .map_err(|error| error.to_string())?;
+            }
+            return Ok(());
         }
-        if !app.global_shortcut().is_registered(shortcut) {
-            return register_start_shortcut(&app, &raw);
-        }
-        Ok(())
+        let result = if registered {
+            Ok(())
+        } else {
+            register_start_shortcut(&app, &raw)
+        };
+        tray::update_shortcut_label(&app, &raw);
+        result
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -1479,10 +1487,30 @@ fn validate_shortcut(raw: &str) -> Result<(), String> {
         return Err("shortcut must contain a modifier and a main key".into());
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    raw.parse::<Shortcut>()
-        .map(|_| ())
-        .map_err(|error| format!("invalid shortcut: {error}"))?;
+    raw.parse::<Shortcut>().map(|_| ()).map_err(|error| {
+        log::warn!("rejected the shortcut {raw}: {error}");
+        "Savvy cannot use this key in a shortcut. Choose a different one.".to_owned()
+    })?;
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const SHORTCUT_PROBLEM: &str =
+    "This shortcut does not work. Another program may be using it. Choose a different one.";
+
+/// Why the saved shortcut does not start Savvy, if it does not.
+fn shortcut_problem(app: &AppHandle, state: &AppState) -> Option<String> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let settings = state.settings.lock().ok()?;
+        let shortcut = settings.start_listening_shortcut.as_str();
+        (!app.global_shortcut().is_registered(shortcut)).then(|| SHORTCUT_PROBLEM.to_owned())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, state);
+        None
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1500,7 +1528,10 @@ fn register_start_shortcut(app: &AppHandle, raw: &str) -> Result<(), String> {
                 let _ = app.emit("savvy://start-listening", ());
             }
         })
-        .map_err(|error| format!("could not register shortcut: {error}"))
+        .map_err(|error| {
+            log::warn!("the system refused the shortcut {raw}: {error}");
+            SHORTCUT_PROBLEM.to_owned()
+        })
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1558,6 +1589,9 @@ async fn get_preparation_snapshot(
     let client_id = client_id
         .map(|id| Uuid::parse_str(&id).map_err(|error| error.to_string()))
         .transpose()?;
+    if let Err(error) = finish_idle_interrupted_brief(&state, client_id) {
+        log::warn!("an interrupted brief could not be saved: {error}");
+    }
     let (client, brief) = {
         let mut storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
         // Retire the legacy shared guideline cache; meetings use a fresh snapshot.
@@ -1586,62 +1620,70 @@ async fn get_preparation_snapshot(
     Ok(PreparationSnapshot { client, brief })
 }
 
-/// Scans a client's folder and saves the result. Every scan lists and hashes the documents, but
-/// reads them only if they are not the ones that this launch already stored rows from.
+/// Scans a client's folder and saves the result. Every scan lists and hashes the documents that
+/// are switched on, but reads them only if they are not the ones that this launch already stored
+/// rows from.
 async fn rescan_client(
     state: &AppState,
     client: ClientWorkspace,
 ) -> Result<ClientWorkspace, String> {
-    let root = client.folder_path.clone();
-    let listing = tauri::async_runtime::spawn_blocking(move || list_source_scope(&root, client.id))
-        .await
-        .map_err(|error| error.to_string())?;
-    if let Some(saved) = commit_unchanged_documents(state, client.id, &listing)? {
-        return Ok(saved);
-    }
-    let documents = listing.document_ids();
-    let (readiness, chunks) = tauri::async_runtime::spawn_blocking(move || {
-        read_source_scope(
-            &client.folder_path,
-            ContextSourceKind::Client,
-            client.id,
-            listing,
-        )
+    let scanned = client.clone();
+    let listing = tauri::async_runtime::spawn_blocking(move || {
+        list_source_scope(&scanned.folder_path, scanned.id, &scanned.excluded_paths)
     })
     .await
     .map_err(|error| error.to_string())?;
-    commit_read_documents(state, client.id, documents, &readiness, &chunks)
+    if let Some(saved) = commit_unchanged_documents(state, &client, &listing)? {
+        return Ok(saved);
+    }
+    let documents = listing.documents.clone();
+    let (root, client_id) = (client.folder_path.clone(), client.id);
+    let (readiness, chunks) = tauri::async_runtime::spawn_blocking(move || {
+        read_source_scope(&root, ContextSourceKind::Client, client_id, listing)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    commit_read_documents(state, &client, documents, &readiness, &chunks)
 }
 
 /// Saves a scan that listed the documents this launch already stored rows from. Returns `None`
-/// if they have to be read.
+/// if they have to be read. Rows of a document that is switched off now may stay, because a
+/// meeting leaves them out.
 fn commit_unchanged_documents(
     state: &AppState,
-    client_id: Uuid,
+    scanned: &ClientWorkspace,
     listing: &SourceListing,
 ) -> Result<Option<ClientWorkspace>, String> {
     // Compare and save under one lock, so nothing can replace the rows in between.
     let mut storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
-    if listing.readiness.index_status != IndexStatus::Ready
-        || storage.indexed_documents(client_id) != Some(listing.document_ids().as_slice())
-    {
+    let unchanged = storage
+        .indexed_documents(scanned.id)
+        .is_some_and(|indexed| {
+            indexed
+                .iter()
+                .filter(|document| !scanned.excluded_paths.contains(&document.relative_path))
+                .eq(&listing.documents)
+        });
+    if listing.readiness.index_status != IndexStatus::Ready || !unchanged {
         return Ok(None);
     }
-    commit_client_scan(&mut storage, client_id, &listing.readiness, None).map(Some)
+    commit_client_scan(&mut storage, scanned, &listing.readiness, None).map(Some)
 }
 
 /// Saves a scan that read the documents, and records which ones its rows came from.
 fn commit_read_documents(
     state: &AppState,
-    client_id: Uuid,
-    documents: Vec<Uuid>,
+    scanned: &ClientWorkspace,
+    documents: Vec<SourceDocument>,
     readiness: &SourceReadiness,
     chunks: &[IndexedSourceChunk],
 ) -> Result<ClientWorkspace, String> {
     let mut storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
-    let saved = commit_client_scan(&mut storage, client_id, readiness, Some(chunks))?;
-    let indexed = (readiness.index_status == IndexStatus::Ready).then_some(documents);
-    storage.set_indexed_documents(client_id, indexed);
+    let saved = commit_client_scan(&mut storage, scanned, readiness, Some(chunks))?;
+    if saved.excluded_paths == scanned.excluded_paths {
+        let indexed = (readiness.index_status == IndexStatus::Ready).then_some(documents);
+        storage.set_indexed_documents(scanned.id, indexed);
+    }
     Ok(saved)
 }
 
@@ -1650,7 +1692,7 @@ fn commit_read_documents(
 // Without chunks the stored rows stay, because they already match this scan.
 fn commit_client_scan(
     storage: &mut Storage,
-    client_id: Uuid,
+    scanned: &ClientWorkspace,
     readiness: &SourceReadiness,
     chunks: Option<&[IndexedSourceChunk]>,
 ) -> Result<ClientWorkspace, String> {
@@ -1658,8 +1700,13 @@ fn commit_client_scan(
         .list_clients()
         .map_err(|error| error.to_string())?
         .into_iter()
-        .find(|client| client.id == client_id)
+        .find(|client| client.id == scanned.id)
         .ok_or_else(|| "client was removed while its documents were being scanned".to_owned())?;
+    // Switching documents on or off starts a scan of its own. Leave the rows to that one,
+    // because this scan may not have read a document that counts now.
+    if client.excluded_paths != scanned.excluded_paths {
+        return Ok(client);
+    }
     client.index_status = readiness.index_status;
     client.index_problem = readiness.index_problem.clone();
     let succeeded = readiness.index_status == IndexStatus::Ready;
@@ -1677,7 +1724,7 @@ fn commit_client_scan(
 
 #[cfg(test)]
 fn scan_readiness(root: &Path, client_id: Uuid) -> SourceReadiness {
-    scan_source_scope(root, ContextSourceKind::Client, client_id).0
+    scan_source_scope(root, ContextSourceKind::Client, client_id, &[]).0
 }
 
 /// A folder's documents, listed and hashed but not read yet.
@@ -1688,32 +1735,35 @@ struct SourceListing {
     time_left: std::time::Duration,
 }
 
-impl SourceListing {
-    fn document_ids(&self) -> Vec<Uuid> {
-        self.documents.iter().map(|document| document.id).collect()
-    }
-}
-
-fn list_source_scope(root: &Path, scope_id: Uuid) -> SourceListing {
+/// Lists the documents in a folder. Those in `excluded` count, but are not opened.
+fn list_source_scope(root: &Path, scope_id: Uuid, excluded: &[PathBuf]) -> SourceListing {
     let checked_at = Some(Utc::now());
     let started = std::time::Instant::now();
-    let (index_status, index_problem, documents) = match scan_folder(scope_id, root) {
+    let excluded = excluded
+        .iter()
+        .map(PathBuf::as_path)
+        .collect::<HashSet<_>>();
+    let scan = scan_folder(scope_id, root, |path| excluded.contains(path));
+    let (index_status, index_problem, documents, document_count) = match scan {
         Ok(mut report) => {
             report
                 .documents
                 .retain(|document| !is_generated_brief(&document.relative_path));
-            (IndexStatus::Ready, None, report.documents)
+            report.skipped.retain(|path| !is_generated_brief(path));
+            let count = report.documents.len() + report.skipped.len();
+            (IndexStatus::Ready, None, report.documents, count)
         }
         Err(error) => {
             log::warn!("source scan failed for {}: {error}", root.display());
-            (IndexStatus::Failed, Some(error.explain(root)), Vec::new())
+            let problem = Some(error.explain(root));
+            (IndexStatus::Failed, problem, Vec::new(), 0)
         }
     };
     SourceListing {
         readiness: SourceReadiness {
             index_status,
             index_problem,
-            document_count: documents.len(),
+            document_count,
             checked_at,
         },
         documents,
@@ -1725,8 +1775,10 @@ fn scan_source_scope(
     root: &Path,
     kind: ContextSourceKind,
     scope_id: Uuid,
+    excluded: &[PathBuf],
 ) -> (SourceReadiness, Vec<IndexedSourceChunk>) {
-    read_source_scope(root, kind, scope_id, list_source_scope(root, scope_id))
+    let listing = list_source_scope(root, scope_id, excluded);
+    read_source_scope(root, kind, scope_id, listing)
 }
 
 /// Extracts and chunks the listed documents. If one cannot be read, there are no chunks at all.
@@ -2010,14 +2062,14 @@ fn remove_meeting_files(
     ) {
         return Err("stop the meeting before deleting it".into());
     }
-    if let Some(path) = &session.audio_path {
-        if path.parent() != Some(recordings_directory)
-            || path.extension().and_then(|value| value.to_str()) != Some("wav")
-        {
-            return Err("recording path is outside Savvy's recordings directory".into());
+    // The stored path names the folder of the computer that recorded the meeting, so look for
+    // the file in today's folder. Nothing outside it is ever deleted.
+    if let Some(name) = session.audio_path.as_deref().and_then(Path::file_name) {
+        let path = recordings_directory.join(name);
+        if path.extension().is_some_and(|extension| extension == "wav") {
+            remove_file_if_present(&path)?;
+            remove_file_if_present(&path.with_extension("wav.part"))?;
         }
-        remove_file_if_present(path)?;
-        remove_file_if_present(&path.with_extension("wav.part"))?;
     }
     remove_file_if_present(&recordings_directory.join(format!("{}-transcript.txt", session.id)))
 }
@@ -2058,16 +2110,20 @@ fn cleanup_expired_meetings(
             }
         })
         .collect::<Vec<_>>();
+    let mut removed = 0;
     for session in &expired {
-        remove_meeting_files(session, recordings_directory)?;
-        if !storage
-            .delete_session(session.id)
-            .map_err(|error| error.to_string())?
-        {
-            return Err("meeting disappeared during retention cleanup".into());
+        let id = session.id;
+        let result = remove_meeting_files(session, recordings_directory).and_then(|()| {
+            let deleted = storage.delete_session(id);
+            deleted.map_err(|error| error.to_string())
+        });
+        // The next start tries again. The other meetings must not wait for this one.
+        match result {
+            Ok(_) => removed += 1,
+            Err(error) => log::warn!("expired meeting {id} could not be removed: {error}"),
         }
     }
-    Ok(expired.len())
+    Ok(removed)
 }
 
 fn cleanup_orphaned_meeting_files(
@@ -2095,8 +2151,10 @@ fn cleanup_orphaned_meeting_files(
             .or_else(|| name.strip_suffix("-transcript.txt"))
             .and_then(|id| Uuid::parse_str(id).ok());
         if id.is_some_and(|id| !sessions.contains(&id)) {
-            remove_file_if_present(&path)?;
-            removed += 1;
+            match remove_file_if_present(&path) {
+                Ok(()) => removed += 1,
+                Err(error) => log::warn!("orphaned file {name} could not be removed: {error}"),
+            }
         }
     }
     Ok(removed)
@@ -2137,7 +2195,8 @@ async fn add_client_folder(
     let mut client = ClientWorkspace::new(name, canonical.clone());
     client.index_status = IndexStatus::Indexing;
 
-    let (readiness, chunks) = scan_source_scope(&canonical, ContextSourceKind::Client, client.id);
+    let (readiness, chunks) =
+        scan_source_scope(&canonical, ContextSourceKind::Client, client.id, &[]);
     if readiness.index_status != IndexStatus::Ready {
         let problem = readiness.index_problem.unwrap_or_default();
         return Err(format!(
@@ -2165,29 +2224,25 @@ async fn list_client_documents(
 ) -> Result<Vec<savvy_domain::ClientDocument>, String> {
     let client = find_client(&state, &client_id)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let report = scan_folder(client.id, &client.folder_path)
+        // The list only needs names. It opens nothing, so that a document which Savvy cannot
+        // open is still there to be switched off.
+        let report = scan_folder(client.id, &client.folder_path, |_| true)
             .map_err(|error| error.explain(&client.folder_path))?;
         let excluded = client.excluded_paths.iter().collect::<HashSet<_>>();
+        let unsupported = report.ignored.into_iter().filter(|path| path.is_relative());
         let mut documents = report
-            .documents
+            .skipped
             .into_iter()
-            .filter(|document| !is_generated_brief(&document.relative_path))
-            .map(|document| savvy_domain::ClientDocument {
-                included: !excluded.contains(&document.relative_path),
-                kind: Some(document.kind),
-                relative_path: document.relative_path,
+            .filter(|path| !is_generated_brief(path))
+            .chain(unsupported)
+            .map(|relative_path| {
+                let kind = savvy_dossier::document_kind(&relative_path);
+                savvy_domain::ClientDocument {
+                    included: kind.is_some() && !excluded.contains(&relative_path),
+                    kind,
+                    relative_path,
+                }
             })
-            .chain(
-                report
-                    .ignored
-                    .into_iter()
-                    .filter(|path| path.is_relative())
-                    .map(|relative_path| savvy_domain::ClientDocument {
-                        relative_path,
-                        kind: None,
-                        included: false,
-                    }),
-            )
             .collect::<Vec<_>>();
         documents.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
         Ok(documents)
@@ -2388,25 +2443,22 @@ fn fetched(source: &SourceRecord) -> Result<FetchedSource, String> {
 }
 
 /// Does what `rescan_client` does, but blocks, and saves nothing if the scan fails.
-fn reindex_client(
-    state: &AppState,
-    client_id: Uuid,
-    root: &Path,
-) -> Result<ClientWorkspace, String> {
-    let listing = list_source_scope(root, client_id);
-    if let Some(saved) = commit_unchanged_documents(state, client_id, &listing)? {
+fn reindex_client(state: &AppState, client: &ClientWorkspace) -> Result<ClientWorkspace, String> {
+    let root = &client.folder_path;
+    let listing = list_source_scope(root, client.id, &client.excluded_paths);
+    if let Some(saved) = commit_unchanged_documents(state, client, &listing)? {
         return Ok(saved);
     }
-    let documents = listing.document_ids();
+    let documents = listing.documents.clone();
     let (readiness, chunks) =
-        read_source_scope(root, ContextSourceKind::Client, client_id, listing);
+        read_source_scope(root, ContextSourceKind::Client, client.id, listing);
     if readiness.index_status != IndexStatus::Ready {
         let problem = readiness.index_problem.unwrap_or_default();
         return Err(format!(
             "The client folder could not be indexed after source refresh. {problem}"
         ));
     }
-    commit_read_documents(state, client_id, documents, &readiness, &chunks)
+    commit_read_documents(state, client, documents, &readiness, &chunks)
 }
 
 #[tauri::command]
@@ -2514,8 +2566,12 @@ fn save_connected_source(
         });
     }
     let mut result = (|| {
-        let (readiness, chunks) =
-            scan_source_scope(&client.folder_path, ContextSourceKind::Client, client.id);
+        let (readiness, chunks) = scan_source_scope(
+            &client.folder_path,
+            ContextSourceKind::Client,
+            client.id,
+            &client.excluded_paths,
+        );
         if readiness.index_status != IndexStatus::Ready {
             let problem = readiness.index_problem.unwrap_or_default();
             return Err(format!(
@@ -2674,7 +2730,7 @@ fn refresh_connected_sources_inner(
             .save_client(&client)
             .map_err(|error| error.to_string())?;
     }
-    reindex_client(state, client.id, &client.folder_path)?;
+    reindex_client(state, &client)?;
     Ok(results)
 }
 
@@ -2829,8 +2885,20 @@ async fn generate_brief_draft(
     }
     let scope_guard = BriefScope(client_id);
     validate_brief_prompt(&instructions)?;
+    let payer = brief_payer(managed_work.is_some())?;
+    let standalone_directory = briefs_directory(&state)?;
     let (client, next_version) = {
         let storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
+        let directory = brief_scope_directory(&standalone_directory, client_id);
+        let interrupted = finish_interrupted_brief(&storage, &directory).map_err(|error| {
+            format!("Savvy could not finish saving your previous brief. Fix this, then try again: {error}")
+        })?;
+        // The same request again gets the brief that was already generated and paid for.
+        if let Some((brief, paid_by)) = interrupted {
+            if paid_by == payer && brief.custom_instructions == instructions.trim() {
+                return Ok(brief);
+            }
+        }
         let client = client_id
             .map(|id| {
                 storage
@@ -2852,7 +2920,6 @@ async fn generate_brief_draft(
         .lock()
         .map_err(|_| "settings lock poisoned")?
         .clone();
-    let standalone_directory = briefs_directory(&state)?;
     let (brief, _scope_guard) = tauri::async_runtime::spawn_blocking(move || {
         let result = generate_brief_from_sources(
             client,
@@ -2877,9 +2944,80 @@ async fn generate_brief_draft(
         ));
     }
     if let Some(parent) = brief.document_path.as_ref().and_then(|p| p.parent()) {
-        let _ = fs::remove_file(parent.join(".pending-brief.json"));
+        let _ = fs::remove_file(parent.join(PENDING_BRIEF));
     }
     Ok(brief)
+}
+
+/// Holds a generated brief until its document and history are saved.
+const PENDING_BRIEF: &str = ".pending-brief.json";
+
+/// Who pays for a brief that is requested now. With your own providers, nobody.
+fn brief_payer(managed: bool) -> Result<serde_json::Value, String> {
+    if managed {
+        managed::brief_recovery_binding()
+    } else {
+        Ok(serde_json::Value::Null)
+    }
+}
+
+/// Finishes an interrupted save, unless a brief for this client is being generated right now.
+fn finish_idle_interrupted_brief(state: &AppState, client_id: Option<Uuid>) -> Result<(), String> {
+    // Held until the end, so that no generation can start in between.
+    let scopes = BRIEF_SCOPES.lock().map_err(|_| "brief scope lock")?;
+    if scopes.contains_key(&client_id) {
+        return Ok(());
+    }
+    let directory = brief_scope_directory(&briefs_directory(state)?, client_id);
+    let storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
+    finish_interrupted_brief(&storage, &directory).map(|_| ())
+}
+
+/// Finishes the save that a crash or a full disk interrupted, so that a brief which was paid for
+/// is neither lost nor in the way of the next one. Returns it with its payer.
+fn finish_interrupted_brief(
+    storage: &Storage,
+    directory: &Path,
+) -> Result<Option<(NegotiationBrief, serde_json::Value)>, String> {
+    let pending_path = directory.join(PENDING_BRIEF);
+    if !pending_path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&pending_path).map_err(|error| error.to_string())?;
+    let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).and_then(|value| {
+        let payer = value.get("_savvyFunding").cloned().unwrap_or_default();
+        serde_json::from_value::<NegotiationBrief>(value).map(|brief| (brief, payer))
+    });
+    let (mut brief, payer) = match parsed {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            // There is no brief in it to save. Keep the file, but out of the way.
+            let kept = directory.join(format!(".damaged-brief-{}.json", Uuid::new_v4()));
+            fs::rename(&pending_path, &kept).map_err(|error| error.to_string())?;
+            log::error!("kept an unreadable brief as {}: {error}", kept.display());
+            return Ok(None);
+        }
+    };
+    let saved = storage
+        .get_brief(brief.id)
+        .map_err(|error| error.to_string())?;
+    if let Some(saved) = saved {
+        brief = saved;
+    } else {
+        save_generated_document(&mut brief, directory)?;
+        // An imported brief may have taken the version in the meantime.
+        let latest = storage
+            .latest_brief_for_client(brief.client_id)
+            .map_err(|error| error.to_string())?;
+        if let Some(latest) = latest {
+            brief.version = brief.version.max(latest.version + 1);
+        }
+        storage
+            .save_brief(&brief)
+            .map_err(|error| error.to_string())?;
+    }
+    remove_file_if_present(&pending_path)?;
+    Ok(Some((brief, payer)))
 }
 
 fn find_brief_job(
@@ -2942,28 +3080,8 @@ fn generate_brief_from_sources(
     job.check()?;
     let directory = brief_scope_directory(&standalone_directory, client.as_ref().map(|c| c.id));
     create_private_directory(&directory).map_err(|e| e.to_string())?;
-    let pending_path = directory.join(".pending-brief.json");
-    let pending_owner = if settings.service_mode.is_managed() {
-        managed::brief_recovery_binding()?
-    } else {
-        serde_json::Value::Null
-    };
-    if pending_path.exists() {
-        let value: serde_json::Value =
-            serde_json::from_slice(&fs::read(&pending_path).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-        validate_pending_brief_funding(&value, &pending_owner)?;
-        let mut saved: NegotiationBrief =
-            serde_json::from_value(value).map_err(|e| e.to_string())?;
-        if saved.custom_instructions != instructions.trim() {
-            return Err(
-                "Retry the previous brief to finish saving it before generating another.".into(),
-            );
-        }
-        job.commit(true)?;
-        save_generated_document(&mut saved, &directory)?;
-        return Ok(saved);
-    }
+    let pending_path = directory.join(PENDING_BRIEF);
+    let pending_owner = brief_payer(settings.service_mode.is_managed())?;
     let client_evidence = client
         .as_ref()
         .map(|client| {
@@ -3054,21 +3172,6 @@ fn generate_brief_from_sources(
     Ok(brief)
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
-fn validate_pending_brief_funding(
-    value: &serde_json::Value,
-    expected: &serde_json::Value,
-) -> Result<(), String> {
-    if value
-        .get("_savvyFunding")
-        .unwrap_or(&serde_json::Value::Null)
-        != expected
-    {
-        return Err("Saved brief funding differs from the current identity or payer. The pending file is preserved; finish saving it with its original account and payer. Older managed drafts without funding metadata must be recovered from their local pending file.".into());
-    }
-    Ok(())
-}
-
 fn checked_brief_markdown(brief: &NegotiationBrief) -> Result<String, String> {
     let markdown = render_brief_markdown(brief);
     if markdown.len() as u64 > MAX_BRIEF_DOCUMENT_BYTES {
@@ -3081,17 +3184,16 @@ fn checked_brief_markdown(brief: &NegotiationBrief) -> Result<String, String> {
 
 fn save_generated_document(brief: &mut NegotiationBrief, directory: &Path) -> Result<(), String> {
     let path = directory.join(format!("savvy-brief-v{}-{}.md", brief.version, brief.id));
-    let markdown = checked_brief_markdown(brief)?;
+    let mut markdown = checked_brief_markdown(brief)?;
     if path.exists() {
-        if read_brief_document(&path)? != markdown {
-            return Err("Saved brief document changed; recovery will not overwrite it.".into());
-        }
+        // An interrupted save got this far. If the document was edited since, the edit counts.
+        markdown = read_brief_document(&path)?;
     } else {
         write_new_file_atomically(&path, &markdown)?;
     }
     brief.document_path = Some(path);
     brief.document_content = markdown;
-    Ok(())
+    brief_document::synchronize(brief)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -3133,16 +3235,14 @@ fn collect_brief_evidence_for_job(
         let folder = root.file_name().unwrap_or_default().to_string_lossy();
         format!("The folder {folder} could not be read. {problem}")
     };
-    let report = scan_folder(client_id, root).map_err(|error| unreadable(error.explain(root)))?;
-    let excluded = excluded_paths.iter().collect::<HashSet<_>>();
-    let is_skipped =
-        |path: &Path| is_generated_brief(path) || excluded.contains(&path.to_path_buf());
-    let document_count = report
-        .documents
+    let excluded = excluded_paths
         .iter()
-        .filter(|document| !is_skipped(&document.relative_path))
-        .count()
-        .max(1);
+        .map(PathBuf::as_path)
+        .collect::<HashSet<_>>();
+    let is_skipped = |path: &Path| is_generated_brief(path) || excluded.contains(path);
+    let report = scan_folder(client_id, root, is_skipped)
+        .map_err(|error| unreadable(error.explain(root)))?;
+    let document_count = report.documents.len().max(1);
     let per_document = (max_chars / document_count).clamp(1_000, MAX_DOCUMENT_CHARS);
     let mut evidence = Vec::new();
     let mut total_chars = 0;
@@ -3151,7 +3251,7 @@ fn collect_brief_evidence_for_job(
         if let Some(job) = job {
             job.check()?;
         }
-        if total_chars >= max_chars || is_skipped(&document.relative_path) {
+        if total_chars >= max_chars {
             continue;
         }
         if std::time::Instant::now() >= deadline {
@@ -3567,6 +3667,10 @@ fn import_brief_document(
     take_path_grant(&state, Path::new(&path))?;
     let path = selected_brief_path(path)?;
     let document_content = read_brief_document(&path)?;
+    // One that still waits to be saved is older, so it must not become the current brief later.
+    if let Err(error) = finish_idle_interrupted_brief(&state, client_id) {
+        log::warn!("an interrupted brief could not be saved: {error}");
+    }
     let response_language = state
         .settings
         .lock()
@@ -3968,7 +4072,8 @@ fn current_guideline_sources(root: Option<&Path>) -> Result<Vec<SourceReference>
         return Ok(Vec::new());
     };
     let root = root.canonicalize().map_err(|_| "The guidance folder is unavailable. Choose an accessible folder or remove it in settings.".to_owned())?;
-    let (readiness, chunks) = scan_source_scope(&root, ContextSourceKind::Guideline, Uuid::nil());
+    let (readiness, chunks) =
+        scan_source_scope(&root, ContextSourceKind::Guideline, Uuid::nil(), &[]);
     if readiness.index_status != IndexStatus::Ready {
         let problem = readiness.index_problem.unwrap_or_default();
         return Err(format!("The guidance folder could not be read. {problem} Fix this or remove the folder in settings before starting."));
@@ -7134,8 +7239,8 @@ pub(crate) fn spawn_update_check(app: tauri::AppHandle) {
     });
 }
 
-async fn find_update(
-    app: &tauri::AppHandle,
+async fn find_update<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
 ) -> Result<Option<tauri_plugin_updater::Update>, String> {
     if cfg!(feature = "local-integration") {
         return Err("Updates are disabled in local integration builds.".into());
@@ -7143,19 +7248,12 @@ async fn find_update(
     let updater = app
         .updater()
         .map_err(|error| format!("updater is unavailable: {error}"))?;
-    update_check_outcome(updater.check().await)
-}
-
-/// No published manifest means nothing newer exists, which is "up to date" from the
-/// user's point of view rather than a failure.
-fn update_check_outcome(
-    result: tauri_plugin_updater::Result<Option<tauri_plugin_updater::Update>>,
-) -> Result<Option<tauri_plugin_updater::Update>, String> {
-    match result {
-        Ok(update) => Ok(update),
-        Err(tauri_plugin_updater::Error::ReleaseNotFound) => Ok(None),
-        Err(error) => Err(format!("could not check for updates: {error}")),
-    }
+    // The updater reports a missing manifest and every server error as the same
+    // `ReleaseNotFound`. Every release has a manifest, so neither means "up to date".
+    updater
+        .check()
+        .await
+        .map_err(|error| format!("could not check for updates: {error}"))
 }
 
 fn prepare_to_relaunch(app: &AppHandle) -> Result<(), String> {
@@ -7249,7 +7347,10 @@ fn offer_update(app: tauri::AppHandle, update: tauri_plugin_updater::Update) {
 pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(target_os = "windows")]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|_, _, _| {}));
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        // Starting Savvy again is how people open it when they do not see its window.
+        tray::show_main_window(app);
+    }));
     let builder = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
@@ -7475,23 +7576,6 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn pending_brief_recovery_keeps_the_original_identity_and_payer() {
-        let owner = serde_json::json!({"identity":["https://issuer.example","person-a"],"funding":{"kind":"organization","organizationId":"7"}});
-        let pending = serde_json::json!({"_savvyFunding":owner,"title":"Already paid"});
-        assert!(super::validate_pending_brief_funding(&pending, &owner).is_ok());
-        for other in [
-            serde_json::Value::Null,
-            serde_json::json!({"identity":["https://issuer.example","person-b"],"funding":{"kind":"organization","organizationId":"7"}}),
-            serde_json::json!({"identity":["https://issuer.example","person-a"],"funding":{"kind":"personal"}}),
-            serde_json::json!({"identity":["https://other.example","person-a"],"funding":{"kind":"organization","organizationId":"7"}}),
-        ] {
-            assert!(super::validate_pending_brief_funding(&pending, &other).is_err());
-        }
-        let legacy = serde_json::json!({"title":"Local legacy brief"});
-        assert!(super::validate_pending_brief_funding(&legacy, &serde_json::Value::Null).is_ok());
-        assert!(super::validate_pending_brief_funding(&legacy, &owner).is_err());
-    }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     #[ignore = "driven by the backend connected-source E2E fixture"]
@@ -7985,7 +8069,7 @@ mod tests {
         )
         .unwrap();
         let (readiness, chunks) =
-            scan_source_scope(&root, ContextSourceKind::Client, Uuid::new_v4());
+            scan_source_scope(&root, ContextSourceKind::Client, Uuid::new_v4(), &[]);
         assert_eq!(readiness.index_status, IndexStatus::Ready);
         assert!(chunks
             .iter()
@@ -8663,6 +8747,17 @@ mod tests {
     fn default_listening_shortcut_is_valid() {
         assert!(validate_shortcut(&AppSettings::default().start_listening_shortcut).is_ok());
         assert!(validate_shortcut("M").is_err());
+        // The names that the shortcut field in the window gives to these keys.
+        for key in [
+            "K", "1", "`", "\\", "[", "]", ",", "=", "-", ".", "'", ";", "/", "F5", "Space",
+            "ArrowUp", "Numpad1",
+        ] {
+            assert!(validate_shortcut(&format!("Shift+{key}")).is_ok(), "{key}");
+        }
+        assert_eq!(
+            validate_shortcut("Option+˚").unwrap_err(),
+            "Savvy cannot use this key in a shortcut. Choose a different one."
+        );
 
         let settings = AppSettings {
             overlay_position: "middle".into(),
@@ -9091,6 +9186,56 @@ mod tests {
     }
 
     #[test]
+    fn a_meeting_that_cannot_be_removed_does_not_keep_the_others() {
+        let root = std::env::temp_dir().join(format!("savvy-stuck-{}", Uuid::new_v4()));
+        let (directory, old_home) = (root.join("recordings"), root.join("old home"));
+        fs::create_dir_all(&directory).unwrap();
+        fs::create_dir(&old_home).unwrap();
+        let storage = Storage::in_memory().unwrap();
+        let now = Utc::now();
+        let expired = |days: i64, folder: &Path| {
+            let mut session = scan_meeting(&[]).session;
+            session.state = MeetingState::Completed;
+            session.started_at = now - chrono::Duration::days(days);
+            session.audio_path = Some(folder.join(format!("{}.wav", session.id)));
+            storage.save_session(&session).unwrap();
+            session
+        };
+        let recording = |session: &MeetingSession| directory.join(format!("{}.wav", session.id));
+        // The newest comes first. Like a file in use, a folder cannot be deleted as a file.
+        let stuck = expired(31, &directory);
+        fs::create_dir(recording(&stuck)).unwrap();
+        // Recorded on a computer with another home folder, then moved here.
+        let moved = expired(32, &old_home);
+        let foreign = moved.audio_path.as_ref().unwrap();
+        fs::write(foreign, b"audio").unwrap();
+        fs::write(recording(&moved), b"audio").unwrap();
+        let oldest = expired(33, &directory);
+        fs::write(recording(&oldest), b"audio").unwrap();
+
+        assert_eq!(
+            cleanup_expired_meetings(&storage, &directory, now).unwrap(),
+            2
+        );
+        let left = storage.list_sessions().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, stuck.id);
+        assert!(!recording(&moved).exists());
+        assert!(!recording(&oldest).exists());
+        assert!(foreign.exists(), "files outside the folder stay");
+
+        fs::create_dir(directory.join(format!("{}.wav", Uuid::new_v4()))).unwrap();
+        for _ in 0..8 {
+            fs::write(directory.join(format!("{}.wav", Uuid::new_v4())), b"audio").unwrap();
+        }
+        assert_eq!(
+            cleanup_orphaned_meeting_files(&storage, &directory).unwrap(),
+            8
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn brief_evidence_excludes_generated_outputs_and_keeps_locators() {
         let root = std::env::temp_dir().join(format!("savvy-brief-test-{}", Uuid::new_v4()));
         fs::create_dir_all(root.join("raw")).expect("create test folder");
@@ -9204,7 +9349,8 @@ mod tests {
         let mut storage = Storage::in_memory().unwrap();
         let client = ClientWorkspace::new("Client", root.clone());
         storage.save_client(&client).unwrap();
-        let (readiness, chunks) = scan_source_scope(&root, ContextSourceKind::Client, client.id);
+        let (readiness, chunks) =
+            scan_source_scope(&root, ContextSourceKind::Client, client.id, &[]);
         assert_eq!(readiness.index_status, IndexStatus::Ready);
         assert!(!chunks.is_empty());
         // Deterministic interleaving: scan starts, selection changes, scan commits.
@@ -9212,12 +9358,15 @@ mod tests {
         selected.excluded_paths = vec!["notes.md".into()];
         storage.save_client(&selected).unwrap();
         let committed =
-            commit_client_scan(&mut storage, client.id, &readiness, Some(&chunks)).unwrap();
+            commit_client_scan(&mut storage, &client, &readiness, Some(&chunks)).unwrap();
+        assert_eq!(committed, selected, "the scan of the new selection saves");
+        let committed =
+            commit_client_scan(&mut storage, &selected, &readiness, Some(&chunks)).unwrap();
         assert_eq!(committed.excluded_paths, selected.excluded_paths);
         assert_eq!(committed.document_count, readiness.document_count);
         // A second in-flight scan completes after removal has already succeeded.
         assert!(storage.delete_client(client.id).unwrap());
-        assert!(commit_client_scan(&mut storage, client.id, &readiness, Some(&chunks)).is_err());
+        assert!(commit_client_scan(&mut storage, &client, &readiness, Some(&chunks)).is_err());
         assert!(storage.list_clients().unwrap().is_empty());
         assert!(storage
             .source_references_for_scope(ContextSourceKind::Client, client.id, 100)
@@ -9226,7 +9375,10 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    fn app_with(storage: Storage, directory: &Path) -> tauri::App<tauri::test::MockRuntime> {
+    pub(crate) fn app_with(
+        storage: Storage,
+        directory: &Path,
+    ) -> tauri::App<tauri::test::MockRuntime> {
         let app = tauri::test::mock_app();
         app.manage(AppState {
             storage: Mutex::new(storage),
@@ -9274,6 +9426,7 @@ mod tests {
             &client.folder_path,
             ContextSourceKind::Guideline,
             Uuid::nil(),
+            &[],
         );
         assert!(!old_rows.is_empty());
         storage
@@ -9308,7 +9461,7 @@ mod tests {
         };
         assert!(!guidance_opened());
         // Scanning the folder directly proves that the check above would have noticed.
-        scan_source_scope(&guidance, ContextSourceKind::Guideline, Uuid::nil());
+        scan_source_scope(&guidance, ContextSourceKind::Guideline, Uuid::nil(), &[]);
         assert!(guidance_opened());
         fs::remove_dir_all(root).unwrap();
     }
@@ -9393,6 +9546,15 @@ mod tests {
             self.client.folder_path.join("Notes").join("empty.txt")
         }
 
+        /// Switches off these documents, and every other one on.
+        fn switch_off(&self, documents: &[&Path]) {
+            let id = self.client.id.to_string();
+            let paths = documents
+                .iter()
+                .map(|path| path.to_str().unwrap().to_owned());
+            set_client_document_selection(id, paths.collect(), self.app.state()).unwrap();
+        }
+
         /// A message has to name the file and the reason, but not where the folder is.
         fn assert_names_unreadable_file(&self, message: &str) {
             let file = Path::new("Notes").join("empty.txt");
@@ -9423,7 +9585,7 @@ mod tests {
 
         fn assert_rows_match_a_full_scan(&self) {
             let (kind, id) = (ContextSourceKind::Client, self.client.id);
-            let (_, chunks) = scan_source_scope(&self.client.folder_path, kind, id);
+            let (_, chunks) = scan_source_scope(&self.client.folder_path, kind, id, &[]);
             let mut full = Storage::in_memory().unwrap();
             full.replace_source_scope(kind, id, &chunks).unwrap();
             assert_eq!(self.rows(&self.storage()), self.rows(&full));
@@ -9589,6 +9751,171 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_document_can_be_switched_off() {
+        let scanned = ScannedClient::new();
+        scanned.connect(1);
+        scanned.add_unreadable_file();
+        let unreadable = Path::new("Notes").join("empty.txt");
+        let refresh = || scanned.refresh(|record| Ok(page(record, "Changed")));
+        assert_eq!(scanned.scan().index_status, IndexStatus::Failed);
+        assert!(refresh().is_err());
+
+        scanned.switch_off(&[&unreadable]);
+        let ready = scanned.scan();
+        assert_eq!(ready.index_status, IndexStatus::Ready);
+        assert_eq!(ready.index_problem, None);
+        assert_eq!(
+            ready.document_count, 4,
+            "a switched-off document still counts"
+        );
+        assert!(refresh().is_ok());
+        let folder = &scanned.client.folder_path;
+        let excluded = [unreadable.clone()];
+        assert!(collect_brief_evidence(folder, scanned.client.id, 10_000, &excluded).is_ok());
+
+        scanned.switch_off(&[]);
+        scanned.assert_names_unreadable_file(&scanned.scan().index_problem.unwrap());
+        fs::write(scanned.unreadable_file(), "Now it has text.").unwrap();
+        assert_eq!(scanned.scan().index_status, IndexStatus::Ready);
+        let (rows, _) = scanned.rows(&scanned.storage());
+        assert!(rows.iter().any(|row| row.relative_path == unreadable));
+        scanned.remove();
+    }
+
+    #[test]
+    fn a_document_too_large_to_open_can_be_switched_off() {
+        let scanned = ScannedClient::new();
+        let recording = Path::new("recording.pdf");
+        let file = fs::File::create(scanned.client.folder_path.join(recording)).unwrap();
+        file.set_len(101 * 1024 * 1024).unwrap();
+        assert_eq!(scanned.scan().index_status, IndexStatus::Failed);
+        let listed = || {
+            let id = scanned.client.id.to_string();
+            let listed = list_client_documents(id, scanned.app.state());
+            let documents = tauri::async_runtime::block_on(listed).unwrap();
+            let named = |document: savvy_domain::ClientDocument| {
+                assert!(document.kind.is_some());
+                (document.relative_path, document.included)
+            };
+            documents.into_iter().map(named).collect::<Vec<_>>()
+        };
+        let on = |name: &str| (PathBuf::from(name), true);
+        let others = [on("notes.md"), on("prices.csv")];
+        assert_eq!(listed(), [&others[..], &[on("recording.pdf")]].concat());
+
+        scanned.switch_off(&[recording]);
+        assert_eq!(scanned.scan().index_status, IndexStatus::Ready);
+        let off = [(recording.to_path_buf(), false)];
+        assert_eq!(listed(), [&others[..], &off].concat());
+        scanned.remove();
+    }
+
+    /// Leaves a brief behind as a crash does, before its document or its history are saved.
+    fn interrupt_brief(scanned: &ScannedClient, instructions: &str, payer: &str) -> Uuid {
+        let state = scanned.app.state::<AppState>();
+        let root = briefs_directory(&state).unwrap();
+        let directory = brief_scope_directory(&root, Some(scanned.client.id));
+        create_private_directory(&directory).unwrap();
+        let mut brief = map_generated_brief(
+            GeneratedBrief {
+                facts_to_use: vec![],
+                ..generated_brief(Uuid::new_v4())
+            },
+            Some(scanned.client.id),
+            1,
+            instructions.into(),
+            &[],
+        )
+        .unwrap();
+        brief.title = format!("Paid for {instructions}");
+        let mut pending = serde_json::to_value(&brief).unwrap();
+        pending["_savvyFunding"] = serde_json::from_str(payer).unwrap();
+        fs::write(directory.join(PENDING_BRIEF), pending.to_string()).unwrap();
+        brief.id
+    }
+
+    #[test]
+    fn an_interrupted_brief_is_saved_when_prepare_opens() {
+        let scanned = ScannedClient::new();
+        let prepare = || {
+            let id = Some(scanned.client.id.to_string());
+            let snapshot = get_preparation_snapshot(id, scanned.app.state());
+            tauri::async_runtime::block_on(snapshot)
+                .unwrap()
+                .brief
+                .unwrap()
+        };
+        let interrupted = interrupt_brief(&scanned, "Renewal", "null");
+        let first = prepare();
+        assert_eq!((first.id, first.version), (interrupted, 1));
+        let document = first.document_path.unwrap();
+        let markdown = fs::read_to_string(&document).unwrap();
+        assert_eq!(markdown, first.document_content);
+        let pending = document.with_file_name(PENDING_BRIEF);
+        assert!(!pending.exists());
+
+        // The document was written, and then edited. The version is taken by the first brief.
+        let second = interrupt_brief(&scanned, "Pilot", "null");
+        let written = document.with_file_name(format!("savvy-brief-v1-{second}.md"));
+        fs::write(&written, "# Pilot\n\n## Risks\n\n- Edited risk\n").unwrap();
+        let brief = prepare();
+        assert_eq!((brief.id, brief.version), (second, 2));
+        assert_eq!(brief.risks, ["Edited risk"]);
+        assert_eq!(brief.document_path, Some(written));
+
+        // A brief that the user imports after the interruption stays the current one.
+        let third = interrupt_brief(&scanned, "Terms", "null");
+        let own = scanned.root.canonicalize().unwrap().join("own.md");
+        fs::write(&own, "# My plan").unwrap();
+        let state = scanned.app.state::<AppState>();
+        state.granted_paths.lock().unwrap().insert(own.clone());
+        let (id, own) = (scanned.client.id.to_string(), own.to_string_lossy());
+        let imported = import_brief_document(Some(id), own.into_owned(), state).unwrap();
+        assert_eq!(prepare().id, imported.id);
+        assert!(scanned.storage().get_brief(third).unwrap().is_some());
+
+        // Nothing can be saved from a cut-off file, so it only has to get out of the way.
+        fs::write(&pending, "{").unwrap();
+        assert_eq!(prepare().id, imported.id);
+        assert!(!pending.exists());
+        scanned.remove();
+    }
+
+    #[test]
+    fn an_interrupted_brief_never_blocks_or_answers_another_request() {
+        let scanned = ScannedClient::new();
+        // Without documents a new brief ends before any provider is asked for one.
+        fs::remove_dir_all(&scanned.client.folder_path).unwrap();
+        fs::create_dir(&scanned.client.folder_path).unwrap();
+        let request = |instructions: &str| {
+            let id = Some(scanned.client.id.to_string());
+            let state = scanned.app.state();
+            let draft = generate_brief_draft(id, instructions.into(), None, None, state);
+            tauri::async_runtime::block_on(draft)
+        };
+        let seat = r#"{"funding":{"kind":"organization","organizationId":"7"}}"#;
+        for (instructions, payer, answered) in [
+            ("Renewal", "null", true),
+            ("Renewal, objective: new dates", "null", false),
+            ("Renewal", seat, false),
+        ] {
+            let interrupted = interrupt_brief(&scanned, "Renewal", payer);
+            let result = request(instructions);
+            if answered {
+                assert_eq!(result.unwrap().id, interrupted);
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    error.contains("no extractable supported documents"),
+                    "{error}"
+                );
+            }
+            assert!(scanned.storage().get_brief(interrupted).unwrap().is_some());
+        }
+        scanned.remove();
+    }
+
+    #[test]
     fn importing_a_record_names_the_file_it_cannot_read() {
         let scanned = ScannedClient::new();
         scanned.add_unreadable_file();
@@ -9655,15 +9982,23 @@ mod tests {
         assert!(scanned.scan_reads_documents(), "first scan after launch");
 
         let before = scanned.scan();
-        let selection = vec!["notes.md".to_owned()];
-        set_client_document_selection(before.id.to_string(), selection, scanned.app.state())
-            .unwrap();
-        let ticked = scanned.scan();
-        assert_eq!(ticked.excluded_paths, [PathBuf::from("notes.md")]);
-        assert_eq!(ticked.document_count, 2);
-        assert_ne!(ticked.last_indexed_at, before.last_indexed_at);
+        let notes = Path::new("notes.md");
+        scanned.switch_off(&[notes]);
+        let unticked = scanned.scan();
+        assert_eq!(unticked.excluded_paths, [notes]);
+        assert_eq!(unticked.document_count, 2);
+        assert_ne!(unticked.last_indexed_at, before.last_indexed_at);
         scanned.assert_rows_match_a_full_scan();
-        assert!(!scanned.scan_reads_documents(), "unchanged folder");
+        assert!(!scanned.scan_reads_documents(), "switched off");
+        scanned.switch_off(&[]);
+        assert!(!scanned.scan_reads_documents(), "switched on, unchanged");
+        scanned.switch_off(&[notes]);
+        fs::write(file("notes.md"), "Edited while off.").unwrap();
+        assert!(!scanned.scan_reads_documents(), "edited while off");
+        scanned.switch_off(&[]);
+        assert!(scanned.scan_reads_documents(), "switched on, edited");
+        scanned.scan();
+        scanned.assert_rows_match_a_full_scan();
 
         let changes: [(&str, &dyn Fn()); 4] = [
             ("edited", &|| fs::write(file("notes.md"), "New.").unwrap()),
@@ -10007,7 +10342,7 @@ mod tests {
         fs::write(folder.join("good.md"), "complete source").unwrap();
         fs::write(folder.join("empty.md"), "").unwrap();
         let (readiness, chunks) =
-            scan_source_scope(&folder, ContextSourceKind::Client, Uuid::nil());
+            scan_source_scope(&folder, ContextSourceKind::Client, Uuid::nil(), &[]);
         assert_eq!(readiness.index_status, IndexStatus::Failed);
         assert!(
             chunks.is_empty(),
@@ -10099,9 +10434,32 @@ mod tests {
     }
 
     #[test]
-    fn missing_update_manifest_means_up_to_date() {
-        let outcome = update_check_outcome(Err(tauri_plugin_updater::Error::ReleaseNotFound));
-        assert!(matches!(outcome, Ok(None)));
+    fn a_server_error_does_not_mean_up_to_date() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/latest.json", server.local_addr().unwrap());
+        let answers = ["503 Service Unavailable", "404 Not Found", "204 No Content"];
+        let worker = std::thread::spawn(move || {
+            for status in answers {
+                let (mut stream, _) = server.accept().unwrap();
+                assert_ne!(stream.read(&mut [0; 4096]).unwrap(), 0);
+                let head = "Content-Length: 0\r\nConnection: close";
+                write!(stream, "HTTP/1.1 {status}\r\n{head}\r\n\r\n").unwrap();
+            }
+        });
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        let updater = serde_json::json!({"endpoints": [endpoint], "pubkey": ""});
+        let plugins = &mut context.config_mut().plugins.0;
+        plugins.insert("updater".into(), updater);
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .build(context)
+            .unwrap();
+        let check = || tauri::async_runtime::block_on(find_update(app.handle()));
+        for error in [check().err().unwrap(), check().err().unwrap()] {
+            assert!(error.starts_with("could not check for updates"), "{error}");
+        }
+        assert!(matches!(check(), Ok(None)), "this server has nothing newer");
+        worker.join().unwrap();
     }
 }
 

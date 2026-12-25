@@ -44,6 +44,9 @@ pub struct AudioFrame {
     pub timestamp_ms: u64,
 }
 
+/// The first entry of both device lists. It stands for no choice, so it is not a device to save.
+pub const SYSTEM_DEFAULT: &str = "System default";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioDevice {
@@ -504,7 +507,7 @@ fn list_devices(input: bool) -> Result<Vec<AudioDevice>, AudioError> {
         })
         .map_or(1, |config| config.channels());
     let mut result = vec![AudioDevice {
-        name: "System default".into(),
+        name: SYSTEM_DEFAULT.into(),
         is_default: true,
         channels: default_channels,
     }];
