@@ -2564,21 +2564,52 @@ async fn refresh_connected_sources(
     .await
 }
 
+/// Fetches the records, up to three at once, and returns the results in the records' order.
+fn fetch_records(
+    records: &[SourceRecord],
+    fetch: impl Fn(&SourceRecord) -> Result<FetchedSource, String> + Sync,
+) -> Vec<Result<FetchedSource, String>> {
+    // Outlook allows four requests at once per mailbox, and a search may be running. The service
+    // allows 30 fetches a minute, which three at once would use up before a longer list ends.
+    let at_once = if records.len() > 30 { 1 } else { 3 };
+    let mut results = records.iter().map(|_| None).collect::<Vec<_>>();
+    let queue = Mutex::new(records.iter().zip(&mut results));
+    // Returns only after every fetch has ended, so the caller's gate covers all of them.
+    std::thread::scope(|scope| {
+        for _ in 0..at_once {
+            scope.spawn(|| loop {
+                let next = queue.lock().expect("fetch queue lock poisoned").next();
+                let Some((record, result)) = next else { break };
+                *result = Some(fetch(record));
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|result| result.expect("every record was fetched"))
+        .collect()
+}
+
 fn refresh_connected_sources_inner(
     state: &AppState,
     client_id: &str,
-    fetch: impl Fn(&SourceRecord) -> Result<FetchedSource, String>,
+    fetch: impl Fn(&SourceRecord) -> Result<FetchedSource, String> + Sync,
 ) -> Result<Vec<SourceRefresh>, String> {
     let mut client = find_client(state, client_id)?;
-    let mut results = Vec::new();
-    for item in &mut client.connected_sources {
-        let request = SourceRecord {
+    let requests = client
+        .connected_sources
+        .iter()
+        .map(|item| SourceRecord {
             provider: item.provider.clone(),
             kind: item.kind.clone(),
             account_id: item.account_id.clone(),
             record_id: item.record_id.clone(),
-        };
-        let outcome = fetch(&request).and_then(|record| {
+        })
+        .collect::<Vec<_>>();
+    let records = fetch_records(&requests, fetch);
+    let mut results = Vec::new();
+    for (item, record) in client.connected_sources.iter_mut().zip(records) {
+        let outcome = record.and_then(|record| {
             let hash = write_source_copy(
                 &client.folder_path,
                 &item.relative_path,
@@ -9352,7 +9383,7 @@ mod tests {
 
         fn refresh(
             &self,
-            fetch: impl Fn(&SourceRecord) -> Result<FetchedSource, String>,
+            fetch: impl Fn(&SourceRecord) -> Result<FetchedSource, String> + Sync,
         ) -> Result<Vec<SourceRefresh>, String> {
             let state = self.app.state::<AppState>();
             refresh_connected_sources_inner(&state, &self.client.id.to_string(), fetch)
@@ -9444,6 +9475,32 @@ mod tests {
         assert_eq!(fs::read_to_string(file(2)).unwrap(), "My edits");
         scanned.assert_rows_match_a_full_scan();
         scanned.remove();
+    }
+
+    #[test]
+    fn a_refresh_fetches_at_most_three_records_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        for (pages, expected) in [(8, 3), (30, 3), (31, 1)] {
+            let scanned = ScannedClient::new();
+            scanned.connect(pages);
+            let (running, most, total) = <(AtomicUsize, AtomicUsize, AtomicUsize)>::default();
+            let started = std::time::Instant::now();
+            let results = scanned.refresh(|_| {
+                total.fetch_add(1, SeqCst);
+                most.fetch_max(running.fetch_add(1, SeqCst) + 1, SeqCst);
+                // Wait for the expected number, and then a little longer for one too many.
+                while most.load(SeqCst) < expected && started.elapsed().as_secs() < 5 {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                running.fetch_sub(1, SeqCst);
+                Err("offline".into())
+            });
+            assert_eq!(results.unwrap().len(), pages);
+            let counts = [most, total, running].map(AtomicUsize::into_inner);
+            assert_eq!(counts, [expected, pages, 0], "{pages} records");
+            scanned.remove();
+        }
     }
 
     #[test]
