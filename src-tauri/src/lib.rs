@@ -141,6 +141,9 @@ struct AppState {
 enum CodexFailure {
     Superseded,
     TimedOut,
+    /// Codex says why a turn ended without an answer. It can take the next one.
+    TurnFailed(String),
+    /// Codex is gone or its messages make no sense, so the next request starts it again.
     Fatal(String),
 }
 
@@ -164,7 +167,7 @@ impl std::fmt::Display for CodexFailure {
         match self {
             Self::Superseded => formatter.write_str("recommendation was superseded"),
             Self::TimedOut => formatter.write_str("Codex app-server timed out"),
-            Self::Fatal(message) => formatter.write_str(message),
+            Self::TurnFailed(message) | Self::Fatal(message) => formatter.write_str(message),
         }
     }
 }
@@ -5818,9 +5821,13 @@ fn get_audio_level(state: State<'_, AppState>) -> Result<f32, String> {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 impl CodexAppServer {
     fn start() -> Result<std::sync::Arc<Self>, String> {
+        // On Windows, `command` also starts the script of an npm installation.
+        Self::start_with(provider_process::command(provider_process::find("codex")?)?)
+    }
+
+    fn start_with(mut command: std::process::Command) -> Result<std::sync::Arc<Self>, String> {
         use std::process::Stdio;
 
-        let mut command = provider_process::command(provider_process::find("codex")?)?;
         let temp_dir =
             std::env::temp_dir().join(format!("savvy-codex-app-server-{}", Uuid::new_v4()));
         fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
@@ -6008,6 +6015,9 @@ impl CodexAppServer {
                     .lock()
                     .map_err(|_| "Codex active-turn lock poisoned")? = None;
                 return serde_json::from_str(&output).map_err(|error| {
+                    if let Some(reason) = turn_failure(&message) {
+                        return CodexFailure::TurnFailed(reason);
+                    }
                     CodexFailure::Fatal(format!(
                         "Codex returned invalid structured output: {error}"
                     ))
@@ -6144,6 +6154,24 @@ impl Drop for CodexAppServer {
         }
         let _ = fs::remove_dir_all(&self.temp_dir);
     }
+}
+
+/// Codex's own reason for ending a turn without an answer, from its `turn/completed`.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn turn_failure(message: &serde_json::Value) -> Option<String> {
+    let turn = message.pointer("/params/turn")?;
+    if !matches!(turn["status"].as_str(), Some("failed" | "interrupted")) {
+        return None;
+    }
+    let reason = turn["error"]["message"]
+        .as_str()
+        .unwrap_or("the answer was interrupted");
+    // For a refused request the reason is the supplier's JSON around the sentence to show.
+    let body = serde_json::from_str::<serde_json::Value>(reason).unwrap_or_default();
+    let sentence = body["detail"]
+        .as_str()
+        .or_else(|| body["error"]["message"].as_str());
+    Some(sentence.unwrap_or(reason).to_owned())
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -10290,6 +10318,82 @@ mod claude_dispatch_tests {
         assert_eq!(fs::read_to_string(&marker).unwrap(), "current request");
         assert!(slot.lock().unwrap().is_none());
         fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod codex_app_server_tests {
+    use super::*;
+    use std::{process::Command, sync::Arc};
+
+    // Answers with the model its thread was started with and the interrupts it has seen. Any
+    // other prompt is the reason it gives for a failed turn.
+    const FAKE_CODEX: &str = r#"
+import json, sys
+models, turns, interrupts = [], 0, 0
+def send(**message): print(json.dumps(message), flush=True)
+def write(text): send(method="item/agentMessage/delta", params={"turnId": turn, "delta": text})
+def end(**outcome): send(method="turn/completed", params={"turn": {"id": turn, **outcome}})
+for line in sys.stdin:
+    call = json.loads(line)
+    method, params = call["method"], call["params"]
+    if method == "thread/start":
+        models.append(params["model"])
+        send(id=call["id"], result={"thread": {"id": str(len(models) - 1)}})
+    elif method == "turn/start":
+        turns += 1
+        turn, prompt = f"turn-{turns}", params["input"][0]["text"]
+        send(id=call["id"], result={"turn": {"id": turn}})
+        if prompt == "answer":
+            write(json.dumps({"model": models[int(params["threadId"])], "interrupts": interrupts}))
+            end(status="completed", error=None)
+        elif prompt == "never finish":
+            write("{")
+        else:
+            end(status="failed", error={"message": prompt})
+    elif method == "turn/interrupt":
+        interrupts += 1
+        for _ in range(20): write("text that was already on its way")
+        send(id=call["id"], result={})
+        end(status="interrupted", error=None)
+    elif "id" in call:
+        send(id=call["id"], result={})
+"#;
+
+    fn fake_codex() -> Result<Arc<CodexAppServer>, String> {
+        let mut command = Command::new("/usr/bin/python3");
+        command.args(["-c", FAKE_CODEX]);
+        CodexAppServer::start_with(command)
+    }
+
+    fn ask(
+        server: &Arc<CodexAppServer>,
+        session_id: Uuid,
+        model: &str,
+        prompt: &str,
+    ) -> Result<serde_json::Value, CodexFailure> {
+        server.generate(session_id, prompt, model, "default", "{}", || true, || {})
+    }
+
+    #[test]
+    fn a_failed_turn_gives_codex_own_reason_and_leaves_codex_running() {
+        let server = fake_codex().unwrap();
+        let session_id = Uuid::new_v4();
+        let limit = "You've hit your usage limit. Try again later.";
+        for (reported, shown) in [
+            (limit, limit),
+            (r#"{"detail":"Unknown model."}"#, "Unknown model."),
+            (
+                r#"{"error":{"type":"bad_request","message":"Too long."}}"#,
+                "Too long.",
+            ),
+        ] {
+            let failure = ask(&server, session_id, "default", reported).unwrap_err();
+            assert_eq!(failure.to_string(), shown);
+            // A fatal failure would drop this Codex and start another one.
+            assert!(!matches!(failure, CodexFailure::Fatal(_)));
+        }
+        ask(&server, session_id, "default", "answer").unwrap();
     }
 }
 
