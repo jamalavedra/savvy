@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chromium, type Browser, type Page } from "playwright";
+import { chromium, type Browser, type Page, type Route } from "playwright";
 import { SMTPServer } from "smtp-server";
 import { createServer } from "node:http";
 import { createServer as portListener } from "node:net";
@@ -24,8 +24,12 @@ test(
       evidence = resolve("../target/check-evidence/team");
     await mkdir(evidence, { recursive: true });
     const messages: { email: string; raw: string }[] = [];
+    let refuseMail = false;
     const smtp = new SMTPServer({
       disabledCommands: ["AUTH", "STARTTLS"],
+      onRcptTo(_address, _session, done) {
+        done(refuseMail ? new Error("Mailbox unavailable") : null);
+      },
       onData(stream, session, done) {
         let raw = "";
         stream.on("data", (chunk) => {
@@ -50,6 +54,10 @@ test(
     let checkout: Record<string, unknown> | null = null,
       subscription: Record<string, unknown> | null = null,
       invoice: Record<string, unknown> | null = null;
+    const failures = new Map([
+      ["GET /v1/prices/price_monthly", 503],
+      ["POST /v1/checkout/sessions", 400],
+    ]);
     const supplier = createServer(async (req, res) => {
       const url = new URL(req.url!, "http://fixture");
       let raw = "";
@@ -127,6 +135,14 @@ test(
         return;
       }
       assert.equal(req.headers["stripe-version"], "2025-06-30.basil");
+      const call = `${req.method} ${url.pathname}`,
+        failure = failures.get(call);
+      if (failure) {
+        failures.delete(call);
+        res.writeHead(failure, { "content-type": "application/json" });
+        res.end('{"error":{"type":"invalid_request_error"}}');
+        return;
+      }
       if (url.pathname === "/v1/prices/price_monthly")
         value = {
           id: "price_monthly",
@@ -171,9 +187,14 @@ test(
         value = checkout;
       } else if (url.pathname === "/v1/checkout/sessions/cs_team")
         value = checkout;
-      else if (url.pathname === "/v1/subscriptions/sub_team")
+      else if (url.pathname === "/v1/subscriptions/sub_team") {
+        const { data } = subscription!.items as { data: object[] };
+        if (req.method === "POST")
+          Object.assign(data[0], {
+            quantity: Number(form.get("items[0][quantity]")),
+          });
         value = subscription;
-      else if (url.pathname === "/v1/invoices/in_team") value = invoice;
+      } else if (url.pathname === "/v1/invoices/in_team") value = invoice;
       else if (url.pathname === "/v1/events")
         value = { data: [], has_more: false };
       else {
@@ -287,6 +308,16 @@ test(
       }
       const ownerContext = await context(),
         owner = await ownerContext.newPage();
+      const alert = (text: string) =>
+        owner.getByRole("alert").filter({ hasText: text }).waitFor();
+      for (const answer of [
+        (route: Route) => route.abort(),
+        (route: Route) => route.fulfill({ status: 502, body: "<!DOCTYPE>" }),
+      ]) {
+        await owner.route("**/v1/org", answer, { times: 1 });
+        await owner.goto(base + "/team");
+        await alert("Could not load your team. Try again.");
+      }
       await owner.goto(base + "/team");
       await owner.getByRole("link", { name: "Sign in", exact: true }).click();
       await login(owner, "owner@example.test");
@@ -303,10 +334,18 @@ test(
           body: `<html><body><h1>Synthetic Stripe Checkout</h1><a href="${stripe}/pay">Pay fixture invoice</a></body></html>`,
         }),
       );
-      await owner.getByLabel("Seats to buy").fill("2");
-      await owner
-        .getByRole("button", { name: "Continue to checkout", exact: true })
-        .click();
+      const buy = async (seats: string) => {
+        await owner.getByLabel("Seats to buy").fill(seats);
+        await owner
+          .getByRole("button", { name: "Continue to checkout", exact: true })
+          .click();
+      };
+      // Neither attempt is pending, so neither may block another quantity or a retry.
+      await buy("3");
+      await alert("billing lookup failed");
+      await buy("2");
+      await alert("billing rejected this attempt; retry the purchase");
+      await buy("2");
       await owner.getByRole("link", { name: "Pay fixture invoice" }).click();
       await owner.getByText(/2 seats paid through/).waitFor();
       async function invite(email: string) {
@@ -348,6 +387,9 @@ test(
         /The owner will assign a seat/,
       );
       await owner.getByRole("button", { name: "Refresh", exact: true }).click();
+      // Seat 2 is ticked for retirement and then assigned, so it must not count.
+      await owner.getByLabel("Seats next period").fill("1");
+      await owner.getByLabel("Seat 2", { exact: true }).check();
       const picker = owner.locator(
         'button[aria-label="Assign member to seat 2"]:enabled',
       );
@@ -365,6 +407,19 @@ test(
       await owner.keyboard.press("Tab");
       await owner.keyboard.press("Enter");
       await owner.getByText("Seat 2 assigned.", { exact: true }).waitFor();
+      assert.equal(
+        await owner
+          .getByLabel("Seat 2 (assigned)", { exact: true })
+          .isChecked(),
+        false,
+      );
+      await owner.getByLabel("Seat 1", { exact: true }).check();
+      await owner
+        .getByRole("button", { name: "Schedule quantity change", exact: true })
+        .click();
+      await owner
+        .getByText("Seat quantity scheduled for the next paid renewal.")
+        .waitFor();
       await member
         .getByRole("button", { name: "Refresh", exact: true })
         .click();
@@ -387,6 +442,29 @@ test(
           });
         }
       await owner.setViewportSize({ width: 1024, height: 850 });
+      refuseMail = true;
+      await owner
+        .getByLabel("Member email", { exact: true })
+        .fill("bounced@example.test");
+      await owner
+        .getByRole("button", { name: "Send invitation", exact: true })
+        .click();
+      const undelivered =
+        "Email delivery failed. Use Resend below to try again.";
+      await alert(undelivered);
+      const resend = owner
+        .locator(".team-item", { hasText: "bounced@example.test" })
+        .getByRole("button", { name: "Resend", exact: true });
+      await owner.getByRole("button", { name: "Refresh", exact: true }).click();
+      await owner.getByRole("alert").waitFor({ state: "detached" });
+      await resend.click();
+      await alert(undelivered);
+      refuseMail = false;
+      await resend.click();
+      await owner
+        .getByRole("status")
+        .filter({ hasText: "Invitation sent. It expires in 7 days." })
+        .waitFor();
       const reloadLink = await invite("reload@example.test"),
         reloadContext = await context(),
         reload = await reloadContext.newPage();
@@ -407,7 +485,9 @@ test(
       await google.goto(googleLink);
       await google.getByRole("link", { name: "Sign in", exact: true }).click();
       await google.route("**/api/auth/sign-in/social", async (route) => {
-        assert.equal(route.request().postDataJSON().callbackURL, "/team/join");
+        const sent = route.request().postDataJSON();
+        assert.equal(sent.callbackURL, "/team/join");
+        assert.equal(sent.errorCallbackURL, "/sign-in?returnTo=%2Fteam%2Fjoin");
         await route.fulfill({
           json: {
             url: "https://fixture-google.test/authorize",

@@ -306,8 +306,8 @@ function invariants(storage: Storage, now: number) {
 
 /**
  * Aggregate soak health with no identities: the alarm's schedule and last run,
- * and the `deploy/savvy-monitor.py` invariants. Failed provider operations
- * include cancellations, so they are reported without failing the check.
+ * and the invariants above. Failed provider operations include cancellations,
+ * so they are reported without failing the check.
  */
 async function status({ storage }: AdminContext) {
   const now = Date.now();

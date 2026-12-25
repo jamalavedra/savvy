@@ -23,6 +23,11 @@ import {
 export const MAX_AUDIO = 32_000;
 // A network stall shorter than the idle timeout can bunch up paced audio.
 export const MAX_QUEUED_AUDIO = Number(AUDIO_IDLE_MS) * 32;
+/** How long a supplier may take to accept a connection. */
+export const HANDSHAKE_MS = 10_000;
+// Audio waits here until the supplier accepts. An app that sends in real time
+// cannot fill it before the handshake times out, so only a flood overflows it.
+const MAX_HELD_AUDIO = HANDSHAKE_MS * 32 + MAX_QUEUED_AUDIO;
 export const MAX_TRANSCRIPT = 1_048_576;
 export const AUDIO_PATH = /^\/v1\/sessions\/([^/]+)\/audio\/([^/]+)$/;
 export const CONNECTING = 0;
@@ -61,6 +66,8 @@ export interface SocketEvents {
 export interface RelaySocket {
   readonly readyState: number;
   readonly bufferedAmount: number | null;
+  /** The HTTP status of a supplier that refused the connection. */
+  refusedStatus?: number;
   listen(events: Partial<SocketEvents>): void;
   send(frame: Frame): Promise<void>;
   close(): Promise<void>;
@@ -81,10 +88,13 @@ export interface AudioTicket {
   language: string;
 }
 
+// Codes Deepgram documents for nova-3 streaming. Anything else becomes "multi",
+// because a refused code ends the meeting without a transcript.
 const LANGUAGES = new Set(
-  "multi en es ca fr de it pt nl da sv no fi pl tr ja ko zh hi id ru uk el cs ro hu bg vi th".split(
-    " ",
-  ),
+  (
+    "multi en es ca fr de it pt nl da sv no fi pl tr ja ko zh hi id ru uk el cs ro hu bg vi th " +
+    "zh-Hans zh-Hant ar he ms ta ur hr lt sk te fa lv bn sr sl kn et mk bs mr be gu tl"
+  ).split(" "),
 );
 const SEND_FAILURES = [
   "socket not open",
@@ -111,6 +121,13 @@ export function upstreamUrl(base: string, language: string) {
     mip_opt_out: "true",
   }).toString();
   return url.toString();
+}
+
+/** What the client is told about a failed upgrade. An unexpected cause is only logged. */
+export function upgradeFailure(error: unknown): ApiError {
+  if (error instanceof ApiError) return error;
+  console.error("audio upgrade failed", error);
+  return new ApiError("internal", "audio upgrade failed");
 }
 
 function reserveConnect(state: ServiceState, accountId: bigint) {
@@ -253,6 +270,7 @@ class Relay {
   supplierFailure = false;
   pumping = false;
   queuedBytes = 0;
+  queueLimit = MAX_HELD_AUDIO;
   outputBytes = 0;
   clientCloseCode: number | null = null;
   supplierCloseCode: number | null = null;
@@ -345,6 +363,7 @@ class Relay {
         outputBytes: this.outputBytes,
         clientCloseCode: this.clientCloseCode,
         supplierCloseCode: this.supplierCloseCode,
+        supplierStatus: upstream?.refusedStatus ?? null,
         clientState: this.client.readyState,
         upstreamState: upstream?.readyState ?? null,
         upstreamBufferedBytes: upstream?.bufferedAmount ?? null,
@@ -579,10 +598,7 @@ class Relay {
       this.droppedBytes += chunk.length;
       return;
     }
-    if (
-      this.queuedBytes + chunk.length >
-      (this.upstreamOpened ? MAX_QUEUED_AUDIO : MAX_AUDIO)
-    ) {
+    if (this.queuedBytes + chunk.length > this.queueLimit) {
       void this.finish("invalid_or_overflowing_audio");
       return;
     }
@@ -666,6 +682,10 @@ class Relay {
     const duration = num(value.duration);
     if (start !== null && duration !== null)
       this.upstream?.processed(Math.round((start + duration) * 32_000));
+    // With Auto Detect, the app learns from these what was spoken.
+    const languages = Array.isArray(alternative?.languages)
+      ? alternative.languages.filter((v: unknown) => typeof v === "string")
+      : [];
     const filtered = JSON.stringify({
       type: "Results",
       start,
@@ -680,6 +700,7 @@ class Relay {
                 ? alternative.transcript
                 : null,
             confidence: num(alternative?.confidence),
+            languages,
           },
         ],
       },
@@ -728,6 +749,9 @@ class Relay {
       upstream.listen({
         open: () => {
           this.upstreamOpened = true;
+          // Held audio goes out late, at the pace new audio comes in, so it
+          // stays queued. A stall needs its room on top of that.
+          this.queueLimit = this.queuedBytes + MAX_QUEUED_AUDIO;
           resolve();
         },
         error: () => {

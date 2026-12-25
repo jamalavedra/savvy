@@ -6,15 +6,25 @@ use std::{
     fs::{self, File},
     io::Write,
     path::Path,
+    time::{Duration, Instant},
 };
 use zip::write::SimpleFileOptions;
 
+/// The reader plays a document that takes too much memory when its file has this name.
+const GREEDY: &str = "greedy.pdf";
+
 fn main() {
+    if std::env::args().any(|argument| argument.ends_with(GREEDY)) {
+        let memory = std::hint::black_box(vec![1_u8; 600 * 1024 * 1024]);
+        std::thread::sleep(Duration::from_secs(60));
+        drop(memory);
+    }
     if let Some(code) = extraction_worker() {
         std::process::exit(code);
     }
     the_reader_says_why_it_refused_a_document();
     an_output_over_the_limit_is_too_large_and_not_a_changed_file();
+    a_reader_that_takes_too_much_memory_is_stopped();
 }
 
 /// A page without text, as a scanner saves it.
@@ -89,4 +99,17 @@ fn an_output_over_the_limit_is_too_large_and_not_a_changed_file() {
         message.starts_with("long.epub is too large or complex to read"),
         "{message}"
     );
+}
+
+fn a_reader_that_takes_too_much_memory_is_stopped() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(GREEDY);
+    fs::write(&path, "").unwrap();
+    let start = Instant::now();
+    let error = extract_document(&path, document_kind(&path).unwrap()).unwrap_err();
+    let message = error.explain(Path::new(GREEDY));
+    assert!(message.contains("is too large or complex"), "{message}");
+    // Without a limit on its memory, only the 15 seconds that a document may take stop the reader.
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
 }

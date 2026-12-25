@@ -1,7 +1,15 @@
 import * as api from "./lib/api";
 import userEvent from "@testing-library/user-event";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import ManagedAccount from "./ManagedAccount";
 import Onboarding from "./Onboarding";
 import {
@@ -108,6 +116,48 @@ describe("managed account fixtures", () => {
     }
   });
 
+  const offline =
+    "Savvy is offline. Reconnect to refresh your balance and use managed assistance.";
+  it.each([
+    ["could not reach the Savvy service: error sending request", offline],
+    ["could not reach the sign-in service: error sending request", offline],
+    // The first request after a start asks the sign-in service for its addresses.
+    ["sign-in service unavailable", offline],
+    [
+      "could not read the Savvy account credential: User canceled the operation.",
+      "Could not refresh your account: could not read the Savvy account credential: User canceled the operation.",
+    ],
+    [
+      "internal: the service hit an internal error",
+      "Could not refresh your account: the service hit an internal error",
+    ],
+  ])(
+    "tells being offline from other refresh failures (%s)",
+    async (reason, text) => {
+      const read = vi.spyOn(api, "managedAccount").mockRejectedValue(reason);
+      try {
+        render(<ManagedAccount />);
+        expect((await screen.findByRole("alert")).textContent).toBe(text);
+      } finally {
+        read.mockRestore();
+      }
+    },
+  );
+
+  it("does not call a Windows computer a Mac", async () => {
+    document.documentElement.dataset.platform = "windows";
+    onTestFinished(() => {
+      delete document.documentElement.dataset.platform;
+    });
+    setManagedDemoScenario("active");
+    render(<ManagedAccount />);
+    await screen.findByText(/Documents and history stay on this PC\./);
+    await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(screen.getByRole("dialog")).toHaveTextContent(
+      "Local history stays on this PC.",
+    );
+  });
+
   it("lets an account without allowance view prices before starting checkout", async () => {
     const read = vi.spyOn(api, "managedAccount").mockResolvedValue({
       nowMs: 1,
@@ -150,6 +200,36 @@ describe("managed account fixtures", () => {
       );
     } finally {
       read.mockRestore();
+      billing.mockRestore();
+    }
+  });
+
+  it("shows a failure once, next to the action that failed", async () => {
+    const user = userEvent.setup();
+    await managedSignInFinish(await managedSignInBegin());
+    const billing = vi
+      .spyOn(api, "managedBilling")
+      .mockRejectedValue(new Error("checkout failed"));
+    try {
+      render(<ManagedAccount />);
+      await user.click(
+        await screen.findByRole("button", { name: "View plans and pricing" }),
+      );
+      await user.click(
+        screen.getByRole("button", { name: "Continue to checkout" }),
+      );
+      const pricing = screen.getByRole("region", { name: "Plans and pricing" });
+      const failure = await within(pricing).findByRole("alert");
+      expect(failure).toHaveTextContent("checkout failed");
+      expect(screen.getAllByRole("alert")).toEqual([failure]);
+
+      await user.click(screen.getByRole("button", { name: "Sign out" }));
+      const dialog = within(screen.getByRole("dialog"));
+      await user.click(dialog.getByRole("button", { name: "Manage billing" }));
+      expect(screen.getAllByRole("alert")).toEqual([
+        await dialog.findByRole("alert"),
+      ]);
+    } finally {
       billing.mockRestore();
     }
   });
@@ -348,7 +428,7 @@ describe("managed account fixtures", () => {
         await screen.findByText(/Payment overdue/);
       else {
         await screen.findByText(/Renewal canceled/);
-        expect(screen.queryByText(/Renews/)).not.toBeInTheDocument();
+        expect(screen.queryByText(/plan renews/)).not.toBeInTheDocument();
       }
       expect(
         screen.getByRole("button", { name: "Refresh account" }),
