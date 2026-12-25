@@ -11,10 +11,12 @@ savvy-domain = { path = "../domain" }
 flume.workspace = true
 log = "0.4.25"
 futures-util.workspace = true
+hyper-util = { version = "0.1.20", features = ["client-legacy", "tokio"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
+tower-service = "0.3.3"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt"] }

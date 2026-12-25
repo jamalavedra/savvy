@@ -36,19 +36,58 @@ pub enum DossierError {
     TooLarge(PathBuf),
 }
 
+impl DossierError {
+    /// Says in the user's words why `root` could not be scanned. A file is named by its path
+    /// inside the folder, so the message never shows where the folder is.
+    pub fn explain(&self, root: &Path) -> String {
+        let unavailable = || "The folder is missing or cannot be opened.".to_owned();
+        let (path, reason) = match self {
+            Self::Limit => {
+                return format!(
+                    "The folder is too large or takes too long to read. \
+                     Savvy reads up to {MAX_DOCUMENTS} documents and {} MB.",
+                    MAX_SCAN_BYTES / 1024 / 1024
+                )
+            }
+            Self::FolderUnavailable(_) => return unavailable(),
+            Self::Read { path, .. } => (path, "could not be opened.".to_owned()),
+            Self::TooLarge(path) => (
+                path,
+                format!("is larger than {} MB.", MAX_FILE_BYTES / 1024 / 1024),
+            ),
+        };
+        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.into());
+        let inside = path.strip_prefix(canonical_root).unwrap_or(path);
+        // The folder itself could not be listed.
+        if inside.is_absolute() || inside.as_os_str().is_empty() {
+            return unavailable();
+        }
+        format!("{} {reason}", inside.display())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanReport {
     pub documents: Vec<SourceDocument>,
+    /// Documents that `skip` left out. They exist, but were never opened.
+    pub skipped: Vec<PathBuf>,
     pub ignored: Vec<PathBuf>,
 }
 
-pub fn scan_folder(client_id: EntityId, root: &Path) -> Result<ScanReport, DossierError> {
+/// Lists and hashes the documents in `root`. One that `skip` leaves out is only listed, so it
+/// cannot fail the scan and does not count towards the limits on documents and bytes.
+pub fn scan_folder(
+    client_id: EntityId,
+    root: &Path,
+    skip: impl Fn(&Path) -> bool,
+) -> Result<ScanReport, DossierError> {
     let canonical_root = root
         .canonicalize()
         .map_err(|_| DossierError::FolderUnavailable(root.to_path_buf()))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut remaining = MAX_SCAN_BYTES;
     let mut documents = Vec::new();
+    let mut skipped = Vec::new();
     let mut ignored = Vec::new();
 
     for (index, entry) in WalkDir::new(&canonical_root)
@@ -81,6 +120,10 @@ pub fn scan_folder(client_id: EntityId, root: &Path) -> Result<ScanReport, Dossi
             ignored.push(relative_path);
             continue;
         };
+        if skip(&relative_path) {
+            skipped.push(relative_path);
+            continue;
+        }
         let metadata = entry.metadata().map_err(|error| DossierError::Read {
             path: entry.path().to_path_buf(),
             source: io::Error::other(error),
@@ -106,7 +149,11 @@ pub fn scan_folder(client_id: EntityId, root: &Path) -> Result<ScanReport, Dossi
         });
     }
     documents.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    Ok(ScanReport { documents, ignored })
+    Ok(ScanReport {
+        documents,
+        skipped,
+        ignored,
+    })
 }
 
 fn is_visible_entry(entry: &DirEntry) -> bool {
@@ -114,7 +161,8 @@ fn is_visible_entry(entry: &DirEntry) -> bool {
         return true;
     }
     let name = entry.file_name().as_encoded_bytes();
-    !name.starts_with(b".") && name != b"node_modules"
+    // Office keeps a "~$" lock file beside a document while it is open.
+    !name.starts_with(b".") && !name.starts_with(b"~$") && name != b"node_modules"
 }
 
 /// Document IDs and persisted paths are UTF-8, so non-UTF-8 names are ignored, not mangled.
@@ -373,8 +421,9 @@ mod tests {
         fs::write(root.path().join("brief.md"), "margin and timeline").expect("write markdown");
         fs::write(root.path().join("ignore.exe"), "no").expect("write ignored");
         fs::write(root.path().join(".secret.txt"), "no").expect("write hidden");
+        fs::write(root.path().join("~$brief.docx"), "no").expect("write lock file");
 
-        let report = scan_folder(Uuid::new_v4(), root.path()).expect("scan dossier");
+        let report = scan_folder(Uuid::new_v4(), root.path(), |_| false).expect("scan dossier");
         assert_eq!(report.documents.len(), 1);
         assert_eq!(report.documents[0].relative_path, PathBuf::from("brief.md"));
         assert_eq!(report.ignored, vec![PathBuf::from("ignore.exe")]);
@@ -385,8 +434,12 @@ mod tests {
     fn non_utf8_paths_are_ignored_instead_of_lossily_identified() {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
         assert!(safe_relative_path(Path::new("notes/brief.md")));
-        assert!(!safe_relative_path(Path::new(OsStr::from_bytes(b"a\xff.md"))));
-        assert!(!safe_relative_path(Path::new(OsStr::from_bytes(b".p\xff/notes.md"))));
+        assert!(!safe_relative_path(Path::new(OsStr::from_bytes(
+            b"a\xff.md"
+        ))));
+        assert!(!safe_relative_path(Path::new(OsStr::from_bytes(
+            b".p\xff/notes.md"
+        ))));
     }
 
     #[test]
@@ -396,7 +449,7 @@ mod tests {
             fs::write(root.path().join(format!("{index}.txt")), "text").unwrap();
         }
         assert!(matches!(
-            scan_folder(Uuid::nil(), root.path()),
+            scan_folder(Uuid::nil(), root.path(), |_| false),
             Err(DossierError::Limit)
         ));
         let nested = tempfile::tempdir().unwrap();
@@ -406,9 +459,39 @@ mod tests {
         }
         fs::create_dir_all(&path).unwrap();
         assert!(matches!(
-            scan_folder(Uuid::nil(), nested.path()),
+            scan_folder(Uuid::nil(), nested.path(), |_| false),
             Err(DossierError::Limit)
         ));
+    }
+
+    #[test]
+    fn an_oversized_file_is_named_by_its_path_inside_the_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let file = Path::new("Decks").join("recording.pdf");
+        fs::create_dir(root.path().join("Decks")).unwrap();
+        let oversized = File::create(root.path().join(&file)).unwrap();
+        oversized.set_len(MAX_FILE_BYTES + 1).unwrap();
+        let error = scan_folder(Uuid::nil(), root.path(), |_| false).unwrap_err();
+        assert_eq!(
+            error.explain(root.path()),
+            format!("{} is larger than 100 MB.", file.display())
+        );
+    }
+
+    #[test]
+    fn a_skipped_document_is_listed_but_neither_opened_nor_counted() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..MAX_DOCUMENTS {
+            fs::write(root.path().join(format!("{index}.txt")), "text").unwrap();
+        }
+        // Too large, and one document too many.
+        let recording = Path::new("recording.pdf");
+        let oversized = File::create(root.path().join(recording)).unwrap();
+        oversized.set_len(MAX_FILE_BYTES + 1).unwrap();
+        let report = scan_folder(Uuid::nil(), root.path(), |path| path == recording).unwrap();
+        assert_eq!(report.documents.len(), MAX_DOCUMENTS);
+        assert_eq!(report.skipped, [recording]);
+        assert!(report.ignored.is_empty());
     }
 
     #[test]
@@ -430,8 +513,8 @@ mod tests {
         let root = tempfile::tempdir().expect("temp directory");
         fs::write(root.path().join("notes.md"), "same source").expect("write markdown");
         let scope = Uuid::new_v4();
-        let first = scan_folder(scope, root.path()).expect("first scan");
-        let second = scan_folder(scope, root.path()).expect("second scan");
+        let first = scan_folder(scope, root.path(), |_| false).expect("first scan");
+        let second = scan_folder(scope, root.path(), |_| false).expect("second scan");
         assert_eq!(first.documents[0].id, second.documents[0].id);
 
         let locator = SourceLocator::document("notes");
@@ -452,7 +535,7 @@ mod security_tests {
         std::fs::create_dir(&blocked).unwrap();
         std::fs::write(root.path().join("good.md"), "complete").unwrap();
         std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o0)).unwrap();
-        let result = scan_folder(Uuid::nil(), root.path());
+        let result = scan_folder(Uuid::nil(), root.path(), |_| false);
         std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();
         // Root can bypass permission bits; ordinary desktop users cannot.
         if unsafe { libc::geteuid() } != 0 {
@@ -461,11 +544,34 @@ mod security_tests {
     }
 
     #[test]
+    fn a_locked_file_is_named_without_showing_where_the_folder_is() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        // Root can bypass permission bits; ordinary desktop users cannot.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        for (locked, expected) in [
+            ("Notes/plan.md", "Notes/plan.md could not be opened."),
+            ("Notes", "Notes could not be opened."),
+            ("", "The folder is missing or cannot be opened."),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            fs::create_dir(root.path().join("Notes")).unwrap();
+            fs::write(root.path().join("Notes/plan.md"), "text").unwrap();
+            let locked = root.path().join(locked);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o0)).unwrap();
+            let error = scan_folder(Uuid::nil(), root.path(), |_| false).unwrap_err();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(error.explain(root.path()), expected);
+        }
+    }
+
+    #[test]
     fn rejects_symlinks_and_document_replacement() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("notes.md");
         std::fs::write(&path, "original").unwrap();
-        let scanned = scan_folder(Uuid::nil(), root.path()).unwrap();
+        let scanned = scan_folder(Uuid::nil(), root.path(), |_| false).unwrap();
         std::fs::write(&path, "replacement").unwrap();
         assert!(extract_verified(
             &path,

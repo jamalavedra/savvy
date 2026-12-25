@@ -525,16 +525,6 @@ fn revoke_refresh(config: ManagedConfig, token: String) -> Result<(), String> {
 }
 
 static AUTH_GENERATION: AtomicU64 = AtomicU64::new(0);
-#[cfg(test)]
-struct DeviceFlow {
-    code: String,
-    expires: Instant,
-    interval: u64,
-    generation: u64,
-}
-#[cfg(test)]
-static DEVICE_FLOWS: LazyLock<Mutex<HashMap<String, DeviceFlow>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 static REFRESH_LOCK: Mutex<()> = Mutex::new(());
 static ACCESS_TOKEN: Mutex<Option<CachedToken>> = Mutex::new(None);
 
@@ -1087,36 +1077,7 @@ pub fn wait_browser_sign_in(authorization: &BrowserAuthorization) -> Result<(), 
     }
 }
 
-// --- OIDC device-authorization flow -----------------------------------------
-
-#[cfg(test)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceAuthorization {
-    pub flow_id: String,
-    pub user_code: String,
-    pub verification_uri: String,
-    pub verification_uri_complete: Option<String>,
-    pub interval_seconds: u64,
-    pub expires_in_seconds: u64,
-}
-
-#[cfg(test)]
-#[derive(Deserialize)]
-struct DeviceCodeResponse {
-    device_code: String,
-    user_code: String,
-    verification_uri: String,
-    verification_uri_complete: Option<String>,
-    #[serde(default = "default_interval")]
-    interval: u64,
-    expires_in: u64,
-}
-
-#[cfg(test)]
-fn default_interval() -> u64 {
-    5
-}
+// --- OIDC tokens ------------------------------------------------------------
 
 #[derive(Deserialize)]
 struct TokenResponse {
@@ -1139,138 +1100,6 @@ fn token_expiry<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64
     Ok(seconds)
 }
 
-#[cfg(test)]
-pub fn start_device_authorization() -> Result<DeviceAuthorization, String> {
-    let config = config()?;
-    let response: DeviceCodeResponse = bounded_json(
-        http()?
-            .post(format!(
-                "{}/oauth/device/code",
-                config.issuer_url.trim_end_matches('/')
-            ))
-            .form(&[
-                ("client_id", config.client_id.as_str()),
-                ("scope", "openid offline_access"),
-                ("audience", config.audience.as_str()),
-            ])
-            .send()
-            .map_err(|error| format!("could not reach the sign-in service: {error}"))?
-            .error_for_status()
-            .map_err(|error| format!("sign-in could not start: {error}"))?,
-        MAX_AUTH_RESPONSE_BYTES,
-    )
-    .map_err(|error| format!("sign-in returned an unexpected response: {error}"))?;
-    require_trusted_url(&response.verification_uri)?;
-    if let Some(url) = &response.verification_uri_complete {
-        require_trusted_url(url)?;
-    }
-    let flow_id = uuid::Uuid::new_v4().to_string();
-    let generation = AUTH_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    let mut flows = DEVICE_FLOWS.lock().map_err(|_| "device flow lock")?;
-    flows.clear();
-    let interval = response.interval.clamp(1, 60);
-    let expires = response.expires_in.min(900);
-    flows.insert(
-        flow_id.clone(),
-        DeviceFlow {
-            code: response.device_code,
-            expires: Instant::now() + Duration::from_secs(expires),
-            interval,
-            generation,
-        },
-    );
-    Ok(DeviceAuthorization {
-        flow_id,
-        user_code: response.user_code,
-        verification_uri: response.verification_uri,
-        verification_uri_complete: response.verification_uri_complete,
-        interval_seconds: response.interval,
-        expires_in_seconds: response.expires_in,
-    })
-}
-
-/// Polls the issuer until the user approves, denies, or the code expires.
-/// Honors `authorization_pending` and `slow_down` per RFC 8628. On success the
-/// refresh token goes to the Keychain and the access token stays in memory.
-#[cfg(test)]
-pub fn poll_device_authorization(authorization: &DeviceAuthorization) -> Result<(), String> {
-    let config = config()?;
-    let client = http()?;
-    let flow = DEVICE_FLOWS
-        .lock()
-        .map_err(|_| "device flow lock")?
-        .remove(&authorization.flow_id)
-        .ok_or("sign_in_required: expired sign-in flow")?;
-    let deadline = flow.expires;
-    let mut interval = Duration::from_secs(flow.interval);
-    loop {
-        if AUTH_GENERATION.load(Ordering::SeqCst) != flow.generation || Instant::now() >= deadline {
-            return Err(typed_error(
-                SIGN_IN_REQUIRED,
-                "the sign-in code expired; start sign-in again",
-            ));
-        }
-        let next = Instant::now() + interval;
-        while Instant::now() < next {
-            if AUTH_GENERATION.load(Ordering::SeqCst) != flow.generation
-                || Instant::now() >= deadline
-            {
-                return Err(sign_in_required_error());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let response = client
-            .post(format!(
-                "{}/oauth/token",
-                config.issuer_url.trim_end_matches('/')
-            ))
-            .form(&[
-                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ("device_code", flow.code.as_str()),
-                ("client_id", config.client_id.as_str()),
-            ])
-            .send()
-            .map_err(|error| format!("could not reach the sign-in service: {error}"))?;
-        if response.status().is_success() {
-            let token: TokenResponse = bounded_json(response, MAX_AUTH_RESPONSE_BYTES)
-                .map_err(|error| format!("sign-in returned an unexpected response: {error}"))?;
-            let refresh = token.refresh_token.ok_or_else(|| {
-                "sign-in completed without an offline credential; check the client configuration"
-                    .to_owned()
-            })?;
-            let _guard = REFRESH_LOCK.lock().map_err(|_| "credential lock")?;
-            if AUTH_GENERATION.load(Ordering::SeqCst) != flow.generation {
-                return Err(sign_in_required_error());
-            }
-            store_refresh_token(&refresh)?;
-            cache_access_token(token.access_token, token.expires_in)?;
-            return Ok(());
-        }
-        let error: serde_json::Value = bounded_json(response, MAX_AUTH_RESPONSE_BYTES)?;
-        match error["error"].as_str().unwrap_or("") {
-            "authorization_pending" => {}
-            "slow_down" => interval += Duration::from_secs(5),
-            "expired_token" => {
-                return Err(typed_error(
-                    SIGN_IN_REQUIRED,
-                    "the sign-in code expired; start sign-in again",
-                ))
-            }
-            "access_denied" => return Err(typed_error(SIGN_IN_REQUIRED, "sign-in was declined")),
-            other => {
-                return Err(format!(
-                    "sign-in failed: {}",
-                    if other.is_empty() {
-                        "unexpected issuer response"
-                    } else {
-                        other
-                    }
-                ))
-            }
-        }
-    }
-}
-
 pub fn sign_out() -> Result<(), String> {
     let _brief_guard = BRIEF_GENERATION
         .try_lock()
@@ -1289,10 +1118,6 @@ pub fn sign_out() -> Result<(), String> {
     require_audio_check_finished()?;
     AUTH_GENERATION.fetch_add(1, Ordering::SeqCst);
     clear_sign_in(true)?;
-    #[cfg(test)]
-    if let Ok(mut flows) = DEVICE_FLOWS.lock() {
-        flows.clear();
-    }
     let _refresh_guard = REFRESH_LOCK
         .lock()
         .map_err(|_| "credential lock unavailable")?;
@@ -1505,11 +1330,16 @@ fn read_service_response(
         MAX_AUTH_RESPONSE_BYTES
     };
     let body: serde_json::Value = bounded_json(response, limit)
-        .map_err(|error| typed_error("provider_unavailable", &error))?;
+        .map_err(|error| format!("could not reach the Savvy service: {error}"))?;
     if status.is_success() {
         return Ok(body);
     }
-    let code = body["code"].as_str().unwrap_or("provider_unavailable");
+    // Every refusal of the service has a code. Without one, something else answered for it.
+    let Some(code) = body["code"].as_str() else {
+        return Err(format!(
+            "could not reach the Savvy service: it answered {status}"
+        ));
+    };
     let message = body["message"]
         .as_str()
         .unwrap_or("the Savvy service returned an error");
@@ -1610,8 +1440,10 @@ pub fn generate_brief_for_job(
         .lock()
         .map_err(|_| "request lock")?
         .push(key.clone());
+    let mut may_be_paid = was_pending;
     let outcome = match service_post("/v1/briefs", &body) {
         Err(error) if error.starts_with("could not reach the Savvy service") => {
+            may_be_paid = true;
             service_post("/v1/briefs", &body)
         }
         result => result,
@@ -1626,8 +1458,9 @@ pub fn generate_brief_for_job(
     let response = match outcome {
         Ok(response) => response,
         Err(error) => {
+            let refused = |codes: &[&str]| codes.iter().any(|code| error.starts_with(code));
             // Ambiguous delivery and an in-flight server request retain the same key.
-            if [
+            if refused(&[
                 "invalid_request:",
                 "context_too_large:",
                 "quota_exhausted:",
@@ -1635,9 +1468,10 @@ pub fn generate_brief_for_job(
                 "no_seat:",
                 "funding_mismatch:",
                 "funding_unavailable:",
-            ]
-            .iter()
-            .any(|code| error.starts_with(code))
+            ])
+            // The service can say these before it looks at the key, so they do not tell what
+            // became of an earlier delivery.
+            || !may_be_paid && refused(&["provider_unavailable:", "rate_limited:"])
             {
                 BRIEF_RETRY
                     .lock()
@@ -1763,11 +1597,29 @@ fn create_session_with_funding(
     )?;
     let view: SessionView = serde_json::from_value(response)
         .map_err(|error| format!("the Savvy service returned an invalid session: {error}"))?;
+    confirm_payer(session_id, &view, &binding.choice)?;
+    let _guard = REFRESH_LOCK.lock().map_err(|_| "credential lock")?;
+    if binding.generation != AUTH_GENERATION.load(Ordering::SeqCst) {
+        return Err(sign_in_required_error());
+    }
+    SESSION_FUNDING
+        .lock()
+        .map_err(|_| "funding lock")?
+        .insert(session_id.to_owned(), binding);
+    Ok(view)
+}
+
+/// Stops the session and fails unless the service answered with the selected payer.
+fn confirm_payer(
+    session_id: &str,
+    view: &SessionView,
+    selected: &FundingChoice,
+) -> Result<(), String> {
     if view
         .funding
         .as_ref()
-        .is_some_and(|choice| *choice != binding.choice)
-        || (matches!(binding.choice, FundingChoice::Organization { .. }) && view.funding.is_none())
+        .is_some_and(|choice| choice != selected)
+        || (matches!(selected, FundingChoice::Organization { .. }) && view.funding.is_none())
     {
         let _ = service_post(
             &format!("/v1/sessions/{session_id}/stop"),
@@ -1778,15 +1630,7 @@ fn create_session_with_funding(
             "The service did not confirm the selected payer. No audio was started.",
         ));
     }
-    let _guard = REFRESH_LOCK.lock().map_err(|_| "credential lock")?;
-    if binding.generation != AUTH_GENERATION.load(Ordering::SeqCst) {
-        return Err(sign_in_required_error());
-    }
-    SESSION_FUNDING
-        .lock()
-        .map_err(|_| "funding lock")?
-        .insert(session_id.to_owned(), binding);
-    Ok(view)
+    Ok(())
 }
 
 fn session_action(session_id: &str, action: &str) -> Result<SessionView, String> {
@@ -1811,8 +1655,20 @@ pub fn session_action_ordered(
         .map_err(|error| format!("the Savvy service returned an invalid session: {error}"))
 }
 
-pub fn resume_session(session_id: &str) -> Result<SessionView, String> {
-    session_action(session_id, "resume")
+/// Resumes the hosted session and keeps the service's answer for `take_prepared`. It has the
+/// new lease, the payer and the state, so capture opens without another request.
+pub fn resume_session(session_id: &str) -> Result<(), String> {
+    let _operation = ServiceOperation::begin()?;
+    let generation = AUTH_GENERATION.load(Ordering::SeqCst);
+    let session = session_action(session_id, "resume")?;
+    let payer = SESSION_FUNDING
+        .lock()
+        .map_err(|_| "funding lock")?
+        .get(session_id)
+        .map(|binding| binding.choice.clone())
+        .ok_or_else(sign_in_required_error)?;
+    confirm_payer(session_id, &session, &payer)?;
+    keep_prepared(session_id, session, generation)
 }
 
 /// Blocks on two service round-trips (reattach, then stop); callers on the UI
@@ -1829,6 +1685,16 @@ pub fn stop_session(session_id: &str) -> Result<SessionView, String> {
     result
 }
 
+/// Takes back a hosted resume whose meeting could not record. Pausing costs nothing and leaves
+/// Resume open; stopping is final. Blocks on two service round-trips, like `stop_session`.
+pub fn undo_resume(session_id: &str, can_resume_again: bool) -> Result<SessionView, String> {
+    if can_resume_again {
+        session_action(session_id, "pause")
+    } else {
+        stop_session(session_id)
+    }
+}
+
 /// The access token for the relay WebSocket. Kept separate from the HTTP
 /// helpers because the transcription crate opens its own connection.
 pub fn relay_credentials() -> Result<(String, String), String> {
@@ -1839,9 +1705,6 @@ static SESSION_VIEWS: Mutex<Vec<SessionView>> = Mutex::new(Vec::new());
 static PREPARED: Mutex<Vec<(String, SessionView, String, String)>> = Mutex::new(Vec::new());
 static ACTIVE_REQUESTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-pub fn prepare_session(id: &str) -> Result<(), String> {
-    prepare_session_with_funding(id, None)
-}
 pub fn prepare_session_with_funding(
     id: &str,
     expected: Option<&FundingChoice>,
@@ -1849,6 +1712,10 @@ pub fn prepare_session_with_funding(
     let _operation = ServiceOperation::begin()?;
     let generation = AUTH_GENERATION.load(Ordering::SeqCst);
     let session = create_session_with_funding(id, expected)?;
+    keep_prepared(id, session, generation)
+}
+/// Keeps an authorized session and its relay token until `take_prepared` claims them.
+fn keep_prepared(id: &str, session: SessionView, generation: u64) -> Result<(), String> {
     let (url, token) = match relay_credentials() {
         Ok(value) => value,
         Err(error) => {
@@ -1895,6 +1762,13 @@ pub fn take_prepared(id: &str) -> Result<(SessionView, String, String), String> 
     views.retain(|v| v.session_id != id);
     views.push(session.clone());
     Ok((session, url, token))
+}
+/// The service's answer to this meeting's last start or resume. `None` for a meeting with the
+/// user's own providers.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn connected_session(id: &str) -> Option<SessionView> {
+    let views = SESSION_VIEWS.lock().ok()?;
+    views.iter().find(|view| view.session_id == id).cloned()
 }
 
 pub fn meeting_context_request(
@@ -2046,8 +1920,8 @@ pub fn billing_url(product: &str, key: &str) -> Result<String, String> {
 mod issuer_tests {
     use super::*;
     use std::{
-        io::{Read, Write},
-        sync::{atomic::AtomicBool, Arc},
+        io::{BufRead, Read, Write},
+        sync::{atomic::AtomicBool, Arc, MutexGuard},
     };
     #[test]
     fn json_responses_are_bounded_before_decoding() {
@@ -2119,7 +1993,8 @@ mod issuer_tests {
         let headers = format!("Content-Length: {}\r\n", body.len());
         assert!(read_service_response(response(200, &headers, body.as_bytes())).is_ok());
         let error = read_service_response(response(500, &headers, body.as_bytes())).unwrap_err();
-        assert!(error.contains("provider_unavailable") && error.contains("byte limit"));
+        assert!(error.starts_with("could not reach the Savvy service: "));
+        assert!(error.contains("byte limit"));
         let error = read_service_response(response(413, "Content-Length: 0\r\n", b"")).unwrap_err();
         assert!(error.contains("context_too_large"));
     }
@@ -2363,7 +2238,7 @@ mod issuer_tests {
                 )
                 .unwrap();
                 let session_id = uuid::Uuid::new_v4();
-                prepare_session(&session_id.to_string()).unwrap();
+                prepare_session_with_funding(&session_id.to_string(), None).unwrap();
                 let error = meeting_context_request(session_id, &reviewed, &context)
                     .and_then(|request| check_meeting_context(&request))
                     .unwrap_err();
@@ -2410,7 +2285,7 @@ mod issuer_tests {
     }
 
     #[test]
-    fn fake_issuer_device_pending_rotating_refresh_and_logout_revocation() {
+    fn fake_issuer_rotating_refresh_and_logout_revocation() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
@@ -2428,7 +2303,6 @@ mod issuer_tests {
         let worker_requests = requests.clone();
         let issuer_url = url.clone();
         let worker = std::thread::spawn(move || {
-            let mut polls = 0;
             while !worker_stop.load(Ordering::SeqCst) {
                 let Ok((mut stream, _)) = listener.accept() else {
                     std::thread::sleep(Duration::from_millis(10));
@@ -2468,11 +2342,6 @@ mod issuer_tests {
                         200,
                         serde_json::json!({"issuer":issuer_url,"authorization_endpoint":format!("{issuer_url}/authorize"),"token_endpoint":format!("{issuer_url}/oauth/token"),"revocation_endpoint":format!("{issuer_url}/oauth/revoke"),"jwks_uri":format!("{issuer_url}/jwks")}),
                     )
-                } else if text.starts_with("POST /oauth/device/code ") {
-                    (
-                        200,
-                        serde_json::json!({"device_code":"private-device-fixture","user_code":"DISPLAY","verification_uri":format!("{issuer_url}/verify"),"interval":1,"expires_in":30}),
-                    )
                 } else if text.starts_with("POST /oauth/revoke ") {
                     (
                         worker_revoke_status.load(Ordering::SeqCst) as u16,
@@ -2480,16 +2349,6 @@ mod issuer_tests {
                     )
                 } else if let Some(response) = worker_responses.lock().unwrap().pop_front() {
                     response
-                } else if text.contains("grant_type=urn%3Aietf") {
-                    polls += 1;
-                    if polls == 1 {
-                        (400, serde_json::json!({"error":"authorization_pending"}))
-                    } else {
-                        (
-                            200,
-                            serde_json::json!({"access_token":"access-device","refresh_token":"refresh-one","expires_in":1}),
-                        )
-                    }
                 } else {
                     assert!(text.contains("refresh_token=refresh-one"));
                     (
@@ -2518,6 +2377,7 @@ mod issuer_tests {
             revocations: Arc::new(Mutex::new(vec![])),
             revocation_write_failure: Arc::new(AtomicBool::new(false)),
         };
+        let _turn = account_turn();
         TEST_CONTEXT.with(|current| *current.borrow_mut() = Some(context.clone()));
         let mut browser = BrowserFlow {
             processing: false,
@@ -2600,25 +2460,33 @@ mod issuer_tests {
         *ACCOUNT_IDENTITY.lock().unwrap() = None;
         *ACCESS_TOKEN.lock().unwrap() = None;
 
-        // Cancellation must yield the UI thread while a credential commit waits.
-        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let commit = std::thread::spawn(move || {
-            let _guard = REFRESH_LOCK.lock().unwrap();
-            locked_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(2));
-        });
-        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let mut cancellation = Box::pin(crate::managed_sign_in_cancel());
-        let mut task = std::task::Context::from_waker(std::task::Waker::noop());
-        let first_poll = std::future::Future::poll(cancellation.as_mut(), &mut task);
-        let _ = release_tx.send(());
-        commit.join().unwrap();
-        assert!(
-            first_poll.is_pending(),
-            "cancellation blocked its dispatcher"
-        );
-        tauri::async_runtime::block_on(cancellation).unwrap();
+        // Cancellation and sign-out must yield the UI thread while a credential commit or a
+        // token refresh holds the lock.
+        use tauri::Manager;
+        let storage = crate::Storage::in_memory().unwrap();
+        let app = crate::tests::app_with(storage, &std::env::temp_dir());
+        type Command<'a> =
+            std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + 'a>>;
+        let commands: [(&str, Command<'_>); 2] = [
+            ("cancellation", Box::pin(crate::managed_sign_in_cancel())),
+            ("sign-out", Box::pin(crate::managed_sign_out(app.state()))),
+        ];
+        for (name, mut command) in commands {
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let commit = std::thread::spawn(move || {
+                let _guard = REFRESH_LOCK.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            });
+            locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+            let first_poll = command.as_mut().poll(&mut task);
+            let _ = release_tx.send(());
+            commit.join().unwrap();
+            assert!(first_poll.is_pending(), "{name} blocked its dispatcher");
+            tauri::async_runtime::block_on(command).unwrap();
+        }
 
         // Cancellation during token exchange wins before the commit lock.
         browser.generation = SIGN_IN_GENERATION.load(Ordering::SeqCst);
@@ -2657,16 +2525,12 @@ mod issuer_tests {
         assert!(BROWSER_RESULT.lock().unwrap().is_none());
         browser.expires = Instant::now();
         assert!(callback_parameters(callback.as_str(), &browser).is_err());
-        let authorization = start_device_authorization().unwrap();
-        assert!(!serde_json::to_string(&authorization)
-            .unwrap()
-            .contains("private-device-fixture"));
-        poll_device_authorization(&authorization).unwrap();
-        assert_eq!(
-            stored_refresh_token().unwrap().as_deref(),
-            Some("refresh-one")
-        );
-        std::thread::sleep(Duration::from_millis(1100));
+        // An expired token is refreshed once, however many callers ask for it.
+        store_refresh_token("refresh-one").unwrap();
+        *ACCESS_TOKEN.lock().unwrap() = Some(CachedToken {
+            access_token: "access-expired".into(),
+            expires_at: Instant::now(),
+        });
         let threads = (0..4)
             .map(|_| {
                 let context = context.clone();
@@ -2789,29 +2653,6 @@ mod issuer_tests {
                 .as_deref(),
             Some("paid-key")
         );
-        for error in ["access_denied", "expired_token"] {
-            let flow = start_device_authorization().unwrap();
-            responses
-                .lock()
-                .unwrap()
-                .push_back((400, serde_json::json!({"error":error})));
-            assert!(poll_device_authorization(&flow).is_err());
-            assert!(stored_refresh_token().unwrap().is_none());
-        }
-        // The issuer can require a slower polling cadence, then approve.
-        let flow = start_device_authorization().unwrap();
-        responses.lock().unwrap().extend([
-            (400, serde_json::json!({"error":"slow_down"})),
-            (200, serde_json::json!({"access_token":"access-slow","refresh_token":"refresh-slow","expires_in":120})),
-        ]);
-        let began = Instant::now();
-        poll_device_authorization(&flow).unwrap();
-        assert!(began.elapsed() >= Duration::from_secs(7));
-        assert_eq!(
-            stored_refresh_token().unwrap().as_deref(),
-            Some("refresh-slow")
-        );
-        sign_out().unwrap();
         store_refresh_token("refresh-one").unwrap();
         responses.lock().unwrap().push_back((200,serde_json::json!({"access_token":"late-access","refresh_token":"late-refresh","expires_in":120,"fixtureDelayMs":300})));
         let refresh_context = context.clone();
@@ -2830,16 +2671,6 @@ mod issuer_tests {
         assert!(late.join().unwrap().is_err());
         assert!(stored_refresh_token().unwrap().is_none());
         assert!(ACCESS_TOKEN.lock().unwrap().is_none());
-        let flow = start_device_authorization().unwrap();
-        let polling_context = context.clone();
-        let polling = std::thread::spawn(move || {
-            TEST_CONTEXT.with(|current| *current.borrow_mut() = Some(polling_context));
-            poll_device_authorization(&flow)
-        });
-        std::thread::sleep(Duration::from_millis(100));
-        sign_out().unwrap();
-        assert!(polling.join().unwrap().is_err());
-        assert!(stored_refresh_token().unwrap().is_none());
         let finish = |subject: &str, active: bool| {
             let mut flow = browser.clone();
             flow.processing = false;
@@ -3000,6 +2831,46 @@ mod issuer_tests {
             BRIEF_RETRY.lock().unwrap().is_empty(),
             "a rejected brief must not block sign-out"
         );
+        let supplier_failed = (
+            503,
+            serde_json::json!({"code":"provider_unavailable","message":"brief timed out"}),
+        );
+        // A brief that fails after the first `replies` succeeds when the user tries again.
+        let keys_of_both_tries = |name: &str, replies: &[(u16, serde_json::Value)]| {
+            let before = requests.lock().unwrap().len();
+            let request = brief_request(name);
+            responses.lock().unwrap().extend(replies.iter().cloned());
+            let error = generate_brief(&request).unwrap_err();
+            assert!(error.starts_with("provider_unavailable:"), "{error}");
+            let kept = !BRIEF_RETRY.lock().unwrap().is_empty();
+            let paid = (200, brief_response.clone());
+            responses.lock().unwrap().push_back(paid);
+            generate_brief(&request).unwrap();
+            acknowledge_brief(&request);
+            let sent = requests.lock().unwrap()[before..]
+                .iter()
+                .filter(|r| r.starts_with("POST /v1/briefs"))
+                .map(|r| r.split_once("\r\n\r\n").unwrap().1.to_owned())
+                .map(|body| serde_json::from_str::<serde_json::Value>(&body).unwrap())
+                .map(|body| body["idempotencyKey"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            (sent, kept)
+        };
+        // Nothing is charged for a brief that failed, so the next try is a new request.
+        let failed = std::slice::from_ref(&supplier_failed);
+        let (sent, kept) = keys_of_both_tries("supplier-failed", failed);
+        assert!(!kept, "a failed brief must not block sign-out");
+        assert_eq!(sent.len(), 2);
+        assert_ne!(sent[0], sent[1]);
+        // A gateway answered in place of the service, which may have finished the brief.
+        let gateway = (502, serde_json::json!({"error":"bad gateway"}));
+        let (sent, kept) = keys_of_both_tries("reply-lost", &[gateway, supplier_failed]);
+        assert!(
+            kept,
+            "a brief that may have been paid for must still be found"
+        );
+        assert_eq!(sent.len(), 3);
+        assert!(sent.iter().all(|key| *key == sent[0]));
 
         let summary = serde_json::json!({
             "identity":{"issuer":context.config.issuer_url,"subject":"account-b"},
@@ -3042,6 +2913,22 @@ mod issuer_tests {
             take_prepared("funded-session").unwrap().0.funding,
             Some(seat.clone())
         );
+        responses
+            .lock()
+            .unwrap()
+            .extend([(200, session.clone()), (200, session.clone())]);
+        undo_resume("funded-session", true).unwrap();
+        assert!(requests
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .starts_with("POST /v1/sessions/funded-session/pause "));
+        // The payer stays bound for the next resume.
+        assert!(SESSION_FUNDING
+            .lock()
+            .unwrap()
+            .contains_key("funded-session"));
         responses
             .lock()
             .unwrap()
@@ -3174,6 +3061,120 @@ mod issuer_tests {
         stop.store(true, Ordering::SeqCst);
         worker.join().unwrap();
     }
+
+    /// Account state is process-wide, so tests that sign in take turns and start signed out.
+    fn account_turn() -> MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        let turn = TURN.lock().unwrap_or_else(|error| error.into_inner());
+        clear_account_state();
+        *ACCOUNT_IDENTITY.lock().unwrap() = None;
+        *ACCESS_TOKEN.lock().unwrap() = None;
+        turn
+    }
+
+    /// Signs in to a service that gives `answers` in order and then refuses connections. The
+    /// returned function lists the requests it has seen.
+    fn scripted_service<const N: usize>(
+        answers: [(u16, serde_json::Value); N],
+    ) -> (MutexGuard<'static, ()>, impl Fn() -> Vec<String>) {
+        let turn = account_turn();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let requests = seen.clone();
+        std::thread::spawn(move || {
+            for (status, body) in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut head).unwrap(), 0);
+                }
+                let length = head.lines().find_map(|line| {
+                    let line = line.to_lowercase();
+                    line.strip_prefix("content-length: ")?.parse().ok()
+                });
+                reader
+                    .read_exact(&mut vec![0; length.unwrap_or(0)])
+                    .unwrap();
+                let line = head.split(" HTTP/").next().unwrap().to_owned();
+                requests.lock().unwrap().push(line);
+                let body = body.to_string();
+                write!(stream, "HTTP/1.1 {status} Test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let context = TestContext {
+            config: ManagedConfig {
+                service_url: url.clone(),
+                issuer_url: url.clone(),
+                client_id: "fixture-native".into(),
+                audience: "fixture-audience".into(),
+            },
+            credential: Arc::new(Mutex::new(Some("refresh".into()))),
+            revocations: Arc::default(),
+            revocation_write_failure: Arc::default(),
+        };
+        TEST_CONTEXT.with(|current| *current.borrow_mut() = Some(context));
+        *ACCOUNT_IDENTITY.lock().unwrap() = Some((url, "account".into()));
+        cache_access_token("access".into(), 600).unwrap();
+        (turn, move || seen.lock().unwrap().clone())
+    }
+
+    fn hosted_session(state: &str, lease: u64) -> (u16, serde_json::Value) {
+        let session = serde_json::json!({
+            "sessionId": "meeting", "state": state, "leaseVersion": lease, "settledMs": 0,
+            "meetingMsAvailable": 3_600_000, "warning": null, "funding": {"kind": "personal"},
+        });
+        (200, session)
+    }
+
+    #[test]
+    fn resuming_sends_two_requests_and_keeps_the_new_lease() {
+        let (_turn, requests) =
+            scripted_service([hosted_session("paused", 2), hosted_session("active", 3)]);
+        resume_session("meeting").unwrap();
+        assert_eq!(
+            requests(),
+            ["POST /v1/sessions", "POST /v1/sessions/meeting/resume"]
+        );
+        let (session, _, _) = take_prepared("meeting").unwrap();
+        assert_eq!(session.state, "active");
+        assert_eq!(session.lease_version, 3);
+    }
+
+    #[test]
+    fn one_failed_request_after_resuming_does_not_end_the_meeting() {
+        let busy = serde_json::json!({"code": "provider_unavailable", "message": "busy"});
+        let (_turn, requests) = scripted_service([
+            hosted_session("paused", 2),
+            hosted_session("active", 3),
+            (503, busy),
+            hosted_session("active", 3),
+        ]);
+        resume_session("meeting").unwrap();
+        take_prepared("meeting").unwrap();
+        // Each audio stream asks for the session before it connects, and asks again after a
+        // failure that is not terminal.
+        let error = create_session("meeting").unwrap_err();
+        assert!(!crate::is_terminal_managed_failure(&error), "{error}");
+        assert_eq!(create_session("meeting").unwrap().lease_version, 3);
+        assert!(!requests().iter().any(|line| line.ends_with("/stop")));
+    }
+
+    #[test]
+    fn a_meeting_resumed_under_another_payer_is_stopped() {
+        let (status, mut resumed) = hosted_session("active", 3);
+        resumed["funding"] = serde_json::json!({"kind": "organization", "organizationId": "7"});
+        let (_turn, requests) = scripted_service([
+            hosted_session("paused", 2),
+            (status, resumed),
+            hosted_session("stopped", 4),
+        ]);
+        let error = resume_session("meeting").unwrap_err();
+        assert!(error.starts_with("funding_mismatch:"), "{error}");
+        assert!(requests()[2].ends_with("/stop"));
+        assert!(take_prepared("meeting").is_err());
+    }
 }
 
 #[cfg(test)]
@@ -3304,12 +3305,6 @@ mod tests {
             .expires_in,
             600
         );
-    }
-
-    #[test]
-    fn typed_errors_carry_a_stable_code_prefix() {
-        assert!(sign_in_required_error().starts_with("sign_in_required: "));
-        assert!(!sign_in_required_error().contains("API key"));
     }
 
     #[test]

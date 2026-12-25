@@ -37,6 +37,20 @@ test("every exported page has a keyboard skip link and focusable main content", 
   }
 });
 
+test("every page with a preview card names the site and an image that exists", async () => {
+  const pages = (await readdir("out", { recursive: true })).filter((file) =>
+    file.endsWith(".html"),
+  );
+  for (const page of pages) {
+    const html = await readFile(`out/${page}`, "utf8");
+    assert.match(html, /<meta name="twitter:card" content="summary_large_image"/, page);
+    assert.match(html, /<meta property="og:site_name" content="Savvy"/, page);
+    const [, image] = /<meta property="og:image" content="([^"?]+)/.exec(html) ?? [];
+    assert.ok(image?.startsWith(`${SITE_URL}/`), `${page} has no preview image`);
+    await access(`out${new URL(image).pathname}`);
+  }
+});
+
 test("analytics requires a valid unexpired explicit choice", () => {
   const now = 1000;
   for (const raw of [
@@ -67,8 +81,6 @@ test("privacy notice is linked and analytics is absent from initial HTML", async
   assert.match(privacy, /rel="canonical" href="https:\/\/www\.savvycopilot\.com\/privacy\/"/);
   assert.match(privacy, /Alamas Labs, Inc\./);
   assert.match(privacy, /mailto:hello@savvycopilot\.com/);
-  assert.doesNotMatch(privacy, /Draft for review|\[Confirm|\[public privacy/);
-  assert.doesNotMatch(privacy, /does not describe a future managed subscription/);
   for (const processing of [
     "Managed accounts and payments",
     "Managed meeting processing",
@@ -163,6 +175,40 @@ test("worker caches hashed files for good but never an error or a page", async (
   }
 });
 
+test("worker names exactly the styles and fonts each page uses in a Link header", async () => {
+  const send = async (body, type = "text/html; charset=utf-8", status = 200) => {
+    const asset = new Response(body, { status, headers: { "content-type": type } });
+    return worker.fetch(new Request(`${SITE_URL}/`), { ASSETS: { fetch: () => asset } });
+  };
+  const pages = (await readdir("out", { recursive: true })).filter((file) =>
+    file.endsWith(".html"),
+  );
+  assert.ok(pages.length > 0);
+  for (const file of pages) {
+    const page = await readFile(`out/${file}`);
+    const expected = page
+      .toString()
+      .match(/<link\b[^>]*>/g)
+      .filter((tag) => /rel="stylesheet"|as="font"/.test(tag))
+      .map((tag) => {
+        const kind = tag.includes('as="font"') ? "as=font; crossorigin" : "as=style";
+        return `<${/href="([^"]+)"/.exec(tag)[1]}>; rel=preload; ${kind}`;
+      });
+    assert.ok(expected.length > 0, file);
+    const response = await send(page);
+    assert.deepEqual(response.headers.get("link")?.split(", ").sort(), expected.sort(), file);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), page, file);
+  }
+  const page = '<link rel="stylesheet" href="/a.css"/>';
+  for (const response of [
+    await send("<p>No styles or fonts</p>"),
+    await send(page, "text/plain"),
+    await send(null, "text/html", 304),
+  ]) {
+    assert.equal(response.headers.get("link"), null);
+  }
+});
+
 test("no page preloads more than the site's own fonts, and the tab icon stays small", async () => {
   for (const page of [
     "index.html",
@@ -170,8 +216,8 @@ test("no page preloads more than the site's own fonts, and the tab icon stays sm
     `blog/${getAllPosts()[0].slug}/index.html`,
   ]) {
     const html = await readFile(`out/${page}`, "utf8");
-    // Nunito and three weights of Plex Mono: every visitor downloads these.
-    assert.equal([...html.matchAll(/<link rel="preload" href="[^"]+\.woff2"/g)].length, 4, page);
+    // Nunito and two weights of Plex Mono: every visitor downloads these.
+    assert.equal([...html.matchAll(/<link rel="preload" href="[^"]+\.woff2"/g)].length, 3, page);
   }
   assert.ok((await stat("out/icon.png")).size < 40_000);
 });

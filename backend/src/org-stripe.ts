@@ -12,6 +12,7 @@ import {
   validTeamPortalConfiguration,
 } from "./capability.js";
 import { requireOwner } from "./org.js";
+import { hasPaidTime } from "./org-billing.js";
 import { validatePrice } from "./catalog.js";
 import {
   acquireBilling,
@@ -142,15 +143,8 @@ export function recordOrganizationCheckout(
   state.db
     .transaction(() => {
       const existing = state.db
-        .prepare<
-          [bigint],
-          {
-            stripe_subscription_id: string;
-            status: string;
-            paid_through_ms: bigint | null;
-          }
-        >(
-          "SELECT stripe_subscription_id,status,paid_through_ms FROM organization_subscriptions WHERE organization_id=?",
+        .prepare<[bigint], { stripe_subscription_id: string; status: string }>(
+          "SELECT stripe_subscription_id,status FROM organization_subscriptions WHERE organization_id=?",
         )
         .get(row.organization_id);
       if (
@@ -158,7 +152,7 @@ export function recordOrganizationCheckout(
         subscription &&
         existing.stripe_subscription_id !== subscription &&
         (!["canceled", "incomplete_expired"].includes(existing.status) ||
-          (existing.paid_through_ms ?? 0n) > state.clock())
+          hasPaidTime(state, row.organization_id))
       )
         throw new ApiError(
           "invalid_request",
@@ -181,7 +175,7 @@ export function recordOrganizationCheckout(
       if (subscription && paid)
         state.db
           .prepare(
-            "INSERT INTO organization_subscriptions(organization_id,stripe_subscription_id,price_id,status,quantity_next,updated_at_ms) VALUES(?,?,?,'incomplete',?,?) ON CONFLICT(organization_id) DO UPDATE SET stripe_subscription_id=excluded.stripe_subscription_id,stripe_item_id=NULL,price_id=excluded.price_id,status='incomplete',quantity_next=excluded.quantity_next,paid_through_ms=NULL,cancel_at_period_end=0,external_change=0,checked_at_ms=0,updated_at_ms=excluded.updated_at_ms WHERE organization_subscriptions.stripe_subscription_id<>excluded.stripe_subscription_id AND organization_subscriptions.status IN ('canceled','incomplete_expired') AND COALESCE(organization_subscriptions.paid_through_ms,0)<=excluded.updated_at_ms",
+            "INSERT INTO organization_subscriptions(organization_id,stripe_subscription_id,price_id,status,quantity_next,updated_at_ms) VALUES(?,?,?,'incomplete',?,?) ON CONFLICT(organization_id) DO UPDATE SET stripe_subscription_id=excluded.stripe_subscription_id,stripe_item_id=NULL,price_id=excluded.price_id,status='incomplete',quantity_next=excluded.quantity_next,paid_through_ms=NULL,cancel_at_period_end=0,external_change=0,checked_at_ms=0,updated_at_ms=excluded.updated_at_ms WHERE organization_subscriptions.stripe_subscription_id<>excluded.stripe_subscription_id AND organization_subscriptions.status IN ('canceled','incomplete_expired')",
           )
           .run(
             row.organization_id,
@@ -199,6 +193,25 @@ export function recordOrganizationCheckout(
     attemptId: row.request_key,
   };
 }
+/**
+ * Ends a purchase for which Stripe has no checkout, so the team can start another.
+ * Its key is not sent after 23 hours. Should a checkout still appear, nobody can pay
+ * it, because its address was never given out.
+ */
+export function endUncreatedCheckout(state: ServiceState, id: bigint) {
+  return transition(
+    state.db,
+    "organization_checkouts",
+    ["pending", "unknown"],
+    "failed",
+    {
+      set: "updated_at_ms=?",
+      where: "id=? AND stripe_session_id IS NULL AND created_at_ms<=?",
+      params: [state.clock(), id, state.clock() - 23n * 3_600_000n],
+    },
+  );
+}
+/** Finds a purchase's checkout at Stripe. A complete search without one can end it. */
 export async function findCheckout(
   state: ServiceState,
   row: Checkout,
@@ -214,7 +227,7 @@ export async function findCheckout(
     if (cursor) query.set("starting_after", stripeId(cursor));
     const result = await get(state, `checkout/sessions?${query}`),
       data = result.data;
-    if (!Array.isArray(data))
+    if (!Array.isArray(data) || typeof result.has_more !== "boolean")
       throw new ApiError(
         "provider_unavailable",
         "invalid checkout reconciliation response",
@@ -228,12 +241,13 @@ export async function findCheckout(
       )
         return session;
     }
-    if (result.has_more !== true) {
+    if (!result.has_more) {
       state.db
         .prepare(
           "UPDATE organization_checkouts SET search_cursor=NULL WHERE id=?",
         )
         .run(row.id);
+      endUncreatedCheckout(state, row.id);
       return undefined;
     }
     if (!data.length)
@@ -280,14 +294,14 @@ export async function organizationCheckout(
       requireAcquisition(state);
       reserveBilling(state, actor);
       const previous = state.db
-        .prepare<[bigint], { status: string; paid_through_ms: bigint | null }>(
-          "SELECT status,paid_through_ms FROM organization_subscriptions WHERE organization_id=?",
+        .prepare<[bigint], { status: string }>(
+          "SELECT status FROM organization_subscriptions WHERE organization_id=?",
         )
         .get(org);
       if (
         previous &&
         ["canceled", "incomplete_expired"].includes(previous.status) &&
-        (previous.paid_through_ms ?? 0n) <= state.clock()
+        !hasPaidTime(state, org)
       )
         await refreshOrganizationLocked(state, org);
       const price = await validatePrice(state, "monthly");
@@ -309,13 +323,18 @@ export async function organizationCheckout(
           if (
             state.db
               .prepare(
-                "SELECT 1 FROM organization_subscriptions WHERE organization_id=? AND (status NOT IN ('canceled','incomplete_expired') OR COALESCE(paid_through_ms,0)>?)",
+                "SELECT 1 FROM organization_subscriptions WHERE organization_id=? AND status NOT IN ('canceled','incomplete_expired')",
               )
-              .get(org, state.clock())
+              .get(org)
           )
             throw new ApiError(
               "session_conflict",
               "manage the existing team subscription",
+            );
+          if (hasPaidTime(state, org))
+            throw new ApiError(
+              "session_conflict",
+              "your last payment covers the current month; buy new seats when it ends",
             );
           const now = state.clock();
           state.db
@@ -336,12 +355,16 @@ export async function organizationCheckout(
         .immediate();
       row = checkoutRow(state, org, body.requestKey)!;
     }
-    if (["failed", "expired"].includes(row.state))
+    let customer = organizationCustomer(state, org);
+    if (
+      ["failed", "expired"].includes(row.state) ||
+      // Stripe has no checkout for a team it does not know.
+      (!customer && endUncreatedCheckout(state, row.id))
+    )
       throw new ApiError(
         "result_unavailable",
         "this checkout attempt ended; create a new attempt",
       );
-    let customer = organizationCustomer(state, org);
     if (!customer) {
       requireOwner(state.db, actor, org);
       const response = await post(
@@ -370,8 +393,8 @@ export async function organizationCheckout(
     if (!session) {
       if (state.clock() - row.created_at_ms >= 23n * 3_600_000n)
         throw new ApiError(
-          "payment_pending",
-          "an old purchase outcome must be reconciled before another purchase",
+          "result_unavailable",
+          "this checkout attempt ended; create a new attempt",
         );
       requireOwner(state.db, actor, org);
       transition(
@@ -380,7 +403,8 @@ export async function organizationCheckout(
         ["pending", "unknown"],
         "unknown",
         {
-          set: "updated_at_ms=?",
+          // A search that stopped halfway would go on past this newer checkout.
+          set: "updated_at_ms=?,search_cursor=NULL",
           where: "id=?",
           params: [state.clock(), row.id],
         },

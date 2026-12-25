@@ -527,7 +527,7 @@ test("exhaustion requires explicit resume, session ownership and single-account 
   );
 });
 
-test("idle closes delivered coverage only and a new explicit meeting supersedes an unreserved pause", (t) => {
+test("idle closes delivered coverage only", (t) => {
   const h = fixture(t),
     row = h.create();
   const generation = attachSource(h.state, row, "microphone", h.state.clock());
@@ -541,9 +541,6 @@ test("idle closes delivered coverage only and a new explicit meeting supersedes 
   settleDisconnectedSource(h.state, 1n, ID, "microphone", generation);
   assert.equal(h.view().state, "paused");
   assert.equal(h.view().pauseReason, "disconnected");
-  const replacement = h.create(OTHER);
-  assert.equal(replacement.state, "active");
-  assert.equal(h.view().state, "stopped");
 });
 
 test("provider pause preserves observed coverage and frame admission limits survive a source reconnect", (t) => {

@@ -25,7 +25,7 @@ That last tier says a lot about who the product is priced for. If you only need 
 
 [Pluely](https://github.com/iamsrikanthnani/pluely) calls itself the open-source alternative to Cluely. It is GPL-3.0, runs on macOS, Windows and Linux, and is free if you bring your own API keys; paid plans start at $15 a month. Like Cluely, it markets being invisible on screen shares. It is a general overlay: you ask, it answers.
 
-[Savvy](/) is MIT-licensed and free. It runs on Apple Silicon Macs (a Windows 11 build is in preview). It does not have a hidden mode, by design; [why we chose that](/blog/meeting-recording-consent-and-etiquette/) is its own post.
+[Savvy](/) is MIT-licensed and free. It runs on Apple Silicon Macs and Windows 11 PCs. It does not have a hidden mode, by design; [why we chose that](/blog/meeting-recording-consent-and-etiquette/) is its own post.
 
 ### You want answers from your own documents, not a general model
 

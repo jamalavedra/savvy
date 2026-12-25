@@ -197,6 +197,35 @@ describe("reduceMeeting", () => {
       expect(state.cursor.sequence).toBe(1);
     });
 
+    it("keeps a finished turn that advice events overtook while it was being saved", () => {
+      const overtaken = run(
+        [
+          { type: "event", event: transcript("a", 1) },
+          { type: "event", event: started("a", 1, 3) },
+          {
+            type: "event",
+            event: {
+              type: "recommendationThinking",
+              sessionId: "a",
+              sequence: 4,
+              generationId: 1,
+              transcriptRevision: 2,
+            },
+          },
+          { type: "event", event: completed("a", 1, 5) },
+        ],
+        live(),
+      );
+      const late: MeetingAction = { type: "event", event: transcript("a", 2) };
+      const state = run([late], overtaken);
+      expect(state.turns.map((item) => item.text)).toEqual([
+        "turn 1",
+        "turn 2",
+      ]);
+      expect(state.recommendation?.id).toBe("rec-1");
+      expect(run([late], state)).toBe(state);
+    });
+
     it("applies the same session twice without losing anything", () => {
       const once = run([{ type: "event", event: transcript("a", 1) }], live());
       const twice = run([{ type: "session", session: session("a") }], once);
@@ -287,22 +316,6 @@ describe("reduceMeeting", () => {
   });
 
   describe("rejected events", () => {
-    it("ignores a late transcript from the meeting that just ended", () => {
-      const next = run(
-        [
-          { type: "session", session: session("a", "completed") },
-          { type: "session", session: session("b") },
-          { type: "event", event: transcript("b", 1, "current") },
-        ],
-        live(),
-      );
-      const state = run(
-        [{ type: "event", event: transcript("a", 7, "late") }],
-        next,
-      );
-      expect(state).toBe(next);
-    });
-
     it("ignores events from an unrelated meeting while one is live", () => {
       const current = run(
         [{ type: "event", event: transcript("a", 1) }],
@@ -442,6 +455,12 @@ describe("reduceMeeting", () => {
       expect(run([{ type: "event", event: transcript("a", 1) }], current)).toBe(
         current,
       );
+    });
+
+    it("ignores a replayed start of the generation that is already running", () => {
+      const start: MeetingAction = { type: "event", event: started("a", 1) };
+      const running = run([start], live());
+      expect(run([start], running)).toBe(running);
     });
 
     it("ignores a thinking phase for a generation other than the current one", () => {

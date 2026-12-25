@@ -1,6 +1,7 @@
 import { briefSupplier } from "./brief-supplier.check.js";
 import test from "node:test";
 import assert from "node:assert/strict";
+import Database from "better-sqlite3";
 import { chromium, type Browser } from "playwright";
 import { SMTPServer } from "smtp-server";
 import { createServer } from "node:net";
@@ -80,8 +81,22 @@ test(
     const server = spawn(
       process.execPath,
       ["--import", "tsx", "src/server.ts"],
-      { env, stdio: "ignore" },
+      { env, stdio: ["ignore", "pipe", "pipe"] },
     );
+    let logs = "";
+    for (const stream of [server.stdout, server.stderr])
+      stream.on("data", (chunk) => {
+        logs = (logs + chunk).slice(-16000);
+      });
+    // Waited for from the start, because the server can stop before the clean-up.
+    const stopped = new Promise((done) => server.once("exit", done));
+    // Backdates the server's saved email limits. It still enforces the real ones.
+    const age = (ms: number) => {
+      const db = new Database(env.SAVVY_AUTH_DATABASE);
+      db.prepare("UPDATE otp_delivery_limit SET last_ms = last_ms - ?").run(ms);
+      db.prepare("UPDATE rateLimit SET lastRequest = lastRequest - ?").run(ms);
+      db.close();
+    };
     let browser: Browser | undefined;
     try {
       browser = await chromium.launch({
@@ -91,6 +106,7 @@ test(
           : {}),
       });
       for (let i = 0; i < 100; i++) {
+        assert.equal(server.exitCode, null, logs);
         if (
           await fetch(env.BETTER_AUTH_URL + "/configuration")
             .then((r) => r.ok)
@@ -260,12 +276,13 @@ test(
       await unsolicited.close();
       for (const colorScheme of ["light", "dark"] as const) {
         // Both journeys share loopback's durable three-email/minute limit.
-        // Preserve the production limit and let it reset between journeys.
-        if (colorScheme === "dark")
-          await new Promise((done) => setTimeout(done, 60_000));
+        if (colorScheme === "dark") age(60_000);
         const page = await browser.newPage({
           viewport: { width: 375, height: 812 },
           colorScheme,
+          ...(colorScheme === "dark"
+            ? { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" }
+            : {}),
         });
         await page.clock.install();
         const errors: string[] = [];
@@ -287,9 +304,31 @@ test(
           url.searchParams.set(key, value);
         if (colorScheme === "light") url.searchParams.set("prompt", "create");
         await page.goto(url.href);
+        // Canceling at Google must keep the app's request, which the rest of this uses.
+        await page.route("https://accounts.google.com/**", (route) => {
+          const { searchParams } = new URL(route.request().url());
+          const back = new URL(
+            env.BETTER_AUTH_URL + "/api/auth/callback/google",
+          );
+          back.searchParams.set("error", "access_denied");
+          back.searchParams.set("state", searchParams.get("state")!);
+          return route.fulfill({
+            status: 302,
+            headers: { location: back.href },
+          });
+        });
+        const google = page.getByRole("button", {
+          name: "Sign in with Google",
+          exact: true,
+        });
+        await google.click();
         await page
-          .getByRole("button", { name: "Sign in with Google", exact: true })
+          .getByRole("alert")
+          .filter({ hasText: "Google sign-in was not completed." })
           .waitFor();
+        await page.reload();
+        await google.waitFor();
+        assert.equal(await page.getByRole("alert").count(), 0);
         await page
           .getByLabel("Email", { exact: true })
           .fill(`browser-${colorScheme}@example.test`);
@@ -339,10 +378,12 @@ test(
           path: join(screenshots, `auth-code-${colorScheme}-375.png`),
           fullPage: true,
         });
-        // Wait for the real server cooldown, then observe another delivered code.
+        // Pass the 30 s cooldown on both sides, then observe another delivered code.
+        age(30_000);
+        await page.clock.fastForward(30_000);
         await page
           .getByRole("button", { name: "Resend code", exact: true })
-          .click({ timeout: 35_000 });
+          .click();
         await page
           .getByRole("status")
           .filter({ hasText: "New code sent" })
@@ -411,6 +452,12 @@ test(
         });
         const open = page.getByRole("link", { name: "Open Savvy" });
         await open.waitFor();
+        assert.match(
+          await page.locator("main").innerText(),
+          colorScheme === "dark"
+            ? /select Savvy in your Start menu\./
+            : /select Savvy in your Dock or Applications folder\./,
+        );
         const callback = new URL((await open.getAttribute("href"))!);
         assert.equal(callback.searchParams.get("state"), "browser-state");
         assert.equal(callback.searchParams.get("iss"), env.BETTER_AUTH_URL);
@@ -488,7 +535,7 @@ test(
       await browser?.close();
       await supplier?.close();
       server.kill("SIGTERM");
-      await new Promise<void>((done) => server.once("exit", () => done()));
+      await stopped;
       await new Promise<void>((done) => smtp.close(done));
       await rm(directory, { recursive: true, force: true });
     }
