@@ -1422,20 +1422,31 @@ test("live advice requires healthy audio and enforces language, duplicate and pa
     transcriptRevision: 1,
   });
   assert.equal((await h.post(path, body)).status, 410);
-  const tooSoon = await h.post(path, {
-    ...body,
-    idempotencyKey: "too_soon",
-  });
+  const send = (idempotencyKey: string, trigger: string) =>
+    h.post(path, {
+      ...body,
+      idempotencyKey,
+      request: { ...adviceRequest, trigger },
+    });
+  const tooSoon = await send("too_soon", "opportunity");
   assert.equal(tooSoon.status, 429);
   assert.equal(tooSoon.body.retryAfterMs, 5000);
   h.advance(5000n);
   h.audio();
-  const automatic = await h.post(path, {
-    ...body,
-    idempotencyKey: "automatic",
-    request: { ...adviceRequest, trigger: "question" },
-  });
-  assert.equal(automatic.status, 200);
+  const gate = barrier();
+  h.generationGate(gate.wait);
+  const scan = send("scan", "opportunity");
+  await gate.entered;
+  // Only the scan is held at the supplier, so only the lock can stop this one.
+  h.generationGate(async () => {});
+  const during = await send("question", "question");
+  gate.release();
+  assert.equal((await scan).status, 200);
+  assert.equal(during.status, 409);
+  assert.equal(during.body.code, "session_conflict");
+  // The scan is over but its five seconds are not, and these do not wait.
+  for (const trigger of ["question", "risk", "manual"])
+    assert.equal((await send(trigger, trigger)).status, 200, trigger);
   h.advance(5000n);
   h.audio();
   h.setOutput({ ...advice, language: "Spanish" });
