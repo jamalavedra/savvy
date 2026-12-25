@@ -4652,7 +4652,8 @@ function ShortcutEditor({
     };
   }, [restore]);
 
-  useEffect(() => {
+  // Listens before "Press keys…" is on screen, so a quick press is not lost.
+  useLayoutEffect(() => {
     if (!recording) return;
 
     function resetCapture() {

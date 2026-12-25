@@ -2418,6 +2418,29 @@ describe("App", () => {
     },
   );
 
+  it("records a key pressed the moment it asks for one", async () => {
+    vi.mocked(listen).mockResolvedValue(vi.fn());
+    const save = vi.spyOn(api, "updateAppSettings");
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "General" }));
+    const chip = await screen.findByRole("button", {
+      name: "Change start listening shortcut",
+    });
+    const press = { key: "F5", code: "F5", ctrlKey: true };
+    const asked = new MutationObserver(() => {
+      fireEvent.keyDown(window, press);
+      fireEvent.keyUp(window, press);
+      asked.disconnect();
+    });
+    asked.observe(chip, { characterData: true, subtree: true });
+    fireEvent.click(chip);
+    await waitFor(() =>
+      expect(save).toHaveBeenCalledWith(
+        expect.objectContaining({ startListeningShortcut: "Control+F5" }),
+      ),
+    );
+  });
+
   it("says that another program holds the shortcut until a different one works", async () => {
     vi.mocked(listen).mockResolvedValue(vi.fn());
     const shortcutProblem = "This shortcut does not work.";
