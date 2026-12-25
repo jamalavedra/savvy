@@ -146,8 +146,7 @@ export function resetBrowserDemoState({
   demoManagedLastAudio = null;
   demoManagedOffline = false;
   browserDemo.activeSession = null;
-  browserSettings.serviceMode = "byok";
-  browserSettings.startListeningShortcut = "Command+Shift+M";
+  Object.assign(browserSettings, defaultBrowserSettings);
   removedDemoClientIds.clear();
   removedDemoBriefScopes.clear();
   demoExcludedPaths.clear();
@@ -192,7 +191,7 @@ const browserDemo: DashboardSnapshot = {
   },
 };
 
-const browserSettings: AppSettings = {
+const defaultBrowserSettings: AppSettings = {
   serviceMode: "byok",
   startListeningShortcut: "Command+Shift+M",
   selectedMicrophone: null,
@@ -222,6 +221,7 @@ const browserSettings: AppSettings = {
   theme: "system",
   onboardingCompleted: true,
 };
+const browserSettings = { ...defaultBrowserSettings };
 
 export async function getAppStatus(): Promise<AppStatus> {
   if (!window.__TAURI_INTERNALS__) {
