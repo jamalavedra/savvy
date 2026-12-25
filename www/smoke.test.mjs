@@ -202,8 +202,8 @@ test("no page preloads more than the site's own fonts, and the tab icon stays sm
     `blog/${getAllPosts()[0].slug}/index.html`,
   ]) {
     const html = await readFile(`out/${page}`, "utf8");
-    // Nunito and three weights of Plex Mono: every visitor downloads these.
-    assert.equal([...html.matchAll(/<link rel="preload" href="[^"]+\.woff2"/g)].length, 4, page);
+    // Nunito and two weights of Plex Mono: every visitor downloads these.
+    assert.equal([...html.matchAll(/<link rel="preload" href="[^"]+\.woff2"/g)].length, 3, page);
   }
   assert.ok((await stat("out/icon.png")).size < 40_000);
 });
