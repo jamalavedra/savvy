@@ -42,9 +42,9 @@ The default listener is `127.0.0.1:8788`. Set desktop `SAVVY_SERVICE_URL` and
 `SAVVY_OIDC_ISSUER` to the configured `BETTER_AUTH_URL`. The resource audience is an
 identity value and need not equal that URL. Do not change it once accounts exist.
 
-For direct Cloudflare Tunnel ingress, select `SAVVY_AUTH_PROXY_IP_HEADER=cf-connecting-ip`
-and trust only its exact socket peer (`SAVVY_AUTH_TRUSTED_PROXIES=127.0.0.1` on
-Epistoma). The default header is `x-savvy-proxy-ip` for standalone nginx. Trusted
+Behind a Cloudflare Tunnel, select `SAVVY_AUTH_PROXY_IP_HEADER=cf-connecting-ip`
+and trust only its exact socket peer (`SAVVY_AUTH_TRUSTED_PROXIES=127.0.0.1`). The
+default header is `x-savvy-proxy-ip`, for a proxy that sets it. Trusted
 peers must send a single valid IP in the selected header; no alternative header
 is accepted. Untrusted peers are attributed to their socket address. See the
 [ingress setup](../deploy/README.md#ingress-and-configuration) before exposing it.
@@ -236,8 +236,8 @@ The automated restore check rotates a real Better Auth refresh token from restor
 state and verifies its access token against the restored service account. It also
 compares balances, usage, pending purchases and durable attempt limits.
 
-See [`deploy/README.md`](../deploy/README.md) for the single-process deployment
-layout. These local checks do not touch any production configuration or data.
+These local checks do not touch any production configuration or data. Production's
+backups are the exports described in [`deploy/README.md`](../deploy/README.md#backup-and-restore).
 
 ## Organization seats
 

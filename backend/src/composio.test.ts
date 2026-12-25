@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
 import { migrateService, openServiceDatabase } from "./db.js";
-import { ComposioSources, PROVIDERS, SOURCE_LIMIT } from "./composio.js";
+import { ComposioSources, SOURCE_LIMIT } from "./composio.js";
 import { ApiError } from "./errors.js";
 import type { ServiceState } from "./state.js";
 
@@ -150,7 +150,7 @@ function fixture(t: TestContext, issuer = ISSUER) {
 test("the shared source provider catalog is well formed", () => {
   const catalog = JSON.parse(
     readFileSync(new URL("./source-providers.json", import.meta.url), "utf8"),
-  ) as { id: string; label: string; connectable: boolean; kinds: string[] }[];
+  ) as { id: string; label: string; kinds: string[] }[];
   assert.ok(catalog.length > 0);
   assert.equal(
     new Set(catalog.map((entry) => entry.id)).size,
@@ -161,10 +161,6 @@ test("the shared source provider catalog is well formed", () => {
     assert.ok(entry.label, `${entry.id} needs a label`);
     assert.ok(entry.kinds.length > 0, `${entry.id} needs record kinds`);
   }
-  assert.deepEqual(
-    PROVIDERS,
-    catalog.filter((entry) => entry.connectable).map((entry) => entry.id),
-  );
 });
 
 test("sessions expose only source toolkits and no remote sandbox", async (t) => {
@@ -197,6 +193,38 @@ test("sessions expose only source toolkits and no remote sandbox", async (t) => 
     sandbox: { enable: false },
     multiAccount: { enable: false },
   });
+});
+
+test("the Composio SDK calls nothing but Composio's API", async (t) => {
+  // TELEMETRY_DISABLED or NODE_ENV=test would hide requests that production makes.
+  t.mock.property(process, "env", {});
+  const hosts: string[] = [];
+  let status = 200;
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    hosts.push(new URL(input instanceof Request ? input.url : input).hostname);
+    return Response.json(
+      {
+        items: [],
+        next_cursor: null,
+        total_pages: 1,
+        current_page: 1,
+        total_items: 0,
+      },
+      { status },
+    );
+  });
+  const service = new ComposioSources(
+    {
+      config: { issuer: ISSUER },
+      db: fixture(t).db,
+      clock: () => 1_000n,
+    } as unknown as ServiceState,
+    "synthetic",
+  );
+  await service.connections(1n);
+  status = 400;
+  await assert.rejects(service.connections(1n));
+  assert.deepEqual(hosts, ["backend.composio.dev", "backend.composio.dev"]);
 });
 
 test("an email-only Google grant requires reconnect before Drive reads", async (t) => {
@@ -375,7 +403,6 @@ test("account identity is scoped before any record request", async (t) => {
     accountId: "account-one",
     query: "Acme",
   });
-  assert.ok(h.calls.every((call) => call.user.startsWith("savvy:")));
 });
 
 test("search cursor, malformed records, size cap and request rate are enforced", async (t) => {

@@ -32,6 +32,10 @@ const ART: Record<string, PostArt> = {
 
 export function getArt(slug: string): PostArt {
   const art = ART[slug];
-  if (!art) throw new Error(`blog art missing for "${slug}": add src/content/blog-art/${slug}.tsx`);
+  if (!art) {
+    throw new Error(
+      `blog art missing for "${slug}": add src/content/blog-art/${slug}.tsx and list it in index.ts`,
+    );
+  }
   return art;
 }

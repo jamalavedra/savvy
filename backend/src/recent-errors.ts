@@ -2,9 +2,8 @@ const WINDOW_MS = 300_000;
 const LIMIT = 10_000;
 
 /**
- * The provider and billing errors `deploy/savvy-monitor.py` counts from the
- * journal over the last five minutes. A Worker has no journal, so the log
- * sites count them here and the admin status route reads them.
+ * The provider and billing errors of the last five minutes. The log sites
+ * count them here and the admin status route reads them.
  */
 export const RECENT_ERRORS = [
   "reasoning_http_errors_5m",

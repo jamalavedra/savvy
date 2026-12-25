@@ -5,6 +5,8 @@ export type ClientWorkspace = {
   name: string;
   folderPath: string;
   indexStatus: IndexStatus;
+  /** Why the last scan failed, in words for the user. */
+  indexProblem?: string | null;
   documentCount: number;
   lastIndexedAt: string | null;
   activeBriefId: string | null;
@@ -86,14 +88,7 @@ export type NegotiationBrief = {
   approvedAt: string | null;
 };
 
-export type SourceReadiness = {
-  indexStatus: IndexStatus;
-  documentCount: number;
-  checkedAt: string | null;
-};
-
 export type PreparationSnapshot = {
-  guidelines: SourceReadiness;
   client: ClientWorkspace | null;
   brief: NegotiationBrief | null;
 };

@@ -367,7 +367,8 @@ function App() {
       : null;
 
   useEffect(() => {
-    if (clientRevision === null) return;
+    // The overlay shows no preparation, so only the main window scans documents.
+    if (overlayWindow || clientRevision === null) return;
     let cancelled = false;
     const read = ++preparationRead.current;
     getPreparationSnapshot(activeClientId)
@@ -383,7 +384,7 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeClientId, clientRevision, preparationRevision]);
+  }, [overlayWindow, activeClientId, clientRevision, preparationRevision]);
 
   useEffect(() => {
     let cancelled = false;
@@ -455,6 +456,10 @@ function App() {
           ),
           listen<string>("meeting://provider-error", (event) =>
             setError(event.payload),
+          ),
+          listen<{ sessionId: string; minutesLeft: number | null }>(
+            "meeting://time-left",
+            (event) => dispatchMeeting({ type: "timeLeft", ...event.payload }),
           ),
           listen<{ sessionId: string; message: string }>(
             "meeting://stream-recovered",
@@ -1018,6 +1023,7 @@ function App() {
             appSettings?.guidanceFolder,
           )}
           thinking={meeting.thinking}
+          minutesLeft={meeting.minutesLeft}
         />
       )
     );
@@ -1211,6 +1217,10 @@ function App() {
                   setPendingRemoval({ kind: "client", client });
                 }}
                 onSelectionChange={saveContextSelection}
+                onRetryFolder={() => {
+                  setPreparation(null);
+                  setPreparationRevision((value) => value + 1);
+                }}
                 sourceRefreshes={sourceRefreshes}
                 onClientChange={(updated) => {
                   setDashboard((current) =>
@@ -1382,6 +1392,7 @@ function PrepareView({
   onToggleSources,
   onRemoveClient,
   onSelectionChange,
+  onRetryFolder,
   sourceRefreshes,
   onClientChange,
   objective,
@@ -1417,6 +1428,7 @@ function PrepareView({
     clientId: string,
     excludedPaths: string[],
   ) => Promise<void>;
+  onRetryFolder: () => void;
   sourceRefreshes: SourceRefresh[];
   onClientChange: (client: ClientWorkspace) => void;
   objective: string;
@@ -1502,6 +1514,18 @@ function PrepareView({
               </Button>
             )}
           </div>
+          {/* The dashboard's copy of the client is older than the scan that just ran. */}
+          {preparation?.client?.indexStatus === "failed" && (
+            <Alert variant="warning" className="prepare-card-alert">
+              <p>
+                Savvy could not read this folder, so it has not picked up recent
+                changes. {preparation.client.indexProblem}
+              </p>
+              <Button disabled={busy || settingsBusy} onClick={onRetryFolder}>
+                Retry reading folder
+              </Button>
+            </Alert>
+          )}
           {activeClient && documentsOpen && (
             <div id="client-documents-panel" className="prepare-card-body">
               <ClientDocumentList
@@ -2705,6 +2729,7 @@ export function MeetingOverlay({
   showTranscript,
   thinking,
   hasNotes,
+  minutesLeft = null,
 }: {
   session: MeetingSession | null;
   stopped?: boolean;
@@ -2720,6 +2745,7 @@ export function MeetingOverlay({
   showTranscript: boolean;
   thinking: ThinkingDisplay;
   hasNotes: boolean;
+  minutesLeft?: number | null;
 }) {
   const [elapsed, setElapsed] = useState(0);
   const [audioLevel, setAudioLevel] = useState(0);
@@ -2943,6 +2969,12 @@ export function MeetingOverlay({
                   : paused
                     ? "Savvy is muted"
                     : "Savvy is listening"}
+              {mascot.state === "listening" && minutesLeft !== null && (
+                <>
+                  <span className="time-left-dot"> · </span>
+                  {minutesLeft} min left
+                </>
+              )}
             </span>
           </span>
           {lastTurn && (
