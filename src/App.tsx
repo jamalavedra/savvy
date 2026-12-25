@@ -2809,7 +2809,7 @@ export function MeetingOverlay({
   }, [expanded]);
 
   useEffect(() => {
-    if (!session) return;
+    if (!session || stopped) return;
     const update = () => {
       const timestamp = Date.now();
       setElapsed(
@@ -2822,7 +2822,7 @@ export function MeetingOverlay({
     update();
     const timer = window.setInterval(update, 1_000);
     return () => window.clearInterval(timer);
-  }, [session]);
+  }, [session, stopped]);
 
   useEffect(() => {
     if (!sessionId || paused) return;

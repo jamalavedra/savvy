@@ -1205,6 +1205,10 @@ describe("App", () => {
     expect(meter).toHaveBeenCalledTimes(calls);
     view.rerender(<MeetingOverlay {...props} stopped />);
     expect(screen.getByText("Meeting stopped")).toBeVisible();
+    const clock = document.querySelector(".stimer")!;
+    const stoppedAt = clock.textContent!;
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(clock).toHaveTextContent(stoppedAt);
     expect(
       screen.getByRole("button", { name: "Unmute microphone" }),
     ).toBeDisabled();
