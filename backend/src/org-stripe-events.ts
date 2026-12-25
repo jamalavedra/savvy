@@ -319,6 +319,11 @@ async function synchronizeSubscription(
           "applied",
           { where: "id=?", params: [operation.id] },
         );
+        state.db
+          .prepare(
+            "UPDATE organization_subscriptions SET external_change=0 WHERE organization_id=?",
+          )
+          .run(org);
       } else if (
         operation &&
         operation.stripe_subscription_id === id &&

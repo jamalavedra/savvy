@@ -2591,6 +2591,8 @@ test("reconciliation retries a durable quantity intent with its original key and
     )
     .run(h.org, h.state.clock());
   h.db.prepare("UPDATE seats SET status='retiring' WHERE id IN(4,5)").run();
+  // The owner answers an earlier change made in Stripe with this one.
+  h.db.prepare("UPDATE organization_subscriptions SET external_change=1").run();
   h.setPost(async (path) => {
     assert.equal(path, "/v1/subscriptions/sub_org");
     h.subscription.items = {
