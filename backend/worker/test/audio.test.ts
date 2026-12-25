@@ -485,7 +485,12 @@ test(
       kept.settled_ms > 0 && kept.settled_ms <= 7000 + PACING_TOLERANCE_MS,
       String(kept.settled_ms),
     );
-    await eventually(async () => (await row(m.id)).state === "stopped", 40_000);
+    // Lapse the lease now instead of waiting out its 30 s.
+    await sql(
+      `UPDATE managed_sessions SET lease_expires_ms=${Date.now()} WHERE local_session_id='${m.id}'`,
+    );
+    await probe("fire");
+    await eventually(async () => (await row(m.id)).state === "stopped", 5000);
     const ended = await row(m.id);
     assert.equal(ended.reserved_ms, 0);
     assert.equal(ended.open, 0);

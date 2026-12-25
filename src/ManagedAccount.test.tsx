@@ -90,8 +90,8 @@ describe("managed account fixtures", () => {
     const user = userEvent.setup();
     try {
       render(<ManagedAccount />);
-      expect(await screen.findByRole("alert")).not.toHaveTextContent(
-        "Last known balance is shown",
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Savvy is offline",
       );
       await user.click(screen.getByRole("button", { name: /^Sign out/ }));
       const dialog = screen.queryByRole("dialog", {

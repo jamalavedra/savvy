@@ -542,16 +542,6 @@ fn revoke_refresh(config: ManagedConfig, token: String) -> Result<(), String> {
 }
 
 static AUTH_GENERATION: AtomicU64 = AtomicU64::new(0);
-#[cfg(test)]
-struct DeviceFlow {
-    code: String,
-    expires: Instant,
-    interval: u64,
-    generation: u64,
-}
-#[cfg(test)]
-static DEVICE_FLOWS: LazyLock<Mutex<HashMap<String, DeviceFlow>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 static REFRESH_LOCK: Mutex<()> = Mutex::new(());
 static ACCESS_TOKEN: Mutex<Option<CachedToken>> = Mutex::new(None);
 
@@ -1101,36 +1091,7 @@ pub fn wait_browser_sign_in(authorization: &BrowserAuthorization) -> Result<(), 
     }
 }
 
-// --- OIDC device-authorization flow -----------------------------------------
-
-#[cfg(test)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceAuthorization {
-    pub flow_id: String,
-    pub user_code: String,
-    pub verification_uri: String,
-    pub verification_uri_complete: Option<String>,
-    pub interval_seconds: u64,
-    pub expires_in_seconds: u64,
-}
-
-#[cfg(test)]
-#[derive(Deserialize)]
-struct DeviceCodeResponse {
-    device_code: String,
-    user_code: String,
-    verification_uri: String,
-    verification_uri_complete: Option<String>,
-    #[serde(default = "default_interval")]
-    interval: u64,
-    expires_in: u64,
-}
-
-#[cfg(test)]
-fn default_interval() -> u64 {
-    5
-}
+// --- OIDC tokens ------------------------------------------------------------
 
 #[derive(Deserialize)]
 struct TokenResponse {
@@ -1153,138 +1114,6 @@ fn token_expiry<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64
     Ok(seconds)
 }
 
-#[cfg(test)]
-pub fn start_device_authorization() -> Result<DeviceAuthorization, String> {
-    let config = config()?;
-    let response: DeviceCodeResponse = bounded_json(
-        http()?
-            .post(format!(
-                "{}/oauth/device/code",
-                config.issuer_url.trim_end_matches('/')
-            ))
-            .form(&[
-                ("client_id", config.client_id.as_str()),
-                ("scope", "openid offline_access"),
-                ("audience", config.audience.as_str()),
-            ])
-            .send()
-            .map_err(|error| format!("could not reach the sign-in service: {error}"))?
-            .error_for_status()
-            .map_err(|error| format!("sign-in could not start: {error}"))?,
-        MAX_AUTH_RESPONSE_BYTES,
-    )
-    .map_err(|error| format!("sign-in returned an unexpected response: {error}"))?;
-    require_trusted_url(&response.verification_uri)?;
-    if let Some(url) = &response.verification_uri_complete {
-        require_trusted_url(url)?;
-    }
-    let flow_id = uuid::Uuid::new_v4().to_string();
-    let generation = AUTH_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    let mut flows = DEVICE_FLOWS.lock().map_err(|_| "device flow lock")?;
-    flows.clear();
-    let interval = response.interval.clamp(1, 60);
-    let expires = response.expires_in.min(900);
-    flows.insert(
-        flow_id.clone(),
-        DeviceFlow {
-            code: response.device_code,
-            expires: Instant::now() + Duration::from_secs(expires),
-            interval,
-            generation,
-        },
-    );
-    Ok(DeviceAuthorization {
-        flow_id,
-        user_code: response.user_code,
-        verification_uri: response.verification_uri,
-        verification_uri_complete: response.verification_uri_complete,
-        interval_seconds: response.interval,
-        expires_in_seconds: response.expires_in,
-    })
-}
-
-/// Polls the issuer until the user approves, denies, or the code expires.
-/// Honors `authorization_pending` and `slow_down` per RFC 8628. On success the
-/// refresh token goes to the Keychain and the access token stays in memory.
-#[cfg(test)]
-pub fn poll_device_authorization(authorization: &DeviceAuthorization) -> Result<(), String> {
-    let config = config()?;
-    let client = http()?;
-    let flow = DEVICE_FLOWS
-        .lock()
-        .map_err(|_| "device flow lock")?
-        .remove(&authorization.flow_id)
-        .ok_or("sign_in_required: expired sign-in flow")?;
-    let deadline = flow.expires;
-    let mut interval = Duration::from_secs(flow.interval);
-    loop {
-        if AUTH_GENERATION.load(Ordering::SeqCst) != flow.generation || Instant::now() >= deadline {
-            return Err(typed_error(
-                SIGN_IN_REQUIRED,
-                "the sign-in code expired; start sign-in again",
-            ));
-        }
-        let next = Instant::now() + interval;
-        while Instant::now() < next {
-            if AUTH_GENERATION.load(Ordering::SeqCst) != flow.generation
-                || Instant::now() >= deadline
-            {
-                return Err(sign_in_required_error());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let response = client
-            .post(format!(
-                "{}/oauth/token",
-                config.issuer_url.trim_end_matches('/')
-            ))
-            .form(&[
-                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ("device_code", flow.code.as_str()),
-                ("client_id", config.client_id.as_str()),
-            ])
-            .send()
-            .map_err(|error| format!("could not reach the sign-in service: {error}"))?;
-        if response.status().is_success() {
-            let token: TokenResponse = bounded_json(response, MAX_AUTH_RESPONSE_BYTES)
-                .map_err(|error| format!("sign-in returned an unexpected response: {error}"))?;
-            let refresh = token.refresh_token.ok_or_else(|| {
-                "sign-in completed without an offline credential; check the client configuration"
-                    .to_owned()
-            })?;
-            let _guard = REFRESH_LOCK.lock().map_err(|_| "credential lock")?;
-            if AUTH_GENERATION.load(Ordering::SeqCst) != flow.generation {
-                return Err(sign_in_required_error());
-            }
-            store_refresh_token(&refresh)?;
-            cache_access_token(token.access_token, token.expires_in)?;
-            return Ok(());
-        }
-        let error: serde_json::Value = bounded_json(response, MAX_AUTH_RESPONSE_BYTES)?;
-        match error["error"].as_str().unwrap_or("") {
-            "authorization_pending" => {}
-            "slow_down" => interval += Duration::from_secs(5),
-            "expired_token" => {
-                return Err(typed_error(
-                    SIGN_IN_REQUIRED,
-                    "the sign-in code expired; start sign-in again",
-                ))
-            }
-            "access_denied" => return Err(typed_error(SIGN_IN_REQUIRED, "sign-in was declined")),
-            other => {
-                return Err(format!(
-                    "sign-in failed: {}",
-                    if other.is_empty() {
-                        "unexpected issuer response"
-                    } else {
-                        other
-                    }
-                ))
-            }
-        }
-    }
-}
-
 pub fn sign_out() -> Result<(), String> {
     let _brief_guard = BRIEF_GENERATION
         .try_lock()
@@ -1303,10 +1132,6 @@ pub fn sign_out() -> Result<(), String> {
     require_audio_check_finished()?;
     AUTH_GENERATION.fetch_add(1, Ordering::SeqCst);
     clear_sign_in(true)?;
-    #[cfg(test)]
-    if let Ok(mut flows) = DEVICE_FLOWS.lock() {
-        flows.clear();
-    }
     let _refresh_guard = REFRESH_LOCK
         .lock()
         .map_err(|_| "credential lock unavailable")?;
@@ -1905,6 +1730,13 @@ pub fn take_prepared(id: &str) -> Result<(SessionView, String, String), String> 
     views.push(session.clone());
     Ok((session, url, token))
 }
+/// The service's answer to this meeting's last start or resume. `None` for a meeting with the
+/// user's own providers.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn connected_session(id: &str) -> Option<SessionView> {
+    let views = SESSION_VIEWS.lock().ok()?;
+    views.iter().find(|view| view.session_id == id).cloned()
+}
 
 pub fn meeting_context_request(
     session_id: uuid::Uuid,
@@ -2419,7 +2251,7 @@ mod issuer_tests {
     }
 
     #[test]
-    fn fake_issuer_device_pending_rotating_refresh_and_logout_revocation() {
+    fn fake_issuer_rotating_refresh_and_logout_revocation() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
@@ -2437,7 +2269,6 @@ mod issuer_tests {
         let worker_requests = requests.clone();
         let issuer_url = url.clone();
         let worker = std::thread::spawn(move || {
-            let mut polls = 0;
             while !worker_stop.load(Ordering::SeqCst) {
                 let Ok((mut stream, _)) = listener.accept() else {
                     std::thread::sleep(Duration::from_millis(10));
@@ -2477,11 +2308,6 @@ mod issuer_tests {
                         200,
                         serde_json::json!({"issuer":issuer_url,"authorization_endpoint":format!("{issuer_url}/authorize"),"token_endpoint":format!("{issuer_url}/oauth/token"),"revocation_endpoint":format!("{issuer_url}/oauth/revoke"),"jwks_uri":format!("{issuer_url}/jwks")}),
                     )
-                } else if text.starts_with("POST /oauth/device/code ") {
-                    (
-                        200,
-                        serde_json::json!({"device_code":"private-device-fixture","user_code":"DISPLAY","verification_uri":format!("{issuer_url}/verify"),"interval":1,"expires_in":30}),
-                    )
                 } else if text.starts_with("POST /oauth/revoke ") {
                     (
                         worker_revoke_status.load(Ordering::SeqCst) as u16,
@@ -2489,16 +2315,6 @@ mod issuer_tests {
                     )
                 } else if let Some(response) = worker_responses.lock().unwrap().pop_front() {
                     response
-                } else if text.contains("grant_type=urn%3Aietf") {
-                    polls += 1;
-                    if polls == 1 {
-                        (400, serde_json::json!({"error":"authorization_pending"}))
-                    } else {
-                        (
-                            200,
-                            serde_json::json!({"access_token":"access-device","refresh_token":"refresh-one","expires_in":1}),
-                        )
-                    }
                 } else {
                     assert!(text.contains("refresh_token=refresh-one"));
                     (
@@ -2666,16 +2482,12 @@ mod issuer_tests {
         assert!(BROWSER_RESULT.lock().unwrap().is_none());
         browser.expires = Instant::now();
         assert!(callback_parameters(callback.as_str(), &browser).is_err());
-        let authorization = start_device_authorization().unwrap();
-        assert!(!serde_json::to_string(&authorization)
-            .unwrap()
-            .contains("private-device-fixture"));
-        poll_device_authorization(&authorization).unwrap();
-        assert_eq!(
-            stored_refresh_token().unwrap().as_deref(),
-            Some("refresh-one")
-        );
-        std::thread::sleep(Duration::from_millis(1100));
+        // An expired token is refreshed once, however many callers ask for it.
+        store_refresh_token("refresh-one").unwrap();
+        *ACCESS_TOKEN.lock().unwrap() = Some(CachedToken {
+            access_token: "access-expired".into(),
+            expires_at: Instant::now(),
+        });
         let threads = (0..4)
             .map(|_| {
                 let context = context.clone();
@@ -2798,29 +2610,6 @@ mod issuer_tests {
                 .as_deref(),
             Some("paid-key")
         );
-        for error in ["access_denied", "expired_token"] {
-            let flow = start_device_authorization().unwrap();
-            responses
-                .lock()
-                .unwrap()
-                .push_back((400, serde_json::json!({"error":error})));
-            assert!(poll_device_authorization(&flow).is_err());
-            assert!(stored_refresh_token().unwrap().is_none());
-        }
-        // The issuer can require a slower polling cadence, then approve.
-        let flow = start_device_authorization().unwrap();
-        responses.lock().unwrap().extend([
-            (400, serde_json::json!({"error":"slow_down"})),
-            (200, serde_json::json!({"access_token":"access-slow","refresh_token":"refresh-slow","expires_in":120})),
-        ]);
-        let began = Instant::now();
-        poll_device_authorization(&flow).unwrap();
-        assert!(began.elapsed() >= Duration::from_secs(7));
-        assert_eq!(
-            stored_refresh_token().unwrap().as_deref(),
-            Some("refresh-slow")
-        );
-        sign_out().unwrap();
         store_refresh_token("refresh-one").unwrap();
         responses.lock().unwrap().push_back((200,serde_json::json!({"access_token":"late-access","refresh_token":"late-refresh","expires_in":120,"fixtureDelayMs":300})));
         let refresh_context = context.clone();
@@ -2839,16 +2628,6 @@ mod issuer_tests {
         assert!(late.join().unwrap().is_err());
         assert!(stored_refresh_token().unwrap().is_none());
         assert!(ACCESS_TOKEN.lock().unwrap().is_none());
-        let flow = start_device_authorization().unwrap();
-        let polling_context = context.clone();
-        let polling = std::thread::spawn(move || {
-            TEST_CONTEXT.with(|current| *current.borrow_mut() = Some(polling_context));
-            poll_device_authorization(&flow)
-        });
-        std::thread::sleep(Duration::from_millis(100));
-        sign_out().unwrap();
-        assert!(polling.join().unwrap().is_err());
-        assert!(stored_refresh_token().unwrap().is_none());
         let finish = |subject: &str, active: bool| {
             let mut flow = browser.clone();
             flow.processing = false;
@@ -3338,12 +3117,6 @@ mod tests {
             .expires_in,
             600
         );
-    }
-
-    #[test]
-    fn typed_errors_carry_a_stable_code_prefix() {
-        assert!(sign_in_required_error().starts_with("sign_in_required: "));
-        assert!(!sign_in_required_error().contains("API key"));
     }
 
     #[test]

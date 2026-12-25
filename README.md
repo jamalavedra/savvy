@@ -80,7 +80,7 @@ If your preferred microphone is disconnected before a meeting starts, Savvy uses
 
 Using a Bluetooth headset's microphone can reduce the headset's playback quality while it records. Select your computer's built-in microphone or a USB microphone if you want to keep Bluetooth playback quality.
 
-CI runs the full test suite on macOS and Windows, builds an unsigned Windows preview installer, and runs `cargo check` on Linux. Linux's native meeting integrations remain disabled. Automated checks do not verify audio devices or desktop behavior.
+CI runs the Rust tests, Clippy and the desktop fixtures on macOS and Windows, builds an unsigned Windows preview installer, and runs the frontend, backend and browser checks and `cargo check` on Linux. Pull requests that cannot change the desktop app skip macOS. Linux's native meeting integrations remain disabled. Automated checks do not verify audio devices or desktop behavior.
 
 ## Windows release acceptance
 
