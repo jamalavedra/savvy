@@ -1896,6 +1896,13 @@ pub fn take_prepared(id: &str) -> Result<(SessionView, String, String), String> 
     views.push(session.clone());
     Ok((session, url, token))
 }
+/// The service's answer to this meeting's last start or resume. `None` for a meeting with the
+/// user's own providers.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn connected_session(id: &str) -> Option<SessionView> {
+    let views = SESSION_VIEWS.lock().ok()?;
+    views.iter().find(|view| view.session_id == id).cloned()
+}
 
 pub fn meeting_context_request(
     session_id: uuid::Uuid,
