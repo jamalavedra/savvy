@@ -956,6 +956,14 @@ button.prepare-card-header[aria-expanded="true"] {
   transform: rotate(180deg);
 }
 
+.prepare-card-alert {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 13px 13px;
+}
+
 .document-list {
   display: flex;
   flex-direction: column;

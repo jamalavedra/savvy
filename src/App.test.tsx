@@ -642,6 +642,32 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: "Review brief" })).toBeVisible();
   });
 
+  it("names the file that stops a client folder from being read, until a retry succeeds", async () => {
+    const { clients } = await api.getDashboard();
+    const preparation = await api.getPreparationSnapshot(clients[0].id);
+    const indexProblem = "Contracts/signed.pdf has no readable text.";
+    vi.spyOn(api, "getPreparationSnapshot")
+      .mockResolvedValueOnce({
+        ...preparation,
+        client: { ...clients[0], indexStatus: "failed", indexProblem },
+      })
+      .mockResolvedValue(preparation);
+    render(<App />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Savvy could not read this folder");
+    expect(alert).toHaveTextContent(indexProblem);
+    expect(alert.closest(".prepare-card")).toHaveTextContent(clients[0].name);
+    fireEvent.click(
+      within(alert).getByRole("button", { name: "Retry reading folder" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Prepare brief" }),
+      ).toBeEnabled(),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("does not open readiness or drop the selected brief while preparation is loading", async () => {
     const snapshot = await api.getDashboard();
     const preparation = await api.getPreparationSnapshot(
