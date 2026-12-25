@@ -1592,20 +1592,10 @@ async fn rescan_client(
     let listing = tauri::async_runtime::spawn_blocking(move || list_source_scope(&root, client.id))
         .await
         .map_err(|error| error.to_string())?;
-    let documents = listing
-        .documents
-        .iter()
-        .map(|document| document.id)
-        .collect::<Vec<_>>();
-    {
-        // Compare and save under one lock, so nothing can replace the rows in between.
-        let mut storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
-        if listing.readiness.index_status == IndexStatus::Ready
-            && storage.indexed_documents(client.id) == Some(documents.as_slice())
-        {
-            return commit_client_scan(&mut storage, client.id, &listing.readiness, None);
-        }
+    if let Some(saved) = commit_unchanged_documents(state, client.id, &listing)? {
+        return Ok(saved);
     }
+    let documents = listing.document_ids();
     let (readiness, chunks) = tauri::async_runtime::spawn_blocking(move || {
         read_source_scope(
             &client.folder_path,
@@ -1616,10 +1606,38 @@ async fn rescan_client(
     })
     .await
     .map_err(|error| error.to_string())?;
+    commit_read_documents(state, client.id, documents, &readiness, &chunks)
+}
+
+/// Saves a scan that listed the documents this launch already stored rows from. Returns `None`
+/// if they have to be read.
+fn commit_unchanged_documents(
+    state: &AppState,
+    client_id: Uuid,
+    listing: &SourceListing,
+) -> Result<Option<ClientWorkspace>, String> {
+    // Compare and save under one lock, so nothing can replace the rows in between.
     let mut storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
-    let saved = commit_client_scan(&mut storage, client.id, &readiness, Some(&chunks))?;
+    if listing.readiness.index_status != IndexStatus::Ready
+        || storage.indexed_documents(client_id) != Some(listing.document_ids().as_slice())
+    {
+        return Ok(None);
+    }
+    commit_client_scan(&mut storage, client_id, &listing.readiness, None).map(Some)
+}
+
+/// Saves a scan that read the documents, and records which ones its rows came from.
+fn commit_read_documents(
+    state: &AppState,
+    client_id: Uuid,
+    documents: Vec<Uuid>,
+    readiness: &SourceReadiness,
+    chunks: &[IndexedSourceChunk],
+) -> Result<ClientWorkspace, String> {
+    let mut storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
+    let saved = commit_client_scan(&mut storage, client_id, readiness, Some(chunks))?;
     let indexed = (readiness.index_status == IndexStatus::Ready).then_some(documents);
-    storage.set_indexed_documents(client.id, indexed);
+    storage.set_indexed_documents(client_id, indexed);
     Ok(saved)
 }
 
@@ -1663,6 +1681,12 @@ struct SourceListing {
     documents: Vec<SourceDocument>,
     /// What listing left of the 60 seconds it shares with reading.
     time_left: std::time::Duration,
+}
+
+impl SourceListing {
+    fn document_ids(&self) -> Vec<Uuid> {
+        self.documents.iter().map(|document| document.id).collect()
+    }
 }
 
 fn list_source_scope(root: &Path, scope_id: Uuid) -> SourceListing {
@@ -2343,17 +2367,23 @@ fn fetched(source: &SourceRecord) -> Result<FetchedSource, String> {
     Ok(value)
 }
 
+/// Does what `rescan_client` does, but blocks, and saves nothing if the scan fails.
 fn reindex_client(
     state: &AppState,
     client_id: Uuid,
     root: &Path,
 ) -> Result<ClientWorkspace, String> {
-    let (readiness, chunks) = scan_source_scope(root, ContextSourceKind::Client, client_id);
+    let listing = list_source_scope(root, client_id);
+    if let Some(saved) = commit_unchanged_documents(state, client_id, &listing)? {
+        return Ok(saved);
+    }
+    let documents = listing.document_ids();
+    let (readiness, chunks) =
+        read_source_scope(root, ContextSourceKind::Client, client_id, listing);
     if readiness.index_status != IndexStatus::Ready {
         return Err("client folder could not be indexed after source refresh".into());
     }
-    let mut storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
-    commit_client_scan(&mut storage, client_id, &readiness, Some(&chunks))
+    commit_read_documents(state, client_id, documents, &readiness, &chunks)
 }
 
 #[tauri::command]
@@ -2529,7 +2559,7 @@ async fn refresh_connected_sources(
     app: AppHandle,
 ) -> Result<Vec<SourceRefresh>, String> {
     run_app_command(app, move |_, state| {
-        refresh_connected_sources_inner(state, &client_id)
+        refresh_connected_sources_inner(state, &client_id, fetched)
     })
     .await
 }
@@ -2537,6 +2567,7 @@ async fn refresh_connected_sources(
 fn refresh_connected_sources_inner(
     state: &AppState,
     client_id: &str,
+    fetch: impl Fn(&SourceRecord) -> Result<FetchedSource, String>,
 ) -> Result<Vec<SourceRefresh>, String> {
     let mut client = find_client(state, client_id)?;
     let mut results = Vec::new();
@@ -2547,7 +2578,7 @@ fn refresh_connected_sources_inner(
             account_id: item.account_id.clone(),
             record_id: item.record_id.clone(),
         };
-        let outcome = fetched(&request).and_then(|record| {
+        let outcome = fetch(&request).and_then(|record| {
             let hash = write_source_copy(
                 &client.folder_path,
                 &item.relative_path,
@@ -7539,7 +7570,8 @@ mod tests {
                 .pop()
                 .unwrap()
         };
-        let refresh = refresh_connected_sources_inner(&state, &client.id.to_string()).unwrap();
+        let refresh =
+            refresh_connected_sources_inner(&state, &client.id.to_string(), fetched).unwrap();
         assert_eq!(refresh.len(), sources.len());
         assert!(refresh.iter().all(|item| item.status
             == if fixture.phase == "fresh" {
@@ -9279,15 +9311,51 @@ mod tests {
             snapshot.client.unwrap()
         }
 
+        fn scan_reads_documents(&self) -> bool {
+            self.reads_documents(|| assert_eq!(self.scan().index_status, IndexStatus::Ready))
+        }
+
         /// Whether a scan reads the documents. Rows deleted through a second connection, which
         /// the app cannot know about, come back only if it does.
-        fn scan_reads_documents(&self) -> bool {
+        fn reads_documents(&self, scan: impl FnOnce()) -> bool {
             Storage::open(&self.root.join("desktop.sqlite"))
                 .unwrap()
                 .replace_source_scope(ContextSourceKind::Client, self.client.id, &[])
                 .unwrap();
-            assert_eq!(self.scan().index_status, IndexStatus::Ready);
+            scan();
             !self.rows(&self.storage()).0.is_empty()
+        }
+
+        /// Connects Notion pages "0", "1" and so on, each with a saved copy in the folder.
+        fn connect(&self, pages: usize) {
+            let mut client = self.storage().list_clients().unwrap().remove(0);
+            client.connected_sources = (0..pages)
+                .map(|page| {
+                    let relative_path = PathBuf::from(format!("savvy-source-{page}.md"));
+                    fs::write(client.folder_path.join(&relative_path), "Saved").unwrap();
+                    ConnectedSource {
+                        provider: "notion".into(),
+                        kind: "page".into(),
+                        account_id: "account-1".into(),
+                        record_id: page.to_string(),
+                        title: format!("Page {page}"),
+                        url: String::new(),
+                        modified_at: None,
+                        relative_path,
+                        content_hash: Some(sha256("Saved")),
+                        refreshed_at: Some(DateTime::UNIX_EPOCH),
+                    }
+                })
+                .collect();
+            self.storage().save_client(&client).unwrap();
+        }
+
+        fn refresh(
+            &self,
+            fetch: impl Fn(&SourceRecord) -> Result<FetchedSource, String>,
+        ) -> Result<Vec<SourceRefresh>, String> {
+            let state = self.app.state::<AppState>();
+            refresh_connected_sources_inner(&state, &self.client.id.to_string(), fetch)
         }
 
         /// Everything a meeting takes from the stored rows.
@@ -9314,6 +9382,108 @@ mod tests {
             *self.storage() = Storage::in_memory().unwrap();
             fs::remove_dir_all(self.root).unwrap();
         }
+    }
+
+    fn page(record: &SourceRecord, content: &str) -> FetchedSource {
+        FetchedSource {
+            provider: record.provider.clone(),
+            kind: record.kind.clone(),
+            account_id: record.account_id.clone(),
+            record_id: record.record_id.clone(),
+            title: format!("New {}", record.record_id),
+            url: "https://example.com/page".into(),
+            modified_at: None,
+            content: content.into(),
+        }
+    }
+
+    #[test]
+    fn a_refresh_reports_and_saves_every_record_in_order() {
+        let scanned = ScannedClient::new();
+        scanned.connect(6);
+        let file = |page: usize| {
+            let name = format!("savvy-source-{page}.md");
+            scanned.client.folder_path.join(name)
+        };
+        fs::write(file(2), "My edits").unwrap();
+        fs::remove_file(file(3)).unwrap();
+        let results = scanned.refresh(|record| match record.record_id.as_str() {
+            "0" => {
+                // The first record answers last.
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                Ok(page(record, "Changed"))
+            }
+            id @ ("1" | "4") => Err(format!("page {id} is offline")),
+            _ => Ok(page(record, "Saved")),
+        });
+        let results = results.unwrap();
+
+        let edited = "local copy was edited; its changes were preserved";
+        let expected = [
+            ("New 0", "fresh", true, None),
+            ("Page 1", "failed", true, Some("page 1 is offline")),
+            ("Page 2", "conflict", true, Some(edited)),
+            ("Page 3", "failed", false, Some("local copy is missing")),
+            ("Page 4", "failed", true, Some("page 4 is offline")),
+            ("New 5", "fresh", true, None),
+        ];
+        let saved = scanned.storage().list_clients().unwrap().remove(0);
+        assert_eq!((results.len(), saved.connected_sources.len()), (6, 6));
+        for (index, (title, status, available, error)) in expected.into_iter().enumerate() {
+            let (result, item) = (&results[index], &saved.connected_sources[index]);
+            assert_eq!((result.title.as_str(), result.status), (title, status));
+            assert_eq!(result.saved_copy_available, available, "{title}");
+            assert_eq!(result.error.as_deref(), error);
+            assert_eq!(item.record_id, index.to_string());
+            assert_eq!(item.title, title);
+            assert_eq!(item.refreshed_at, result.refreshed_at);
+            let refreshed = item.refreshed_at != Some(DateTime::UNIX_EPOCH);
+            assert_eq!(refreshed, status == "fresh", "{title}");
+        }
+        assert_eq!(fs::read_to_string(file(0)).unwrap(), "Changed");
+        assert_eq!(fs::read_to_string(file(2)).unwrap(), "My edits");
+        scanned.assert_rows_match_a_full_scan();
+        scanned.remove();
+    }
+
+    #[test]
+    fn a_refresh_reads_the_documents_only_after_a_change() {
+        let scanned = ScannedClient::new();
+        scanned.connect(2);
+        let file = |name: &str| scanned.client.folder_path.join(name);
+        let refresh = |content: &str| {
+            let results = scanned.refresh(|record| Ok(page(record, content))).unwrap();
+            assert!(results.iter().all(|result| result.status == "fresh"));
+        };
+        let steps: [(&str, &dyn Fn(), bool); 5] = [
+            ("first refresh after launch", &|| refresh("Saved"), true),
+            ("unchanged records", &|| refresh("Saved"), false),
+            (
+                "failed records",
+                &|| drop(scanned.refresh(|_| Err("offline".into())).unwrap()),
+                false,
+            ),
+            ("changed records", &|| refresh("Changed"), true),
+            (
+                "edited document",
+                &|| {
+                    fs::write(file("notes.md"), "Edited.").unwrap();
+                    refresh("Changed");
+                },
+                true,
+            ),
+        ];
+        for (step, apply, reads) in steps {
+            assert_eq!(scanned.reads_documents(apply), reads, "{step}");
+            if reads {
+                scanned.assert_rows_match_a_full_scan();
+            }
+            assert!(!scanned.scan_reads_documents(), "scan after {step}");
+        }
+        fs::write(file("empty.md"), "").unwrap();
+        let unreadable = scanned.refresh(|record| Ok(page(record, "Changed")));
+        assert!(unreadable.err().unwrap().contains("could not be indexed"));
+        scanned.remove();
     }
 
     #[test]
@@ -9403,13 +9573,9 @@ mod tests {
             };
             save_connected_source(&mut storage, client, "savvy-source.md".into(), record).unwrap();
         };
-        let changes: [(&str, &dyn Fn()); 4] = [
+        let changes: [(&str, &dyn Fn()); 3] = [
             ("import", &import),
             ("import of the same record", &import),
-            ("refresh", &|| {
-                let state = scanned.app.state::<AppState>();
-                reindex_client(&state, scanned.client.id, &scanned.client.folder_path).unwrap();
-            }),
             ("removal", &|| {
                 let id = scanned.client.id.to_string();
                 remove_client_context(id, scanned.app.state()).unwrap();
