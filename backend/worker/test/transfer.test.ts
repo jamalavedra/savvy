@@ -415,7 +415,7 @@ test("an export over 16 MiB uploads equal parts and restores to the source", asy
   assertSameFiles(restored, large);
 });
 
-test("VPS files import into the object, export to R2 and restore to files the Node backend serves", async () => {
+test("Node files import into the object, export to R2 and restore to files the Node backend serves", async () => {
   await server.reset();
   send = adminSender((await server.listen()).url.href, ADMIN_TOKEN);
   const { manifest } = await importFiles(source, send);
