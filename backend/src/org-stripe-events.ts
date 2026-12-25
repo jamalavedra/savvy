@@ -10,6 +10,7 @@ import {
 } from "./org-billing.js";
 import {
   applyRetirementPlan,
+  endUncreatedCheckout,
   findCheckout,
   organizationCustomer,
   recordOrganizationCheckout,
@@ -588,12 +589,16 @@ export async function refreshOrganizationLocked(
 ) {
   requireLock(state, org);
   const customer = organizationCustomer(state, org);
-  if (!customer) return;
   const pending = state.db
     .prepare<[bigint], Checkout>(
       "SELECT * FROM organization_checkouts WHERE organization_id=? AND state IN ('pending','payment_pending','unknown') ORDER BY updated_at_ms LIMIT 1",
     )
     .all(org);
+  if (!customer) {
+    // Stripe has no checkout for a team it does not know.
+    for (const row of pending) endUncreatedCheckout(state, row.id);
+    return;
+  }
   for (const row of pending) {
     const session = row.stripe_session_id
       ? await get(

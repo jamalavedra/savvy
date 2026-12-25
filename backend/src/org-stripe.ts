@@ -199,6 +199,25 @@ export function recordOrganizationCheckout(
     attemptId: row.request_key,
   };
 }
+/**
+ * Ends a purchase for which Stripe has no checkout, so the team can start another.
+ * Its key is not sent after 23 hours. Should a checkout still appear, nobody can pay
+ * it, because its address was never given out.
+ */
+export function endUncreatedCheckout(state: ServiceState, id: bigint) {
+  return transition(
+    state.db,
+    "organization_checkouts",
+    ["pending", "unknown"],
+    "failed",
+    {
+      set: "updated_at_ms=?",
+      where: "id=? AND stripe_session_id IS NULL AND created_at_ms<=?",
+      params: [state.clock(), id, state.clock() - 23n * 3_600_000n],
+    },
+  );
+}
+/** Finds a purchase's checkout at Stripe. A complete search without one can end it. */
 export async function findCheckout(
   state: ServiceState,
   row: Checkout,
@@ -214,7 +233,7 @@ export async function findCheckout(
     if (cursor) query.set("starting_after", stripeId(cursor));
     const result = await get(state, `checkout/sessions?${query}`),
       data = result.data;
-    if (!Array.isArray(data))
+    if (!Array.isArray(data) || typeof result.has_more !== "boolean")
       throw new ApiError(
         "provider_unavailable",
         "invalid checkout reconciliation response",
@@ -228,12 +247,13 @@ export async function findCheckout(
       )
         return session;
     }
-    if (result.has_more !== true) {
+    if (!result.has_more) {
       state.db
         .prepare(
           "UPDATE organization_checkouts SET search_cursor=NULL WHERE id=?",
         )
         .run(row.id);
+      endUncreatedCheckout(state, row.id);
       return undefined;
     }
     if (!data.length)
@@ -336,12 +356,16 @@ export async function organizationCheckout(
         .immediate();
       row = checkoutRow(state, org, body.requestKey)!;
     }
-    if (["failed", "expired"].includes(row.state))
+    let customer = organizationCustomer(state, org);
+    if (
+      ["failed", "expired"].includes(row.state) ||
+      // Stripe has no checkout for a team it does not know.
+      (!customer && endUncreatedCheckout(state, row.id))
+    )
       throw new ApiError(
         "result_unavailable",
         "this checkout attempt ended; create a new attempt",
       );
-    let customer = organizationCustomer(state, org);
     if (!customer) {
       requireOwner(state.db, actor, org);
       const response = await post(
@@ -370,8 +394,8 @@ export async function organizationCheckout(
     if (!session) {
       if (state.clock() - row.created_at_ms >= 23n * 3_600_000n)
         throw new ApiError(
-          "payment_pending",
-          "an old purchase outcome must be reconciled before another purchase",
+          "result_unavailable",
+          "this checkout attempt ended; create a new attempt",
         );
       requireOwner(state.db, actor, org);
       transition(
@@ -380,7 +404,8 @@ export async function organizationCheckout(
         ["pending", "unknown"],
         "unknown",
         {
-          set: "updated_at_ms=?",
+          // A search that stopped halfway would go on past this newer checkout.
+          set: "updated_at_ms=?,search_cursor=NULL",
           where: "id=?",
           params: [state.clock(), row.id],
         },

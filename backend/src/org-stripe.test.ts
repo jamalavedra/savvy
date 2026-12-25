@@ -19,7 +19,10 @@ import {
   organizationPortal,
   updateSeatQuantity,
 } from "./org-stripe.js";
-import { refreshOrganizationLocked } from "./org-stripe-events.js";
+import {
+  refreshOrganizationForAccount,
+  refreshOrganizationLocked,
+} from "./org-stripe-events.js";
 
 async function fixture(t: TestContext) {
   const calls: {
@@ -29,7 +32,8 @@ async function fixture(t: TestContext) {
     form: URLSearchParams;
   }[] = [];
   let rejectCheckout = false,
-    unknownCheckout = false;
+    unknownCheckout = false,
+    loseCheckout = false;
   let quantity = 2,
     quantityFailure = 0;
   const sessions = new Map<string, StripeObject>();
@@ -100,9 +104,20 @@ async function fixture(t: TestContext) {
         url: "https://checkout.stripe.com/c/team",
       };
       sessions.set(id, body);
-    } else if (path === "/v1/checkout/sessions" && req.method === "GET")
-      body = { data: [...sessions.values()], has_more: false };
-    else if (path.startsWith("/v1/checkout/sessions/"))
+      if (loseCheckout) {
+        res.writeHead(503).end();
+        return;
+      }
+    } else if (path === "/v1/checkout/sessions" && req.method === "GET") {
+      // Newest first, 100 to a page, like Stripe.
+      const after = url.searchParams.get("starting_after"),
+        all = [...sessions.values()].reverse(),
+        from = all.findIndex((session) => session.id === after) + 1;
+      body = {
+        data: all.slice(from, from + 100),
+        has_more: all.length > from + 100,
+      };
+    } else if (path.startsWith("/v1/checkout/sessions/"))
       body = sessions.get(path.split("/").at(-1)!) ?? {};
     else if (path === "/v1/subscriptions/sub_old")
       body = {
@@ -220,7 +235,30 @@ async function fixture(t: TestContext) {
     unknown: (value: boolean) => {
       unknownCheckout = value;
     },
+    lose: (value: boolean) => {
+      loseCheckout = value;
+    },
+    /** One more checkout than a single search reads. */
+    fillSearch: () => {
+      for (let i = 0; i <= 800; i++) sessions.set(`cs_${i}`, { id: `cs_${i}` });
+    },
+    creations: () =>
+      calls.filter(
+        (c) => c.path === "/v1/checkout/sessions" && c.method === "POST",
+      ).length,
   };
+}
+
+/** A purchase whose request to Stripe failed before a checkout was asked for. */
+function addPendingCheckout(
+  h: Awaited<ReturnType<typeof fixture>>,
+  key: string,
+) {
+  h.db
+    .prepare(
+      "INSERT INTO organization_checkouts(organization_id,request_key,quantity,price_id,return_url,stripe_idempotency_key,state,created_at_ms,updated_at_ms) VALUES(?,?,2,'price_monthly','https://savvy.test/team','fixed','pending',?,?)",
+    )
+    .run(h.org, key, h.now(), h.now());
 }
 
 test("organization and account customers and billing locks are exclusive even with equal numeric IDs", async (t) => {
@@ -355,31 +393,62 @@ test("unknown checkout outcomes keep a durable barrier and retry only the origin
   assert.equal(h.state.billingInFlight.size, 0);
 });
 
-test("an unknown attempt outside Stripe's retained-key window cannot silently create a new purchase", async (t) => {
+test("an attempt outside Stripe's retained-key window ends only once a complete search finds no checkout", async (t) => {
   const h = await fixture(t);
+  const buy = (requestKey: string) =>
+    organizationCheckout(h.state, 1n, h.org, { quantity: 2, requestKey });
   h.unknown(true);
-  await assert.rejects(
-    organizationCheckout(h.state, 1n, h.org, {
-      quantity: 2,
-      requestKey: "old",
-    }),
-  );
+  await assert.rejects(buy("old"));
   h.unknown(false);
+  h.fillSearch();
   h.advance(24n * 3_600_000n);
-  await assert.rejects(
+  await assert.rejects(buy("old"), { code: "payment_pending" });
+  await assert.rejects(buy("new"), { code: "payment_pending" });
+  await assert.rejects(buy("old"), { code: "result_unavailable" });
+  assert.equal(h.creations(), 1);
+  await buy("new");
+  assert.equal(h.creations(), 2);
+});
+
+test("a checkout whose reply was lost is found again, although an earlier search stopped halfway", async (t) => {
+  const h = await fixture(t);
+  h.tx(() => bindCustomer(h.db, "organization", h.org, "cus_team"));
+  const buy = () =>
     organizationCheckout(h.state, 1n, h.org, {
       quantity: 2,
-      requestKey: "old",
-    }),
-    { code: "payment_pending" },
-  );
-  assert.equal(
-    h.calls.filter(
-      (c) => c.path === "/v1/checkout/sessions" && c.method === "POST",
-    ).length,
-    1,
-  );
+      requestKey: "lost",
+    });
+  addPendingCheckout(h, "lost");
+  h.fillSearch();
+  const release = acquireBilling(h.state, `org:${h.org}`);
+  await assert.rejects(refreshOrganizationLocked(h.state, h.org), {
+    code: "payment_pending",
+  });
+  release();
+  h.lose(true);
+  await assert.rejects(buy(), { code: "provider_unavailable" });
+  h.lose(false);
+  h.advance(24n * 3_600_000n);
+  assert.equal((await buy()).url, "https://checkout.stripe.com/c/team");
+  assert.equal(h.creations(), 1);
 });
+
+for (const customer of [false, true])
+  test(`reading a team ends an old purchase Stripe never created, ${customer ? "with" : "without"} a customer`, async (t) => {
+    const h = await fixture(t);
+    if (customer)
+      h.tx(() => bindCustomer(h.db, "organization", h.org, "cus_team"));
+    addPendingCheckout(h, "never-created");
+    const read = async (ms: bigint) => {
+      h.advance(ms);
+      await refreshOrganizationForAccount(h.state, 1n);
+      return h.db.prepare("SELECT state FROM organization_checkouts").get();
+    };
+    assert.deepEqual(await read(23n * 3_600_000n - 5_000n), {
+      state: "pending",
+    });
+    assert.deepEqual(await read(5_000n), { state: "failed" });
+  });
 
 test("definitive checkout rejection ends only that intent and team portal uses only the team customer", async (t) => {
   const h = await fixture(t);
