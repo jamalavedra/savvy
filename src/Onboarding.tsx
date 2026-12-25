@@ -171,24 +171,22 @@ export default function Onboarding({ onComplete }: { onComplete: () => void }) {
 
   const settled = microphone === "granted" && screen === "granted";
 
-  // Watch for permission changes made in System Settings while setup stays open.
+  // Watch for permission changes made in System Settings while setup stays open. The
+  // watch also goes on after failed checks, so setup recovers when they work again.
   useEffect(() => {
     if (step !== "permissions" || !isMacos || settled) return;
     let failures = 0;
     let stopped = false;
     const poll = async () => {
-      if (stopped) return;
       const reading = await readPermissions();
       if (stopped) return;
       if (!reading) {
         failures += 1;
-        if (failures < MAX_CONSECUTIVE_CHECK_FAILURES) return;
-        stopped = true;
-        window.clearInterval(timer);
-        setError(CHECK_FAILED);
+        if (failures === MAX_CONSECUTIVE_CHECK_FAILURES) setError(CHECK_FAILED);
         return;
       }
       failures = 0;
+      setError((current) => (current === CHECK_FAILED ? null : current));
       // Promote only. The user may be part way through granting in System
       // Settings, and a row must not snap back to "Allow" under them.
       if (reading.mic) setMicrophone("granted");
