@@ -1,4 +1,4 @@
-use calamine::{open_workbook_auto, Reader};
+use calamine::{open_workbook_auto, Data, Reader};
 use quick_xml::{events::Event, Reader as XmlReader};
 use savvy_domain::{DocumentKind, SourceLocator};
 use std::{
@@ -348,12 +348,7 @@ fn extract_xlsx(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionError> {
             let row_start = first_row + (batch * 50) as u32;
             let rendered: Vec<String> = rows
                 .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                })
+                .map(|row| row.iter().map(cell_text).collect::<Vec<_>>().join(" | "))
                 .collect();
             sections.push(tabular_section(
                 &sheet_name,
@@ -365,6 +360,34 @@ fn extract_xlsx(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionError> {
         }
     }
     Ok(sections)
+}
+
+/// A cell as text. Excel stores a date as a number of days, and calamine prints that number.
+fn cell_text(cell: &Data) -> String {
+    let Data::DateTime(stored) = cell else {
+        return cell.to_string();
+    };
+    let days = stored.as_f64();
+    if stored.is_duration() {
+        let sign = if days < 0.0 { "-" } else { "" };
+        let seconds = (days.abs() * 86_400.0).round() as u64;
+        let (minutes, seconds) = (seconds / 60, seconds % 60);
+        return format!("{sign}{}:{:02}:{seconds:02}", minutes / 60, minutes % 60);
+    }
+    // Excel's last date, the end of 9999, is day 2,958,465.
+    if !(0.0..2_958_466.0).contains(&days) {
+        return cell.to_string();
+    }
+    let (year, month, day, hour, minute, second, _) = stored.to_ymd_hms_milli();
+    let date = format!("{year}-{month:02}-{day:02}");
+    let time = format!("{hour:02}:{minute:02}:{second:02}");
+    if days < 1.0 {
+        time
+    } else if (hour, minute, second) == (0, 0, 0) {
+        date
+    } else {
+        format!("{date}T{time}")
+    }
 }
 
 fn extract_pdf(path: &Path) -> Result<Vec<ExtractedSection>, ExtractionError> {
@@ -594,42 +617,74 @@ mod tests {
         }
     }
 
+    fn write_zip(path: &Path, parts: &[(&str, &str)]) {
+        let mut archive = zip::ZipWriter::new(File::create(path).unwrap());
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, content) in parts {
+            archive.start_file(*name, options).unwrap();
+            archive.write_all(content.as_bytes()).unwrap();
+        }
+        archive.finish().unwrap();
+    }
+
+    /// The parts of a workbook with one sheet. Cell style 1 is a date, 2 a date with a time,
+    /// 3 a time and 4 a duration.
+    fn workbook(sheet: &str) -> [(&str, &str); 5] {
+        [
+            (
+                "_rels/.rels",
+                r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/styles.xml",
+                r#"<styleSheet><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="22"/><xf numFmtId="20"/><xf numFmtId="46"/></cellXfs></styleSheet>"#,
+            ),
+            ("xl/worksheets/sheet1.xml", sheet),
+        ]
+    }
+
     #[test]
     fn xlsx_locators_use_the_worksheet_row_numbers() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("offset.xlsx");
-        let mut archive = zip::ZipWriter::new(File::create(&path).unwrap());
-        let entries = [
-            (
-                "[Content_Types].xml",
-                r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#,
-            ),
-            (
-                "_rels/.rels",
-                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
-            ),
-            (
-                "xl/workbook.xml",
-                r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
-            ),
-            (
-                "xl/_rels/workbook.xml.rels",
-                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
-            ),
-            (
-                "xl/worksheets/sheet1.xml",
-                r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="10"><c r="A10" t="inlineStr"><is><t>late</t></is></c></row></sheetData></worksheet>"#,
-            ),
-        ];
-        for (name, body) in entries {
-            archive.start_file(name, SimpleFileOptions::default()).unwrap();
-            archive.write_all(body.as_bytes()).unwrap();
-        }
-        archive.finish().unwrap();
+        let sheet = r#"<worksheet><sheetData><row r="10"><c r="A10" t="inlineStr"><is><t>late</t></is></c></row></sheetData></worksheet>"#;
+        write_zip(&path, &workbook(sheet));
         let sections = extract_document(&path, DocumentKind::Xlsx).unwrap();
         assert_eq!(sections[0].locator.row_start, Some(10));
         assert_eq!(sections[0].locator.row_end, Some(10));
         assert_eq!(sections[0].text.trim(), "late");
+    }
+
+    #[test]
+    fn xlsx_dates_and_durations_are_not_read_as_serial_numbers() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("schedule.xlsx");
+        for (style, number, expected) in [
+            (1, "45292", "2024-01-01"),
+            (2, "45292.395833333336", "2024-01-01T09:30:00"),
+            (3, "0.75", "18:00:00"),
+            (4, "1.5", "36:00:00"),
+            (4, "-0.0625", "-1:30:00"),
+            (0, "45292", "45292"),
+            // Excel has no date for this number.
+            (1, "20240101", "20240101"),
+        ] {
+            let sheet = format!(
+                r#"<worksheet><sheetData><row r="1"><c r="A1" s="{style}"><v>{number}</v></c></row></sheetData></worksheet>"#
+            );
+            write_zip(&path, &workbook(&sheet));
+            let sections = extract_document(&path, DocumentKind::Xlsx).unwrap();
+            assert_eq!(sections[0].text.trim(), expected);
+        }
     }
 
     #[test]
