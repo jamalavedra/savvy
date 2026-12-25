@@ -835,15 +835,18 @@ fn choose_healthy_provider(
 }
 
 /// The provider to save at startup in place of the chosen one: another that is signed in, if the
-/// chosen one is not installed. A provider that is only signed out stays the user's choice.
+/// chosen one is not installed. A provider that is only signed out stays the user's choice, so
+/// `check` runs only if the chosen one is missing: the window cannot react until it is done.
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn replacement_provider(
     chosen: &str,
-    providers: &[ProviderHealth],
     is_installed: impl Fn(&str) -> bool,
+    check: impl FnOnce() -> Vec<ProviderHealth>,
 ) -> Option<String> {
-    let provider = choose_healthy_provider(chosen, providers).ok()?;
-    (provider != chosen && !is_installed(chosen)).then_some(provider)
+    if is_installed(chosen) {
+        return None;
+    }
+    choose_healthy_provider(chosen, &check()).ok()
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -7788,16 +7791,17 @@ pub fn run() {
             let mut settings = settings::load(&settings_path);
             managed::configure_funding_preferences(settings.managed_funding_preferences.clone());
             apply_native_theme(app.handle(), &settings.theme);
-            let provider_health = match settings.service_mode {
-                ServiceMode::Managed => Vec::new(),
-                ServiceMode::Byok => recommendation_provider_status(),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            let replacement = match settings.service_mode {
+                ServiceMode::Managed => None,
+                ServiceMode::Byok => replacement_provider(
+                    &settings.recommendation_provider,
+                    |provider| provider_process::find(provider).is_ok(),
+                    recommendation_provider_status,
+                ),
             };
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            if let Some(provider) = replacement_provider(
-                &settings.recommendation_provider,
-                &provider_health,
-                |provider| provider_process::find(provider).is_ok(),
-            ) {
+            if let Some(provider) = replacement {
                 log::info!("selected authenticated recommendation provider provider={provider}");
                 settings.recommendation_provider = provider;
                 if let Err(error) = settings::save(&settings_path, &settings) {
@@ -7828,7 +7832,8 @@ pub fn run() {
                 settings_path,
                 granted_paths: Mutex::default(),
                 early_records: Mutex::default(),
-                provider_health: Mutex::new(provider_health),
+                // Filled by the checklist in front of every meeting.
+                provider_health: Mutex::default(),
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 codex_server: Mutex::new(None),
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -11415,8 +11420,13 @@ mod tests {
             message: String::new(),
         };
         let providers = [health("codex", false), health("claude", true)];
-        let replacement =
-            |chosen, installed| replacement_provider(chosen, &providers, |_| installed);
+        let replacement = |chosen, installed: bool| {
+            let check = || {
+                assert!(!installed, "the window would wait for a check nobody needs");
+                providers.to_vec()
+            };
+            replacement_provider(chosen, |_| installed, check)
+        };
         assert_eq!(replacement("codex", true), None);
         // Someone who only has Claude does not have to change the default first.
         assert_eq!(replacement("codex", false).as_deref(), Some("claude"));
