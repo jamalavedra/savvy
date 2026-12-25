@@ -5,9 +5,11 @@ import type { ServiceState } from "./state.js";
 import { ApiError, json } from "./errors.js";
 import {
   AudioRelay,
+  HANDSHAKE_MS,
   MAX_AUDIO,
   MAX_TRANSCRIPT,
   byteLength,
+  upgradeFailure,
   type Frame,
   type RelaySocket,
 } from "./audio-relay.js";
@@ -89,12 +91,17 @@ function nodeSocket(socket: WebSocket, limit: number): RelaySocket {
 function connectSupplier(url: string, authorization: string) {
   const socket = new WebSocket(url, {
     headers: { Authorization: authorization },
-    handshakeTimeout: 10_000,
+    handshakeTimeout: HANDSHAKE_MS,
     perMessageDeflate: false,
     maxPayload: MAX_TRANSCRIPT,
     followRedirects: false,
   });
-  return nodeSocket(socket, MAX_AUDIO);
+  const supplier = nodeSocket(socket, MAX_AUDIO);
+  socket.on("unexpected-response", (_request, response) => {
+    supplier.refusedStatus = response.statusCode;
+    socket.terminate();
+  });
+  return supplier;
 }
 
 function rejectUpgrade(socket: Duplex, error: ApiError) {
@@ -143,12 +150,7 @@ export function attachAudio(server: Server, state: ServiceState) {
         relay.open(ticket, nodeSocket(client, MAX_TRANSCRIPT));
       });
     } catch (error) {
-      rejectUpgrade(
-        socket,
-        error instanceof ApiError
-          ? error
-          : new ApiError("internal", "audio upgrade failed"),
-      );
+      rejectUpgrade(socket, upgradeFailure(error));
     } finally {
       clearTimeout(timer);
       upgrades.delete(socket);

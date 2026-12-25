@@ -1,6 +1,7 @@
 import { Alert, Button, Input } from "./ui";
 import { useEffect, useRef, useState } from "react";
 import AudioCheck from "./AudioCheck";
+import FolderAlert from "./FolderAlert";
 import {
   getAppStatus,
   getRecommendationProviderStatus,
@@ -8,7 +9,7 @@ import {
   managedAccount,
   managedBalance,
 } from "./lib/api";
-import type { AppSettings } from "./types";
+import type { AppSettings, ClientWorkspace } from "./types";
 
 type Reading = {
   microphone: string;
@@ -23,6 +24,7 @@ type Reading = {
 export default function MeetingReadiness({
   settings,
   clientName,
+  folder,
   busy,
   onBack,
   onStart,
@@ -30,6 +32,8 @@ export default function MeetingReadiness({
 }: {
   settings: AppSettings;
   clientName: string;
+  /** The client folder that the meeting uses. A general meeting has none. */
+  folder?: { client: ClientWorkspace; reading: boolean; onRead: () => void };
   busy: boolean;
   onBack: () => void;
   onStart: () => void;
@@ -105,14 +109,15 @@ export default function MeetingReadiness({
           result.transcription = result.eligible
             ? "API key configured"
             : "API key required";
-          result.assistanceAvailable = Boolean(
-            provider.find(
-              (item) => item.provider === settings.recommendationProvider,
-            )?.available,
+          // A meeting falls back to the other tool when the selected one is not ready.
+          result.assistanceAvailable = provider.some(
+            (item) => item.available && item.credentialPresent,
           );
           result.assistance = result.assistanceAvailable
             ? "Provider available"
-            : "Provider unavailable";
+            : provider.some((item) => item.available)
+              ? "Provider sign-in required"
+              : "Provider unavailable";
         }
         if (!disposed) setReading(result);
       } catch (reason) {
@@ -129,7 +134,6 @@ export default function MeetingReadiness({
     managed,
     settings.microphoneOnly,
     settings.transcriptionProvider,
-    settings.recommendationProvider,
     revision,
   ]);
 
@@ -164,8 +168,27 @@ export default function MeetingReadiness({
           <dt>AI assistance</dt>
           <dd>{reading?.assistance ?? pending}</dd>
         </div>
+        {folder && (
+          <div>
+            <dt>Client documents</dt>
+            <dd>
+              {folder.reading
+                ? "Checking…"
+                : folder.client.indexStatus === "failed"
+                  ? "Not up to date"
+                  : "Up to date"}
+            </dd>
+          </div>
+        )}
       </dl>
       {error && <Alert role="alert">Could not check readiness: {error}</Alert>}
+      {folder && !folder.reading && (
+        <FolderAlert
+          client={folder.client}
+          disabled={busy}
+          onRetry={folder.onRead}
+        />
+      )}
       <p>
         {reading?.allowance != null &&
           `${Math.floor(reading.allowance / 60000)} minutes available. `}
@@ -188,7 +211,10 @@ export default function MeetingReadiness({
       <div className="onboarding-actions">
         <Button
           disabled={busy || audioOpen}
-          onClick={() => setRevision((value) => value + 1)}
+          onClick={() => {
+            setRevision((value) => value + 1);
+            folder?.onRead();
+          }}
         >
           Recheck
         </Button>
@@ -230,6 +256,7 @@ export default function MeetingReadiness({
           disabled={
             busy ||
             audioOpen ||
+            folder?.reading ||
             !reading?.eligible ||
             (!reading.assistanceAvailable && !allowUnavailableAI)
           }

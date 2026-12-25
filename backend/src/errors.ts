@@ -42,6 +42,13 @@ export class ApiError extends Error {
   }
 }
 
+/** What a log may say about an unexpected error: its text can quote customer data. */
+export function errorName(error: unknown): string {
+  if (!(error instanceof Error)) return "unknown";
+  // Some SDKs leave every name at "Error" and differ in the class only.
+  return error.name === "Error" ? error.constructor.name : error.name;
+}
+
 /** Reject precision loss at the JSON boundary; SQLite and ledgers use BigInt. */
 export function json(value: unknown): string {
   return JSON.stringify(value, (_key, item: unknown) => {
