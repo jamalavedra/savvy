@@ -1305,6 +1305,121 @@ describe("App", () => {
     },
   );
 
+  describe("connected records before a start", () => {
+    /** Renders the app for a client with this many records and opens the checklist. */
+    async function openChecklist({
+      serviceMode = "managed" as AppSettings["serviceMode"],
+      records = 1,
+      shortcut = false,
+    } = {}) {
+      const snapshot = await api.getDashboard();
+      const client = {
+        ...snapshot.clients[0],
+        connectedSources: Array.from({ length: records }, () => ({
+          provider: "hubspot",
+          kind: "deal",
+          accountId: "connected-1",
+          recordId: "crm-1",
+          title: "Acme",
+          url: "",
+          modifiedAt: null,
+          relativePath: "savvy-source-hubspot-1.md",
+          contentHash: "hash",
+          refreshedAt: "2026-10-01T00:00:00Z",
+        })),
+      };
+      api.setManagedDemoScenario("active");
+      const settings = await api.getAppSettings();
+      const preparation = await api.getPreparationSnapshot(client.id);
+      vi.spyOn(api, "getDashboard").mockResolvedValue({
+        ...snapshot,
+        clients: [client],
+      });
+      vi.spyOn(api, "getAppSettings").mockResolvedValue({
+        ...settings,
+        serviceMode,
+      });
+      vi.spyOn(api, "getPreparationSnapshot").mockResolvedValue({
+        ...preparation,
+        client,
+        brief: null,
+      });
+      const early = vi.spyOn(api, "fetchRecordsEarly");
+      const refresh = vi
+        .spyOn(api, "refreshConnectedSources")
+        .mockResolvedValue([]);
+      const start = vi.spyOn(api, "startMeeting");
+      const open = async () => {
+        const check = await screen.findByRole("button", {
+          name: "Check readiness",
+        });
+        await waitFor(() => expect(check).toBeEnabled());
+        if (shortcut)
+          fireEvent.keyDown(window, {
+            key: "m",
+            metaKey: true,
+            shiftKey: true,
+          });
+        else fireEvent.click(check);
+        const button = await screen.findByRole("button", {
+          name: "Start meeting",
+        });
+        await waitFor(() => expect(button).toBeEnabled());
+        return button;
+      };
+      return { client, early, refresh, start, open };
+    }
+
+    it.each([
+      { serviceMode: "managed" as const, records: 1, fetched: 1 },
+      {
+        serviceMode: "managed" as const,
+        records: 1,
+        fetched: 1,
+        shortcut: true,
+      },
+      { serviceMode: "managed" as const, records: 0, fetched: 0 },
+      { serviceMode: "byok" as const, records: 1, fetched: 0 },
+    ])(
+      "fetches them with the checklist and saves them at the start (%o)",
+      async ({ fetched, ...options }) => {
+        const { client, early, refresh, start, open } =
+          await openChecklist(options);
+        early.mockRejectedValue("offline");
+        render(<App />);
+        await screen.findByRole("button", { name: "Check readiness" });
+        expect(early).not.toHaveBeenCalled();
+        const button = await open();
+        expect(early.mock.calls).toEqual(fetched ? [[client.id]] : []);
+        expect(refresh).not.toHaveBeenCalled();
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+        fireEvent.click(button);
+        fireEvent.click(button);
+        await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+        expect(refresh).toHaveBeenCalledTimes(fetched);
+      },
+    );
+
+    it("leaves every control usable while they are on their way", async () => {
+      const { early, start, open } = await openChecklist();
+      early.mockReturnValue(new Promise(() => undefined));
+      const choose = vi.spyOn(api, "setClientDocumentSelection");
+      render(<App />);
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Show documents" }),
+      );
+      await open();
+      fireEvent.click(screen.getByRole("button", { name: "Back" }));
+      fireEvent.click(
+        await screen.findByRole("checkbox", { name: /msa-2024-signed\.pdf/ }),
+      );
+      await waitFor(() => expect(choose).toHaveBeenCalledTimes(1));
+      const button = await open();
+      fireEvent.click(button);
+      await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+    });
+  });
+
   it("keeps an idle overlay unmounted and applies saved settings from the main window", async () => {
     const snapshot = await api.getDashboard();
     const settings = await api.getAppSettings();

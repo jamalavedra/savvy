@@ -525,6 +525,12 @@ fn revoke_refresh(config: ManagedConfig, token: String) -> Result<(), String> {
 }
 
 static AUTH_GENERATION: AtomicU64 = AtomicU64::new(0);
+static SOURCE_DISCONNECTS: AtomicU64 = AtomicU64::new(0);
+/// Changes with the account and when an app is disconnected. A record that was fetched before
+/// that must not be saved any more.
+pub(crate) fn source_access_generation() -> u64 {
+    AUTH_GENERATION.load(Ordering::SeqCst) + SOURCE_DISCONNECTS.load(Ordering::SeqCst)
+}
 static REFRESH_LOCK: Mutex<()> = Mutex::new(());
 static ACCESS_TOKEN: Mutex<Option<CachedToken>> = Mutex::new(None);
 
@@ -1311,6 +1317,7 @@ pub fn source_disconnect(provider: &str) -> Result<(), String> {
         "/v1/sources/disconnect",
         &serde_json::json!({"provider": provider}),
     )?;
+    SOURCE_DISCONNECTS.fetch_add(1, Ordering::SeqCst);
     Ok(())
 }
 
@@ -1924,7 +1931,7 @@ pub fn billing_url(product: &str, key: &str) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod issuer_tests {
+pub(crate) mod issuer_tests {
     use super::*;
     use std::{
         io::{BufRead, Read, Write},
@@ -2045,6 +2052,7 @@ mod issuer_tests {
                 settings_path: directory.join("settings.json"),
                 provider_health: Mutex::new(Vec::new()),
                 granted_paths: Mutex::default(),
+                early_records: Mutex::default(),
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 codex_server: Mutex::new(None),
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -3070,7 +3078,7 @@ mod issuer_tests {
     }
 
     /// Account state is process-wide, so tests that sign in take turns and start signed out.
-    fn account_turn() -> MutexGuard<'static, ()> {
+    pub(crate) fn account_turn() -> MutexGuard<'static, ()> {
         static TURN: Mutex<()> = Mutex::new(());
         let turn = TURN.lock().unwrap_or_else(|error| error.into_inner());
         clear_account_state();
@@ -3183,6 +3191,15 @@ mod issuer_tests {
         set_funding(FundingChoice::Personal {}, |_, _| Ok(())).unwrap();
         drop(connection);
         assert!(fetching.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn disconnecting_an_app_ends_the_use_of_fetched_records() {
+        let disconnected = serde_json::json!({"connected": false});
+        let (_turn, _) = scripted_service([(200, disconnected)]);
+        let connected = source_access_generation();
+        source_disconnect("hubspot").unwrap();
+        assert_ne!(source_access_generation(), connected);
     }
 
     #[test]
