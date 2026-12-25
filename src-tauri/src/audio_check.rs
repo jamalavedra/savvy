@@ -54,7 +54,7 @@ pub fn start(
     let id = id.to_string();
     let worker_id = id.clone();
     let (sender, mut stopped) = watch::channel(false);
-    *stop_slot = Some((id.clone(), sender.clone()));
+    *stop_slot = Some((id.clone(), sender));
     drop(stop_slot);
     tauri::async_runtime::spawn_blocking(move || {
         // Keep the original account fixed until hosted cleanup has completed.
@@ -62,7 +62,8 @@ pub fn start(
         let mut mic = MicrophoneCapture::new();
         let mut system = SystemAudioCapture::new();
         let mut managed_started = false;
-        let mut cancelled = false;
+        // Ends the transcription streams, so that `stopped` only ever says what the user did.
+        let (end_streams, streams_ended) = watch::channel(false);
         let emit = |status,
                     microphone_level,
                     system_level,
@@ -123,7 +124,7 @@ pub fn start(
                     let key = key.clone();
                     let credentials = credentials.clone();
                     let id = worker_id.clone();
-                    let stop = stopped.clone();
+                    let stop = streams_ended.clone();
                     let transcripts = transcripts.clone();
                     let errors = errors.clone();
                     jobs.push(tauri::async_runtime::spawn(async move {
@@ -197,8 +198,7 @@ pub fn start(
                     }
                 }
             });
-            cancelled = *stopped.borrow();
-            let _ = sender.send(true);
+            let _ = end_streams.send(true);
             let _ = mic.stop();
             let _ = system.stop();
             tauri::async_runtime::block_on(async {
@@ -214,26 +214,13 @@ pub fn start(
             result
         })();
 
-        let _ = sender.send(true);
         let _ = mic.stop();
         let _ = system.stop();
         if managed_started {
             let _ = managed::stop_session(&worker_id);
         }
         let transcript = result.as_ref().ok().and_then(|text| text.clone());
-        let (status, message) = match result {
-            Ok(Some(_)) => ("passed", "A real transcript was received.".into()),
-            Ok(None) if cancelled => ("cancelled", "Audio check stopped.".into()),
-            Ok(None) => (
-                "finished",
-                if transcribe {
-                    "No transcript received. Check your input and try again.".into()
-                } else {
-                    "Signal check finished. Transcription has not been tested.".into()
-                },
-            ),
-            Err(error) => ("failed", error),
-        };
+        let (status, message) = outcome(result, *stopped.borrow(), transcribe);
         if let Ok(mut slot) = STOP.lock() {
             *slot = None;
         }
@@ -243,9 +230,42 @@ pub fn start(
     Ok(id)
 }
 
+/// What the window hears when a check ends. One that the user stopped did not fail, even if the
+/// hosted session it was still waiting for did.
+fn outcome(
+    result: Result<Option<String>, String>,
+    stopped: bool,
+    transcribe: bool,
+) -> (&'static str, String) {
+    match result {
+        Ok(Some(_)) => ("passed", "A real transcript was received.".into()),
+        Ok(None) | Err(_) if stopped => ("cancelled", "Audio check stopped.".into()),
+        Ok(None) => (
+            "finished",
+            if transcribe {
+                "No transcript received. Check your input and try again.".into()
+            } else {
+                "Signal check finished. Transcription has not been tested.".into()
+            },
+        ),
+        Err(error) => ("failed", error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stopped_check_never_reports_a_failed_one() {
+        let offline = || Err("could not reach the Savvy service".to_owned());
+        assert_eq!(outcome(Ok(None), true, true).0, "cancelled");
+        assert_eq!(outcome(offline(), true, true).0, "cancelled");
+        assert_eq!(outcome(Ok(None), false, true).0, "finished");
+        assert_eq!(outcome(offline(), false, true).0, "failed");
+        let heard = Ok(Some("I am ready for my meeting.".to_owned()));
+        assert_eq!(outcome(heard, true, true).0, "passed");
+    }
 
     #[test]
     fn late_stop_cannot_cancel_a_different_audio_check() {

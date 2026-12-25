@@ -109,10 +109,10 @@ export default function PrivacyPolicy() {
       <p>
         When you use your own providers, Savvy streams audio to your Deepgram or AssemblyAI account
         for transcription. There is no offline transcription mode. For recommendations, Savvy sends
-        selected document excerpts, the whole brief, and recent transcript turns to your signed-in
-        Codex or Claude Code CLI's provider. These services process information under your account
-        and their own terms. Review those terms and settings before using confidential material or
-        recording other people.
+        selected document excerpts, the whole brief, the meeting objective you typed, and recent
+        transcript turns to your signed-in Codex or Claude Code CLI's provider. These services
+        process information under your account and their own terms. Review those terms and settings
+        before using confidential material or recording other people.
       </p>
 
       <p>
@@ -169,9 +169,10 @@ export default function PrivacyPolicy() {
       <p>
         When you explicitly start a managed meeting or transcription test, microphone audio and, if
         enabled, system audio pass through Savvy’s backend to Deepgram. For brief generation and
-        recommendations, selected document excerpts, the brief and relevant recent transcript
-        context pass through Savvy to Fireworks AI’s GLM-5.3 API. These are hosted supplier requests
-        using Savvy’s service accounts. Personal-provider mode instead uses your own accounts.
+        recommendations, selected document excerpts, the brief, the meeting objective you typed and
+        relevant recent transcript context pass through Savvy to Fireworks AI’s GLM-5.3 API. These
+        are hosted supplier requests using Savvy’s service accounts. Personal-provider mode instead
+        uses your own accounts.
       </p>
       <p>
         Savvy processes managed audio and model context in memory. Its account and billing databases

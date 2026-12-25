@@ -535,13 +535,15 @@ describe("Onboarding on macOS", () => {
           completeRead = resolve;
         }),
     );
+    const refusal = new Error(
+      "Sign-in already completed. Use Sign out to leave this account.",
+    );
+    let refuseLate!: (reason: Error) => void;
     const cancel = vi
       .spyOn(appApi, "managedSignInCancel")
-      .mockRejectedValue(
-        new Error(
-          "Sign-in already completed. Use Sign out to leave this account.",
-        ),
-      );
+      .mockRejectedValue(refusal)
+      .mockRejectedValueOnce(refusal)
+      .mockReturnValueOnce(new Promise((_, reject) => (refuseLate = reject)));
     const { unmount } = render(<Onboarding onComplete={vi.fn()} />);
     try {
       fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
@@ -553,10 +555,14 @@ describe("Onboarding on macOS", () => {
       expect(
         screen.getByRole("heading", { name: "Finish signing in" }),
       ).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Cancel sign-in" }));
       await act(async () => completeRead(settings));
       await screen.findByRole("heading", {
         name: "To get started, let Savvy hear the meeting.",
       });
+      expect(errorText()).toBeNull();
+      await act(async () => refuseLate(refusal));
+      expect(errorText()).toBeNull();
       expect((await getAppSettings()).serviceMode).toBe("managed");
     } finally {
       unmount();
@@ -726,6 +732,37 @@ describe("Onboarding on macOS", () => {
     await renderOnboarding();
 
     expect(await findErrorText()).toMatch(/check/i);
+  });
+
+  it("keeps noticing grants after the permission check failed for a while", async () => {
+    await renderOnboarding();
+    await waitFor(() => expect(rowButton("Microphone")).toBeEnabled());
+    getAppStatus.mockRejectedValue(new Error("ipc unavailable"));
+    await exhaustPermissionPolling();
+    expect(errorText()).toMatch(/could not check its permissions/);
+    fireEvent.click(screen.getByRole("button", { name: /Dismiss/i }));
+    await exhaustPermissionPolling();
+    expect(errorText()).toBeNull();
+
+    getAppStatus.mockResolvedValue({ version: "0.1.0", platform: "macos" });
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await waitFor(() => expect(rowButton("Microphone")).toBeEnabled());
+    fireEvent.click(rowButton("Microphone"));
+    await exhaustPermissionPolling();
+    expect(row("Microphone")).toHaveTextContent("Waiting…");
+    checkMicrophonePermission.mockResolvedValue(true);
+    await exhaustPermissionPolling();
+    expect(row("Microphone")).toHaveTextContent("Allowed");
+  });
+
+  it("removes the failed check from the screen once checks work again", async () => {
+    getAppStatus.mockRejectedValue(new Error("ipc unavailable"));
+    await renderOnboarding();
+    expect(await findErrorText()).toMatch(/could not check its permissions/);
+    getAppStatus.mockResolvedValue({ version: "0.1.0", platform: "macos" });
+    await exhaustPermissionPolling();
+    expect(errorText()).toBeNull();
+    expect(rowButton("Microphone")).toBeEnabled();
   });
 
   it("explains the screen recording restart requirement and keeps it optional", async () => {
