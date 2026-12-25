@@ -421,6 +421,12 @@ export function Team({ onSignOut }: { onSignOut: () => Promise<void> }) {
     0,
     seats.filter((s) => s.status !== "retired").length - quantityValue,
   );
+  // A seat ticked here can be assigned before the change is sent.
+  const vacantRetiring = retiring.filter((id) =>
+    seats.some(
+      (seat) => seat.id === id && !seat.accountId && seat.status !== "retired",
+    ),
+  );
   function reportDelivery({ deliveryState }: { deliveryState: string }) {
     if (deliveryState !== "sent")
       throw new Error("Email delivery failed. Use Resend below to try again.");
@@ -754,7 +760,7 @@ export function Team({ onSignOut }: { onSignOut: () => Promise<void> }) {
                             event.preventDefault();
                             void run(async () => {
                               const ids = retireCount
-                                ? retiring
+                                ? vacantRetiring
                                     .slice()
                                     .sort((a, b) =>
                                       BigInt(a) < BigInt(b)
@@ -822,7 +828,7 @@ export function Team({ onSignOut }: { onSignOut: () => Promise<void> }) {
                                   >
                                     <Input
                                       type="checkbox"
-                                      checked={retiring.includes(seat.id)}
+                                      checked={vacantRetiring.includes(seat.id)}
                                       disabled={busy || seat.accountId !== null}
                                       onChange={(event) =>
                                         setRetiring((current) =>

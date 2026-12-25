@@ -187,9 +187,14 @@ test(
         value = checkout;
       } else if (url.pathname === "/v1/checkout/sessions/cs_team")
         value = checkout;
-      else if (url.pathname === "/v1/subscriptions/sub_team")
+      else if (url.pathname === "/v1/subscriptions/sub_team") {
+        const { data } = subscription!.items as { data: object[] };
+        if (req.method === "POST")
+          Object.assign(data[0], {
+            quantity: Number(form.get("items[0][quantity]")),
+          });
         value = subscription;
-      else if (url.pathname === "/v1/invoices/in_team") value = invoice;
+      } else if (url.pathname === "/v1/invoices/in_team") value = invoice;
       else if (url.pathname === "/v1/events")
         value = { data: [], has_more: false };
       else {
@@ -382,6 +387,9 @@ test(
         /The owner will assign a seat/,
       );
       await owner.getByRole("button", { name: "Refresh", exact: true }).click();
+      // Seat 2 is ticked for retirement and then assigned, so it must not count.
+      await owner.getByLabel("Seats next period").fill("1");
+      await owner.getByLabel("Seat 2", { exact: true }).check();
       const picker = owner.locator(
         'button[aria-label="Assign member to seat 2"]:enabled',
       );
@@ -399,6 +407,19 @@ test(
       await owner.keyboard.press("Tab");
       await owner.keyboard.press("Enter");
       await owner.getByText("Seat 2 assigned.", { exact: true }).waitFor();
+      assert.equal(
+        await owner
+          .getByLabel("Seat 2 (assigned)", { exact: true })
+          .isChecked(),
+        false,
+      );
+      await owner.getByLabel("Seat 1", { exact: true }).check();
+      await owner
+        .getByRole("button", { name: "Schedule quantity change", exact: true })
+        .click();
+      await owner
+        .getByText("Seat quantity scheduled for the next paid renewal.")
+        .waitFor();
       await member
         .getByRole("button", { name: "Refresh", exact: true })
         .click();
