@@ -6333,6 +6333,7 @@ async fn run_provider_enhancement(
         .unwrap_or_else(|_| AppSettings::default());
     let token = pending.token;
     let trigger = pending.request.trigger;
+    let has_local_guidance = pending.local.is_some();
     let started_at = std::time::Instant::now();
     let provider_app = app.clone();
     let preferred = provider;
@@ -6455,8 +6456,12 @@ async fn run_provider_enhancement(
                 } else {
                     log::warn!("reasoning enhancement failed provider={provider_label}: {error}");
                 }
-                let message =
-                    format!("{provider_label} unavailable; local guidance remains active: {error}");
+                let guidance = if has_local_guidance {
+                    "; local guidance remains active"
+                } else {
+                    ""
+                };
+                let message = format!("{provider_label} unavailable{guidance}: {error}");
                 if trigger != Trigger::Opportunity {
                     let _ = app.emit("meeting://provider-error", &message);
                 }
@@ -8675,6 +8680,21 @@ mod tests {
         let request = run_provider_enhancement(app.handle().clone(), pending, "managed".into());
         tauri::async_runtime::block_on(request);
         shown.try_recv().ok()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn failed_advice_mentions_local_guidance_only_if_there_is_some() {
+        let mut live = scan_meeting(&[10_000]);
+        assert_eq!(
+            warning_after_failed_advice(scan_meeting(&[10_000]), Trigger::Manual).unwrap(),
+            "Savvy managed unavailable: managed session is unavailable"
+        );
+        live.context_pack.hard_constraints = vec!["Synthetic remote point".into()];
+        assert_eq!(
+            warning_after_failed_advice(live, Trigger::Manual).unwrap(),
+            "Savvy managed unavailable; local guidance remains active: managed session is unavailable"
+        );
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
