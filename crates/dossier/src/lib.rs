@@ -144,7 +144,8 @@ fn is_visible_entry(entry: &DirEntry) -> bool {
         return true;
     }
     let name = entry.file_name().as_encoded_bytes();
-    !name.starts_with(b".") && name != b"node_modules"
+    // Office keeps a "~$" lock file beside a document while it is open.
+    !name.starts_with(b".") && !name.starts_with(b"~$") && name != b"node_modules"
 }
 
 /// Document IDs and persisted paths are UTF-8, so non-UTF-8 names are ignored, not mangled.
@@ -403,6 +404,7 @@ mod tests {
         fs::write(root.path().join("brief.md"), "margin and timeline").expect("write markdown");
         fs::write(root.path().join("ignore.exe"), "no").expect("write ignored");
         fs::write(root.path().join(".secret.txt"), "no").expect("write hidden");
+        fs::write(root.path().join("~$brief.docx"), "no").expect("write lock file");
 
         let report = scan_folder(Uuid::new_v4(), root.path()).expect("scan dossier");
         assert_eq!(report.documents.len(), 1);

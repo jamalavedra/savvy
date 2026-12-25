@@ -1747,6 +1747,7 @@ fn read_source_scope(
         )
     };
     let mut chunks = Vec::new();
+    let mut chunk_ids = HashSet::new();
     let mut text_bytes = 0;
     for document in &listing.documents {
         if std::time::Instant::now() >= deadline {
@@ -1771,7 +1772,12 @@ fn read_source_scope(
             if text_bytes > 16 * 1024 * 1024 || std::time::Instant::now() >= deadline {
                 return failed();
             }
-            for chunk in chunk_text(document.id, &section.text, section.locator, 300, 40) {
+            // Blank spreadsheet rows repeat a chunk, and storage refuses a second copy. The ID
+            // covers the document, location and text, so one copy holds everything.
+            for chunk in chunk_text(document.id, &section.text, section.locator, 300, 40)
+                .into_iter()
+                .filter(|chunk| chunk_ids.insert(chunk.id))
+            {
                 if chunks.len() >= 10_000 {
                     return failed();
                 }
@@ -9738,6 +9744,48 @@ mod tests {
         let listed = list_client_documents(scanned.client.id.to_string(), scanned.app.state());
         let error = tauri::async_runtime::block_on(listed).unwrap_err();
         assert_eq!(error, "The folder is missing or cannot be opened.");
+        scanned.remove();
+    }
+
+    #[test]
+    fn blank_spreadsheet_rows_are_stored_once() {
+        let scanned = ScannedClient::new();
+        let folder = scanned.client.folder_path.canonicalize().unwrap();
+        // At this width, 50 blank rows at one location fill several identical chunks.
+        let line = |cell: &str| vec![cell; 26].join(",") + "\n";
+        let export = line("header") + &line("value").repeat(20) + &line("").repeat(180);
+        fs::write(folder.join("export.csv"), export).unwrap();
+        let assert_stored_once = |client: Uuid| {
+            let stored = scanned
+                .storage()
+                .source_references_for_scope(ContextSourceKind::Client, client, usize::MAX)
+                .unwrap();
+            let rows = stored
+                .iter()
+                .filter(|row| row.relative_path == Path::new("export.csv"))
+                .map(|row| (row.locator.row_start.unwrap(), &row.excerpt))
+                .collect::<Vec<_>>();
+            let distinct = rows.iter().collect::<HashSet<_>>();
+            assert_eq!(rows.len(), distinct.len());
+            // Blank text at another location is another source, so every location keeps its own.
+            let locations = rows.iter().map(|(start, _)| *start).collect::<HashSet<_>>();
+            assert_eq!(locations, HashSet::from([2, 52, 102, 152]));
+        };
+
+        let state = scanned.app.state::<AppState>();
+        state.granted_paths.lock().unwrap().insert(folder.clone());
+        let path = folder.to_string_lossy().into_owned();
+        let added = tauri::async_runtime::block_on(add_client_folder(path, state)).unwrap();
+        assert_eq!(added.document_count, 3);
+        assert_stored_once(added.id);
+
+        for terms in ["Renewal terms.", "New terms."] {
+            fs::write(folder.join("notes.md"), terms).unwrap();
+            assert_eq!(scanned.scan().index_status, IndexStatus::Ready);
+            assert_stored_once(scanned.client.id);
+            scanned.assert_rows_match_a_full_scan();
+        }
+        assert!(!scanned.scan_reads_documents(), "unchanged folder");
         scanned.remove();
     }
 
