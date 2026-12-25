@@ -60,7 +60,7 @@ The tradeoffs are real, and they are the reason a team might still pick a bot:
 - **No shared record.** Savvy is built for one person on one Mac. It does not publish a transcript to the team or write to a CRM.
 - **You carry the consent conversation.** No bot appears in the participant list, so nobody is told automatically that a transcript exists. That is on you. [Recording a meeting: consent and etiquette](/blog/meeting-recording-consent-and-etiquette/) has the wording we suggest.
 - **Two accounts to set up.** A transcription key and a signed-in CLI, before the first recommendation.
-- **Apple Silicon Macs on macOS 13 or newer.** Intel builds are possible from source but unsupported. No Windows, no Linux, no mobile.
+- **Apple Silicon Macs on macOS 13 or newer, and Windows 11 PCs.** Intel Mac builds are possible from source but unsupported. No Linux, no mobile.
 - **Audio leaves your Mac.** Your transcription provider receives it as Savvy captures it.
 
 ## What you give up with a bot

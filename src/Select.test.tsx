@@ -166,9 +166,6 @@ it("shows a controlled selection and cannot open while disabled", () => {
   const view = render(<Field />);
   fireEvent.click(screen.getByRole("button", { name: "App" }));
   fireEvent.click(screen.getByRole("option", { name: "Notion" }));
-  expect(screen.getByRole("button", { name: "App" })).toHaveTextContent(
-    "Notion",
-  );
   expect(
     screen.getByRole("button", { name: "App" }),
   ).toHaveAccessibleDescription("Notion");

@@ -14,7 +14,7 @@ savvy-domain = { path = "../domain" }
 csv = "1"
 hex = "0.4"
 lopdf = { version = "0.44", default-features = false }
-quick-xml = "0.41"
+quick-xml = { version = "0.41", features = ["escape-html"] }
 sha2 = "0.10"
 serde_json.workspace = true
 thiserror.workspace = true
@@ -22,5 +22,9 @@ uuid.workspace = true
 walkdir = "2"
 zip = { version = "9.1", default-features = false, features = ["deflate"] }
 
+[[test]]
+name = "reader_process"
+harness = false
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_ProcessStatus"] }

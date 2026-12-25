@@ -1,13 +1,16 @@
 import type { Metadata } from "next";
+import { HOME_PREVIEW, OPEN_GRAPH } from "@/lib/constants";
 
 export const metadata: Metadata = {
   title: "Privacy policy | Savvy",
   description: "How the Savvy website and desktop app handle information.",
   alternates: { canonical: "/privacy/" },
   openGraph: {
+    ...OPEN_GRAPH,
     title: "Privacy policy | Savvy",
     description: "How the Savvy website and desktop app handle information.",
     url: "/privacy/",
+    images: HOME_PREVIEW,
   },
 };
 
@@ -22,7 +25,7 @@ export default function PrivacyPolicy() {
         Back to Savvy
       </a>
       <h1 className="mt-8 text-4xl font-medium tracking-tight">Privacy policy</h1>
-      <p className="text-muted">Last updated 16 October 2026</p>
+      <p className="text-muted">Last updated 25 December 2026</p>
 
       <h2>Who is responsible</h2>
       <p>
@@ -98,24 +101,24 @@ export default function PrivacyPolicy() {
       <h2>Desktop storage and your own providers</h2>
       <p>
         The current desktop app reads source files from folders you choose and stores extracted
-        text, indexes, briefs, recordings, and transcripts on your Mac. It leaves existing source
-        files unchanged, except for the connected-source copies you choose to import and refresh. At
-        startup, Savvy deletes local recordings and transcripts older than 30 days. This startup
-        cleanup does not delete copies held by providers or backups.
+        text, indexes, briefs, recordings, and transcripts on your computer. It leaves existing
+        source files unchanged, except for the connected-source copies you choose to import and
+        refresh. At startup, Savvy deletes local recordings and transcripts older than 30 days. This
+        startup cleanup does not delete copies held by providers or backups.
       </p>
       <p>
         When you use your own providers, Savvy streams audio to your Deepgram or AssemblyAI account
         for transcription. There is no offline transcription mode. For recommendations, Savvy sends
-        selected document excerpts, the whole brief, and recent transcript turns to your signed-in
-        Codex or Claude Code CLI's provider. These services process information under your account
-        and their own terms. Review those terms and settings before using confidential material or
-        recording other people.
+        selected document excerpts, the whole brief, the meeting objective you typed, and recent
+        transcript turns to your signed-in Codex or Claude Code CLI's provider. These services
+        process information under your account and their own terms. Review those terms and settings
+        before using confidential material or recording other people.
       </p>
 
       <p>
-        Savvy stores transcription API keys in macOS Keychain. The website's analytics service does
-        not receive these keys. Removing a client in the app removes its derived local data without
-        deleting the original source folder.
+        Savvy stores transcription API keys in macOS Keychain or Windows Credential Manager. The
+        website's analytics service does not receive these keys. Removing a client in the app
+        removes its derived local data without deleting the original source folder.
       </p>
 
       <h2>Managed accounts and payments</h2>
@@ -150,9 +153,9 @@ export default function PrivacyPolicy() {
       <p>
         If you connect Salesforce, HubSpot, Gmail, Outlook, Notion or Google Drive, Composio stores
         the connected app credentials. Savvy searches only when you ask and fetches records you
-        attach to a client. Selected records pass through Savvy's backend to your Mac, where Savvy
-        saves Markdown copies in that client's folder. Refreshing a record before a meeting can
-        update its copy; Savvy preserves a copy you edited and asks whether to use an older copy
+        attach to a client. Selected records pass through Savvy's backend to your computer, where
+        Savvy saves Markdown copies in that client's folder. Refreshing a record before a meeting
+        can update its copy; Savvy preserves a copy you edited and asks whether to use an older copy
         after a failed refresh. Removing a selection stops future refreshes but leaves its local
         file. Disconnecting revokes the app connection. Signing out leaves connections available to
         the same Savvy account.
@@ -166,9 +169,10 @@ export default function PrivacyPolicy() {
       <p>
         When you explicitly start a managed meeting or transcription test, microphone audio and, if
         enabled, system audio pass through Savvy’s backend to Deepgram. For brief generation and
-        recommendations, selected document excerpts, the brief and relevant recent transcript
-        context pass through Savvy to Fireworks AI’s GLM-5.3 API. These are hosted supplier requests
-        using Savvy’s service accounts. Personal-provider mode instead uses your own accounts.
+        recommendations, selected document excerpts, the brief, the meeting objective you typed and
+        relevant recent transcript context pass through Savvy to Fireworks AI’s GLM-5.3 API. These
+        are hosted supplier requests using Savvy’s service accounts. Personal-provider mode instead
+        uses your own accounts.
       </p>
       <p>
         Savvy processes managed audio and model context in memory. Its account and billing databases
@@ -220,7 +224,7 @@ export default function PrivacyPolicy() {
       <p>
         Contact <a href="mailto:hello@savvycopilot.com">hello@savvycopilot.com</a> to make a
         request. We may need enough information to verify and locate the relevant records. We cannot
-        access or erase files that remain only on your Mac or data held in your own provider
+        access or erase files that remain only on your computer or data held in your own provider
         accounts.
       </p>
       <p>

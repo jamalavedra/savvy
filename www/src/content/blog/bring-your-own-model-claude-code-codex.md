@@ -37,7 +37,7 @@ This is the exact payload of a recommendation request, in plain terms:
 
 1. The trigger (question, red line, advice, or a background scan).
 2. The hard constraints from your brief: red lines, prohibited claims, and commitments you are not authorised to make.
-3. The whole brief document.
+3. The whole brief document, and the meeting objective if you typed one on Prepare.
 4. Up to six excerpts from your source documents, chosen for the current turn. Excerpts, not files.
 5. The meeting ledger: decisions, objections, questions, commitments, constraints, and concessions noted so far.
 6. Recent transcript turns, with the turns that triggered the request marked.
