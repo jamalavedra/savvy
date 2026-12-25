@@ -113,6 +113,8 @@ pub(crate) fn set_visible(app: &AppHandle, visible: bool) -> Result<(), String> 
 pub(crate) fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
+        // A minimized window ignores the focus.
+        let _ = window.unminimize();
         let _ = window.set_focus();
     }
 }
