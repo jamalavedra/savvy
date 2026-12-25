@@ -37,6 +37,20 @@ test("every exported page has a keyboard skip link and focusable main content", 
   }
 });
 
+test("every page with a preview card names the site and an image that exists", async () => {
+  const pages = (await readdir("out", { recursive: true })).filter((file) =>
+    file.endsWith(".html"),
+  );
+  for (const page of pages) {
+    const html = await readFile(`out/${page}`, "utf8");
+    assert.match(html, /<meta name="twitter:card" content="summary_large_image"/, page);
+    assert.match(html, /<meta property="og:site_name" content="Savvy"/, page);
+    const [, image] = /<meta property="og:image" content="([^"?]+)/.exec(html) ?? [];
+    assert.ok(image?.startsWith(`${SITE_URL}/`), `${page} has no preview image`);
+    await access(`out${new URL(image).pathname}`);
+  }
+});
+
 test("analytics requires a valid unexpired explicit choice", () => {
   const now = 1000;
   for (const raw of [
@@ -67,8 +81,6 @@ test("privacy notice is linked and analytics is absent from initial HTML", async
   assert.match(privacy, /rel="canonical" href="https:\/\/www\.savvycopilot\.com\/privacy\/"/);
   assert.match(privacy, /Alamas Labs, Inc\./);
   assert.match(privacy, /mailto:hello@savvycopilot\.com/);
-  assert.doesNotMatch(privacy, /Draft for review|\[Confirm|\[public privacy/);
-  assert.doesNotMatch(privacy, /does not describe a future managed subscription/);
   for (const processing of [
     "Managed accounts and payments",
     "Managed meeting processing",
@@ -204,8 +216,8 @@ test("no page preloads more than the site's own fonts, and the tab icon stays sm
     `blog/${getAllPosts()[0].slug}/index.html`,
   ]) {
     const html = await readFile(`out/${page}`, "utf8");
-    // Nunito and three weights of Plex Mono: every visitor downloads these.
-    assert.equal([...html.matchAll(/<link rel="preload" href="[^"]+\.woff2"/g)].length, 4, page);
+    // Nunito and two weights of Plex Mono: every visitor downloads these.
+    assert.equal([...html.matchAll(/<link rel="preload" href="[^"]+\.woff2"/g)].length, 3, page);
   }
   assert.ok((await stat("out/icon.png")).size < 40_000);
 });

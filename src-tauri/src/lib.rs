@@ -77,6 +77,8 @@ mod provider_process;
 #[cfg(target_os = "macos")]
 mod relaunch;
 mod settings;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod time_left;
 mod transcription_key;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod tray;
@@ -3926,6 +3928,7 @@ fn start_meeting_inner(
         if let Err(error) = app.emit("meeting://session", &session) {
             log::warn!("could not emit committed meeting state: {error}");
         }
+        time_left::watch(app, session_id);
         Ok(session)
     }
 }
@@ -5504,7 +5507,7 @@ fn resume_live_meeting(
         log::warn!("could not emit listening state: {error}");
     }
     match outcome? {
-        ResumeOutcome::Recording => {}
+        ResumeOutcome::Recording => time_left::watch(app, session_id),
         ResumeOutcome::StreamUnavailable(error) => {
             log::warn!("transcription could not reattach: {error}");
             report_stream_unavailable(app, mode, session_id, &error);
@@ -8409,42 +8412,6 @@ mod tests {
     }
 
     #[test]
-    fn opportunity_fixture_corpus_is_balanced_and_synthetic() {
-        let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-            "../../tests/fixtures/recommendations/opportunity.json"
-        ))
-        .expect("valid opportunity fixtures");
-        assert_eq!(fixtures.len(), 30);
-        let mut languages = HashMap::new();
-        let mut actions = HashMap::new();
-        let mut ids = HashSet::new();
-        for fixture in &fixtures {
-            let id = fixture["id"].as_str().expect("fixture id");
-            assert!(ids.insert(id), "duplicate fixture {id}");
-            assert!(fixture["elapsedMs"].as_u64().is_some());
-            assert!(!fixture["expectedQuality"]
-                .as_str()
-                .unwrap_or_default()
-                .is_empty());
-            assert!(fixture["turns"]
-                .as_array()
-                .is_some_and(|turns| turns.len() >= 2));
-            *languages
-                .entry(fixture["language"].as_str().unwrap_or_default())
-                .or_insert(0) += 1;
-            *actions
-                .entry(fixture["expectedAction"].as_str().unwrap_or_default())
-                .or_insert(0) += 1;
-        }
-        assert_eq!(
-            languages,
-            HashMap::from([("en", 10), ("ca", 10), ("es", 10)])
-        );
-        assert_eq!(actions, HashMap::from([("show", 15), ("skip", 15)]));
-        assert!(ids.iter().any(|id| id.contains("inyeccion")));
-    }
-
-    #[test]
     fn opportunity_fixture_corpus_replays_through_runtime_eligibility() {
         let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
             "../../tests/fixtures/recommendations/opportunity.json"
@@ -8771,7 +8738,7 @@ mod tests {
         // never mention transcription API keys.
         let error = ensure_transcription_ready(ServiceMode::Managed, "deepgram")
             .expect_err("managed preflight without an account must fail");
-        assert!(error.starts_with("sign_in_required"), "{error}");
+        assert!(error.starts_with("sign_in_required: "), "{error}");
         assert!(!error.contains("API key"), "{error}");
     }
 

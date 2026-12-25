@@ -1,6 +1,7 @@
 import { briefSupplier } from "./brief-supplier.check.js";
 import test from "node:test";
 import assert from "node:assert/strict";
+import Database from "better-sqlite3";
 import { chromium, type Browser } from "playwright";
 import { SMTPServer } from "smtp-server";
 import { createServer } from "node:net";
@@ -82,6 +83,13 @@ test(
       ["--import", "tsx", "src/server.ts"],
       { env, stdio: "ignore" },
     );
+    // Backdates the server's saved email limits. It still enforces the real ones.
+    const age = (ms: number) => {
+      const db = new Database(env.SAVVY_AUTH_DATABASE);
+      db.prepare("UPDATE otp_delivery_limit SET last_ms = last_ms - ?").run(ms);
+      db.prepare("UPDATE rateLimit SET lastRequest = lastRequest - ?").run(ms);
+      db.close();
+    };
     let browser: Browser | undefined;
     try {
       browser = await chromium.launch({
@@ -260,9 +268,7 @@ test(
       await unsolicited.close();
       for (const colorScheme of ["light", "dark"] as const) {
         // Both journeys share loopback's durable three-email/minute limit.
-        // Preserve the production limit and let it reset between journeys.
-        if (colorScheme === "dark")
-          await new Promise((done) => setTimeout(done, 60_000));
+        if (colorScheme === "dark") age(60_000);
         const page = await browser.newPage({
           viewport: { width: 375, height: 812 },
           colorScheme,
@@ -339,10 +345,12 @@ test(
           path: join(screenshots, `auth-code-${colorScheme}-375.png`),
           fullPage: true,
         });
-        // Wait for the real server cooldown, then observe another delivered code.
+        // Pass the 30 s cooldown on both sides, then observe another delivered code.
+        age(30_000);
+        await page.clock.fastForward(30_000);
         await page
           .getByRole("button", { name: "Resend code", exact: true })
-          .click({ timeout: 35_000 });
+          .click();
         await page
           .getByRole("status")
           .filter({ hasText: "New code sent" })

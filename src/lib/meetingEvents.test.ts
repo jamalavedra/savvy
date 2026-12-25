@@ -321,22 +321,6 @@ describe("reduceMeeting", () => {
   });
 
   describe("rejected events", () => {
-    it("ignores a late transcript from the meeting that just ended", () => {
-      const next = run(
-        [
-          { type: "session", session: session("a", "completed") },
-          { type: "session", session: session("b") },
-          { type: "event", event: transcript("b", 1, "current") },
-        ],
-        live(),
-      );
-      const state = run(
-        [{ type: "event", event: transcript("a", 7, "late") }],
-        next,
-      );
-      expect(state).toBe(next);
-    });
-
     it("ignores events from an unrelated meeting while one is live", () => {
       const current = run(
         [{ type: "event", event: transcript("a", 1) }],

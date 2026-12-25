@@ -14,14 +14,38 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    strategy:
-      fail-fast: false
-      matrix:
-        # pnpm 10's node-gyp 11 cannot build better-sqlite3 with the VS 2026-only image.
-        platform: [macos-26, windows-2022]
-    runs-on: ${{ matrix.platform }}
+  # GitHub often has no macOS machine free. A pull request waits for one only if it can
+  # change the desktop app. Pushes to main always run everything.
+  changes:
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    outputs:
+      macos: ${{ steps.files.outputs.macos }}
     steps:
+      - name: Check for desktop changes
+        id: files
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" \
+            --jq '.[] | .filename, (.previous_filename // empty)' > files
+          # The desktop app embeds the provider list.
+          if grep -qvE '^(backend|deploy|docs|plan|www)/|\.md$' files ||
+            grep -qx 'backend/src/source-providers.json' files; then
+            echo "macos=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "macos=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Only what depends on the platform. Everything else runs once, on Linux, below.
+  verify-windows:
+    name: verify (windows-2022)
+    # pnpm 10's node-gyp 11 cannot build better-sqlite3 with the VS 2026-only image.
+    runs-on: windows-2022
+    steps: &native-steps
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,80 +62,30 @@ jobs:
 
       - name: Rust cache
         uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: verify
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      # The backend and website keep their own lockfiles; verify runs their checks too.
+      # The desktop and native auth fixtures run the backend.
       - name: Install backend dependencies
         run: pnpm --dir backend install --frozen-lockfile
-
-      - name: Install website dependencies
-        run: pnpm --dir www install --frozen-lockfile
-
-      - name: Format and frontend checks
-        run: pnpm format:check && pnpm typecheck && pnpm lint && pnpm test
 
       - name: Rust tests
         run: pnpm test:rust
 
-      - name: Backend checks
-        run: pnpm --dir backend typecheck && pnpm --dir backend test
-
       - name: Build and lint
-        run: pnpm build && cargo clippy --workspace --all-targets --locked -- -D warnings && pnpm --dir backend build
-
-      - name: Audit frontend dependencies
-        run: pnpm audit --audit-level=moderate
-
-      - name: Audit backend dependencies
-        run: pnpm --dir backend audit --audit-level=moderate
-
-      - name: Audit website dependencies
-        run: pnpm --dir www audit --audit-level=moderate
+        run: pnpm build && cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Install browser
         run: pnpm --dir backend exec playwright install chromium
-
-      - name: Browser sign-in fixture
-        run: pnpm --dir backend test:browser
 
       - name: Desktop fixture
         run: pnpm --dir backend test:desktop
 
       - name: Native auth fixture
         run: pnpm --dir backend test:native-auth
-
-      - name: Package fixture
-        # Exercises Unix deploy scripts; Windows packaging is built below.
-        if: runner.os != 'Windows'
-        run: pnpm --dir backend test:package
-
-      - name: Web return fixture
-        run: pnpm --dir backend test:web-return
-
-      - name: Mixed managed load
-        if: github.event_name == 'workflow_dispatch'
-        run: pnpm --dir backend test:load
-
-      # Licenses, advisories, and dependency sources. The policy and every
-      # exemption live in deny.toml.
-      - name: Install cargo-deny
-        uses: taiki-e/install-action@5b4d68e2e660441203ab128a23676f1e4faf1532 # v2.86.3
-        with:
-          tool: cargo-deny
-
-      - name: Check dependencies
-        run: cargo deny check
-
-      # pnpm enforces minimumReleaseAge itself; Cargo needs this check.
-      - name: Enforce crate release cooldown
-        if: github.event_name == 'pull_request' && runner.os != 'Windows'
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          git fetch --no-tags --depth=1 origin "$BASE_REF"
-          node scripts/check-crate-age.mjs FETCH_HEAD
 
       - name: Build Windows preview installer
         if: runner.os == 'Windows'
@@ -126,7 +100,16 @@ jobs:
           path: target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
           if-no-files-found: error
 
-  # Linux remains compile-only; its native meeting integrations are not enabled.
+  verify-macos:
+    name: verify (macos-26)
+    needs: changes
+    # A skipped check counts as passed, so this also runs when `changes` fails.
+    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
+    runs-on: macos-26
+    steps: *native-steps
+
+  # Linux compiles the desktop app without its native meeting integrations, and runs
+  # every check that gives the same answer on all platforms.
   cross-platform-check:
     strategy:
       fail-fast: false
@@ -167,20 +150,60 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - name: Build frontend
+      # The backend and website keep their own lockfiles.
+      - name: Install dependencies
         run: |
           pnpm install --frozen-lockfile
-          pnpm build
+          pnpm --dir backend install --frozen-lockfile
+          pnpm --dir www install --frozen-lockfile
+
+      - name: Format and frontend checks
+        run: pnpm format:check && pnpm typecheck && pnpm lint && pnpm test
+
+      - name: Build frontend
+        run: pnpm build
 
       - name: Cargo check
         run: cargo check --workspace --all-targets --locked
 
-      - name: Linux backend checks
-        if: runner.os == 'Linux'
+      - name: Backend checks
         run: |
-          pnpm --dir backend install --frozen-lockfile
           pnpm --dir backend typecheck
           pnpm --dir backend test
           pnpm --dir backend test:workerd
-          pnpm --dir backend build
           pnpm --dir backend test:package
+
+      - name: Browser fixtures
+        run: |
+          pnpm --dir backend exec playwright install --with-deps chromium
+          pnpm --dir backend test:browser
+          pnpm --dir backend test:web-return
+
+      - name: Mixed managed load
+        if: github.event_name == 'workflow_dispatch'
+        run: pnpm --dir backend test:load
+
+      - name: Audit dependencies
+        run: |
+          pnpm audit --audit-level=moderate
+          pnpm --dir backend audit --audit-level=moderate
+          pnpm --dir www audit --audit-level=moderate
+
+      # Licenses, advisories, and dependency sources. The policy and every
+      # exemption live in deny.toml.
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@5b4d68e2e660441203ab128a23676f1e4faf1532 # v2.86.3
+        with:
+          tool: cargo-deny
+
+      - name: Check dependencies
+        run: cargo deny check
+
+      # pnpm enforces minimumReleaseAge itself; Cargo needs this check.
+      - name: Enforce crate release cooldown
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_REF"
+          node scripts/check-crate-age.mjs FETCH_HEAD
