@@ -135,9 +135,14 @@ export default function ManagedAccount({
         setError("Sign in again to use Savvy managed.");
       } else if (message.includes("payment_pending"))
         setError("Payment is still processing. Refresh after confirmation.");
-      else
+      // The desktop's words for a service that did not answer at all.
+      else if (/could not reach the|sign-in service unavailable/.test(message))
         setError(
           "Savvy is offline. Reconnect to refresh your balance and use managed assistance.",
+        );
+      else
+        setError(
+          `Could not refresh your account: ${message.replace(/^\w+: /, "")}`,
         );
     } finally {
       if (generation === refreshGeneration.current) setLoading(false);

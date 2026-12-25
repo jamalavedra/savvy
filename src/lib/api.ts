@@ -992,7 +992,8 @@ export async function managedAccount(): Promise<
   import("../types").ManagedAccount | null
 > {
   if (!window.__TAURI_INTERNALS__) {
-    if (demoManagedOffline) throw new Error("provider_unavailable: offline");
+    if (demoManagedOffline)
+      throw new Error("could not reach the Savvy service: offline");
     settleDemoManaged();
     return demoManagedAccount
       ? structuredClone({
@@ -1095,7 +1096,8 @@ export async function managedBilling(
 let demoManagedLastAudio: number | null = null;
 let demoManagedOffline = false;
 function requireDemoManaged() {
-  if (demoManagedOffline) throw new Error("provider_unavailable: offline");
+  if (demoManagedOffline)
+    throw new Error("could not reach the Savvy service: offline");
   if (!demoManagedAccount)
     throw new Error("sign_in_required: Sign in to Savvy.");
   return demoManagedAccount;

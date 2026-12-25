@@ -108,6 +108,34 @@ describe("managed account fixtures", () => {
     }
   });
 
+  const offline =
+    "Savvy is offline. Reconnect to refresh your balance and use managed assistance.";
+  it.each([
+    ["could not reach the Savvy service: error sending request", offline],
+    ["could not reach the sign-in service: error sending request", offline],
+    // The first request after a start asks the sign-in service for its addresses.
+    ["sign-in service unavailable", offline],
+    [
+      "could not read the Savvy account credential: User canceled the operation.",
+      "Could not refresh your account: could not read the Savvy account credential: User canceled the operation.",
+    ],
+    [
+      "internal: the service hit an internal error",
+      "Could not refresh your account: the service hit an internal error",
+    ],
+  ])(
+    "tells being offline from other refresh failures (%s)",
+    async (reason, text) => {
+      const read = vi.spyOn(api, "managedAccount").mockRejectedValue(reason);
+      try {
+        render(<ManagedAccount />);
+        expect((await screen.findByRole("alert")).textContent).toBe(text);
+      } finally {
+        read.mockRestore();
+      }
+    },
+  );
+
   it("lets an account without allowance view prices before starting checkout", async () => {
     const read = vi.spyOn(api, "managedAccount").mockResolvedValue({
       nowMs: 1,
