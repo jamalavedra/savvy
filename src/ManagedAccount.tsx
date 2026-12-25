@@ -596,7 +596,7 @@ export default function ManagedAccount({
               </p>
               <p>
                 {Math.floor(remaining / 60000)} meeting minutes and{" "}
-                {account.briefsAvailable} briefs remain.
+                {balance?.briefsAvailable ?? 0} briefs remain.
               </p>
               <Button
                 variant="primary"

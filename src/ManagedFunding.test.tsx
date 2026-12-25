@@ -88,6 +88,19 @@ it("rejects a payer changed during preparation before spending either allowance"
   );
 });
 
+it("shows the seat's balance while a personal purchase is pending", async () => {
+  vi.spyOn(api, "managedAccount").mockResolvedValue({
+    ...(await api.managedAccount())!,
+    meetingMsAvailable: 0,
+    briefsAvailable: 0,
+    paymentPending: true,
+  });
+  render(<ManagedAccount />);
+  expect(
+    await screen.findByRole("region", { name: "Payment pending" }),
+  ).toHaveTextContent("600 meeting minutes and 20 briefs remain.");
+});
+
 it("confirms a deliberate funding change through the shared keyboard selector", async () => {
   const user = userEvent.setup();
   render(<ManagedAccount />);
