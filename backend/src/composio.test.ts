@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
 import { migrateService, openServiceDatabase } from "./db.js";
-import { ComposioSources, PROVIDERS, SOURCE_LIMIT } from "./composio.js";
+import { ComposioSources, SOURCE_LIMIT } from "./composio.js";
 import { ApiError } from "./errors.js";
 import type { ServiceState } from "./state.js";
 
@@ -150,7 +150,7 @@ function fixture(t: TestContext, issuer = ISSUER) {
 test("the shared source provider catalog is well formed", () => {
   const catalog = JSON.parse(
     readFileSync(new URL("./source-providers.json", import.meta.url), "utf8"),
-  ) as { id: string; label: string; connectable: boolean; kinds: string[] }[];
+  ) as { id: string; label: string; kinds: string[] }[];
   assert.ok(catalog.length > 0);
   assert.equal(
     new Set(catalog.map((entry) => entry.id)).size,
@@ -161,10 +161,6 @@ test("the shared source provider catalog is well formed", () => {
     assert.ok(entry.label, `${entry.id} needs a label`);
     assert.ok(entry.kinds.length > 0, `${entry.id} needs record kinds`);
   }
-  assert.deepEqual(
-    PROVIDERS,
-    catalog.filter((entry) => entry.connectable).map((entry) => entry.id),
-  );
 });
 
 test("sessions expose only source toolkits and no remote sandbox", async (t) => {

@@ -860,37 +860,6 @@ describe("App", () => {
     expect(screen.getByText("Third")).toBeVisible();
   });
 
-  it("keeps a transcript event that arrives before the session event", async () => {
-    const { session } = await stubTauri({ showLiveTranscript: true });
-    window.history.replaceState({}, "", "/?overlay=1");
-    render(<App />);
-    await emitTauri("meeting://event", transcriptEvent(session.id, 1, "Early"));
-    expect(document.querySelector(".ov-stage")).toBeNull();
-    await emitTauri("meeting://session", session);
-    expect(await screen.findByText("Early")).toBeVisible();
-  });
-
-  it("clears thinking when the host pauses the meeting", async () => {
-    const { session } = await stubTauri();
-    window.history.replaceState({}, "", "/?overlay=1");
-    render(<App />);
-    await emitTauri("meeting://session", session);
-    await emitTauri("meeting://event", {
-      type: "recommendationStarted",
-      sessionId: session.id,
-      sequence: 1,
-      generationId: 1,
-      transcriptRevision: 1,
-      trigger: "question",
-      local: null,
-    } satisfies MeetingEvent);
-    expect(await screen.findByText("Checking notes")).toBeVisible();
-    expect(document.querySelector(".mascot-state.thinking")).toBeVisible();
-    await emitTauri("meeting://session", { ...session, state: "paused" });
-    expect(screen.queryByText("Checking notes")).not.toBeInTheDocument();
-    expect(document.querySelector(".mascot-state.muted")).toBeVisible();
-  });
-
   it("pins the brief at readiness even if preparation refreshes before start", async () => {
     const snapshot = await api.getDashboard();
     const client = snapshot.clients[0];

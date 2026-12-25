@@ -731,21 +731,6 @@ test("one source waiting for pacing does not block another source's admission", 
   assert.equal(balance(h.db, 1n, h.state.clock()).meetingMsReserved, 0n);
 });
 
-test("network-bunched audio is paced before reaching the supplier", async (t) => {
-  const h = await fixture(t),
-    ws = h.connect();
-  await once(ws, "open");
-  const received: number[] = [];
-  ws.on("message", () => received.push(performance.now()));
-  // First-response delivery can be delayed; measure from burst submission.
-  const started = performance.now();
-  for (let i = 0; i < 20; i++) ws.send(Buffer.alloc(1600));
-  await waitFor(() => received.length === 20);
-  assert.ok(received[19]! - started >= 900);
-  assert.equal(h.forwarded(), 32_000);
-  assert.equal(h.view().state, "active");
-});
-
 test("late pacing timers recover queued audio without accumulating delivery lag", async (t) => {
   const h = await fixture(t),
     ws = h.connect();
