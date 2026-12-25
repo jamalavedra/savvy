@@ -2026,14 +2026,14 @@ fn remove_meeting_files(
     ) {
         return Err("stop the meeting before deleting it".into());
     }
-    if let Some(path) = &session.audio_path {
-        if path.parent() != Some(recordings_directory)
-            || path.extension().and_then(|value| value.to_str()) != Some("wav")
-        {
-            return Err("recording path is outside Savvy's recordings directory".into());
+    // The stored path names the folder of the computer that recorded the meeting, so look for
+    // the file in today's folder. Nothing outside it is ever deleted.
+    if let Some(name) = session.audio_path.as_deref().and_then(Path::file_name) {
+        let path = recordings_directory.join(name);
+        if path.extension().is_some_and(|extension| extension == "wav") {
+            remove_file_if_present(&path)?;
+            remove_file_if_present(&path.with_extension("wav.part"))?;
         }
-        remove_file_if_present(path)?;
-        remove_file_if_present(&path.with_extension("wav.part"))?;
     }
     remove_file_if_present(&recordings_directory.join(format!("{}-transcript.txt", session.id)))
 }
@@ -2074,16 +2074,20 @@ fn cleanup_expired_meetings(
             }
         })
         .collect::<Vec<_>>();
+    let mut removed = 0;
     for session in &expired {
-        remove_meeting_files(session, recordings_directory)?;
-        if !storage
-            .delete_session(session.id)
-            .map_err(|error| error.to_string())?
-        {
-            return Err("meeting disappeared during retention cleanup".into());
+        let id = session.id;
+        let result = remove_meeting_files(session, recordings_directory).and_then(|()| {
+            let deleted = storage.delete_session(id);
+            deleted.map_err(|error| error.to_string())
+        });
+        // The next start tries again. The other meetings must not wait for this one.
+        match result {
+            Ok(_) => removed += 1,
+            Err(error) => log::warn!("expired meeting {id} could not be removed: {error}"),
         }
     }
-    Ok(expired.len())
+    Ok(removed)
 }
 
 fn cleanup_orphaned_meeting_files(
@@ -2111,8 +2115,10 @@ fn cleanup_orphaned_meeting_files(
             .or_else(|| name.strip_suffix("-transcript.txt"))
             .and_then(|id| Uuid::parse_str(id).ok());
         if id.is_some_and(|id| !sessions.contains(&id)) {
-            remove_file_if_present(&path)?;
-            removed += 1;
+            match remove_file_if_present(&path) {
+                Ok(()) => removed += 1,
+                Err(error) => log::warn!("orphaned file {name} could not be removed: {error}"),
+            }
         }
     }
     Ok(removed)
@@ -9097,6 +9103,56 @@ mod tests {
         assert!(!orphan.exists());
         assert!(unrelated.exists());
         fs::remove_dir_all(directory).expect("remove recordings directory");
+    }
+
+    #[test]
+    fn a_meeting_that_cannot_be_removed_does_not_keep_the_others() {
+        let root = std::env::temp_dir().join(format!("savvy-stuck-{}", Uuid::new_v4()));
+        let (directory, old_home) = (root.join("recordings"), root.join("old home"));
+        fs::create_dir_all(&directory).unwrap();
+        fs::create_dir(&old_home).unwrap();
+        let storage = Storage::in_memory().unwrap();
+        let now = Utc::now();
+        let expired = |days: i64, folder: &Path| {
+            let mut session = scan_meeting(&[]).session;
+            session.state = MeetingState::Completed;
+            session.started_at = now - chrono::Duration::days(days);
+            session.audio_path = Some(folder.join(format!("{}.wav", session.id)));
+            storage.save_session(&session).unwrap();
+            session
+        };
+        let recording = |session: &MeetingSession| directory.join(format!("{}.wav", session.id));
+        // The newest comes first. Like a file in use, a folder cannot be deleted as a file.
+        let stuck = expired(31, &directory);
+        fs::create_dir(recording(&stuck)).unwrap();
+        // Recorded on a computer with another home folder, then moved here.
+        let moved = expired(32, &old_home);
+        let foreign = moved.audio_path.as_ref().unwrap();
+        fs::write(foreign, b"audio").unwrap();
+        fs::write(recording(&moved), b"audio").unwrap();
+        let oldest = expired(33, &directory);
+        fs::write(recording(&oldest), b"audio").unwrap();
+
+        assert_eq!(
+            cleanup_expired_meetings(&storage, &directory, now).unwrap(),
+            2
+        );
+        let left = storage.list_sessions().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, stuck.id);
+        assert!(!recording(&moved).exists());
+        assert!(!recording(&oldest).exists());
+        assert!(foreign.exists(), "files outside the folder stay");
+
+        fs::create_dir(directory.join(format!("{}.wav", Uuid::new_v4()))).unwrap();
+        for _ in 0..8 {
+            fs::write(directory.join(format!("{}.wav", Uuid::new_v4())), b"audio").unwrap();
+        }
+        assert_eq!(
+            cleanup_orphaned_meeting_files(&storage, &directory).unwrap(),
+            8
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
