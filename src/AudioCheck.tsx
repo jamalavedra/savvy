@@ -250,10 +250,17 @@ export default function AudioCheck({
     reading.status === "passed" && Boolean(reading.transcript?.trim());
   const running =
     reading.status === "starting" || reading.status === "listening";
+  // Setup tests one source per step. A transcription test only asks for speech.
+  const testsMicrophone =
+    transcribing || !configureInput || step === "microphone";
+  const testsSystem =
+    !transcribing && !microphoneOnly && (!configureInput || step === "system");
   const outOfTime = managed && reading.message.includes("quota_exhausted");
   const message = outOfTime
     ? "The transcription test needs meeting time, and none is left. Check your balance in Account."
     : reading.message;
+  // The native list starts with an entry for the system default, not a device.
+  const microphones = inputs.filter((device) => !device.isDefault);
   const selectedDevice =
     inputs.find((device) =>
       input ? device.name === input : device.isDefault,
@@ -339,14 +346,11 @@ export default function AudioCheck({
                 selectedValue={input ?? ""}
                 disabled={!inputReady || inputBusy || running}
                 options={[
-                  {
-                    value: "",
-                    label: `System default${inputs.find((device) => device.isDefault)?.name ? ` (${inputs.find((device) => device.isDefault)?.name})` : ""}`,
-                  },
+                  { value: "", label: "System default" },
                   ...(input && !inputs.some((device) => device.name === input)
                     ? [{ value: input, label: `${input} (disconnected)` }]
                     : []),
-                  ...inputs.map((device) => ({
+                  ...microphones.map((device) => ({
                     value: device.name,
                     label: device.name,
                   })),
@@ -393,8 +397,11 @@ export default function AudioCheck({
                 Refresh microphones
               </Button>
             </details>
-            {inputReady && inputs.length === 0 && (
-              <p>No microphones found. Connect an input and refresh.</p>
+            {inputReady && microphones.length === 0 && (
+              <p>
+                No microphones found. Connect one, then choose Refresh
+                microphones in Input options.
+              </p>
             )}
             {inputBusy && <p>Saving input…</p>}
             {inputError && <Alert role="alert">{inputError}</Alert>}
@@ -413,14 +420,13 @@ export default function AudioCheck({
             </p>
             {!transcribing && (
               <div className="audio-signal-list">
-                {(!configureInput || step === "microphone") &&
+                {testsMicrophone &&
                   signalRow(
                     "microphone",
                     "Microphone",
                     reading.microphoneLevel,
                   )}
-                {!microphoneOnly &&
-                  (!configureInput || step === "system") &&
+                {testsSystem &&
                   signalRow("system", "System audio", reading.systemLevel)}
               </div>
             )}
@@ -457,6 +463,9 @@ export default function AudioCheck({
                         ? "system"
                         : "transcription";
                     if (next === "transcription") stopCheck();
+                    // A check that ended before meeting audio was asked for says
+                    // nothing about it.
+                    else if (!running && !detected.system) resetCheck();
                     setStep(next);
                   }}
                 >
@@ -587,8 +596,8 @@ export default function AudioCheck({
           !outOfTime &&
           (reading.status === "failed" ||
             (reading.status === "finished" &&
-              (!detected.microphone ||
-                (!microphoneOnly && !detected.system)))) &&
+              ((testsMicrophone && !detected.microphone) ||
+                (testsSystem && !detected.system)))) &&
           Boolean(window.__TAURI_INTERNALS__) && (
             <div className="audio-check-recovery">
               <p className="audio-check-description">

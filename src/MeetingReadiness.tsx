@@ -105,14 +105,15 @@ export default function MeetingReadiness({
           result.transcription = result.eligible
             ? "API key configured"
             : "API key required";
-          result.assistanceAvailable = Boolean(
-            provider.find(
-              (item) => item.provider === settings.recommendationProvider,
-            )?.available,
+          // A meeting falls back to the other tool when the selected one is not ready.
+          result.assistanceAvailable = provider.some(
+            (item) => item.available && item.credentialPresent,
           );
           result.assistance = result.assistanceAvailable
             ? "Provider available"
-            : "Provider unavailable";
+            : provider.some((item) => item.available)
+              ? "Provider sign-in required"
+              : "Provider unavailable";
         }
         if (!disposed) setReading(result);
       } catch (reason) {
@@ -129,7 +130,6 @@ export default function MeetingReadiness({
     managed,
     settings.microphoneOnly,
     settings.transcriptionProvider,
-    settings.recommendationProvider,
     revision,
   ]);
 

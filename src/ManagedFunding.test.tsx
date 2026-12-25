@@ -88,6 +88,55 @@ it("rejects a payer changed during preparation before spending either allowance"
   );
 });
 
+it("shows the seat's balance while a personal purchase is pending", async () => {
+  vi.spyOn(api, "managedAccount").mockResolvedValue({
+    ...(await api.managedAccount())!,
+    meetingMsAvailable: 0,
+    briefsAvailable: 0,
+    paymentPending: true,
+  });
+  render(<ManagedAccount />);
+  expect(
+    await screen.findByRole("region", { name: "Payment pending" }),
+  ).toHaveTextContent("600 meeting minutes and 20 briefs remain.");
+});
+
+it.each([
+  { purchase: "no", paymentPending: false },
+  { purchase: "a pending", paymentPending: true },
+])(
+  "tells a member with $purchase personal purchase that the seat is used up",
+  async ({ paymentPending }) => {
+    const account = (await api.managedAccount())!;
+    const seat = account.organizationAllowance!;
+    const none = {
+      meetingMsAvailable: 0,
+      meetingMsReserved: 0,
+      briefsAvailable: 0,
+    };
+    vi.spyOn(api, "managedAccount").mockResolvedValue({
+      ...account,
+      ...none,
+      allowances: { monthly: none, pack: none },
+      subscription: null,
+      paymentPending,
+      organizationAllowance: { ...seat, usedMs: seat.totalMs, usedBriefs: 5 },
+    });
+    render(<ManagedAccount />);
+    expect(
+      await screen.findByText(
+        /^Organization assistance paused\. Ask your owner about your seat/,
+      ),
+    ).toBeVisible();
+    const page = screen.getByRole("region", { name: "Savvy managed account" });
+    expect(page).toHaveTextContent("0 meeting minutes and 15 briefs remain");
+    expect(page).not.toHaveTextContent(/\b0 briefs|No plan yet/);
+    expect(
+      screen.queryByRole("button", { name: "View plans and pricing" }),
+    ).not.toBeInTheDocument();
+  },
+);
+
 it("confirms a deliberate funding change through the shared keyboard selector", async () => {
   const user = userEvent.setup();
   render(<ManagedAccount />);
@@ -100,6 +149,12 @@ it("confirms a deliberate funding change through the shared keyboard selector", 
   const dialog = await screen.findByRole("dialog", {
     name: "Change assistance funding?",
   });
+  vi.spyOn(api, "managedSetFunding").mockRejectedValueOnce("End the meeting.");
+  await user.click(
+    within(dialog).getByRole("button", { name: "Use this payer" }),
+  );
+  await within(dialog).findByText("End the meeting.");
+  expect(screen.getAllByRole("alert")).toHaveLength(1);
   expect((await api.managedAccount())!.funding?.kind).toBe("organization");
   await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
   expect((await api.managedAccount())!.funding?.kind).toBe("organization");
@@ -198,4 +253,31 @@ it("keeps legacy account responses personal without offering unsupported team co
   expect(
     screen.queryByRole("region", { name: "Organization seat" }),
   ).not.toBeInTheDocument();
+});
+
+it("explains why there is no billing to manage before a first purchase", async () => {
+  const user = userEvent.setup();
+  const billing = vi
+    .spyOn(api, "managedBilling")
+    .mockRejectedValue("payment_pending: no billing account yet");
+  render(<ManagedAccount />);
+  await user.click(
+    await screen.findByRole("button", { name: "Manage billing" }),
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    /^You have not bought anything yet, .* For seats, use Manage organization\.$/,
+  );
+
+  api.setManagedDemoScenario("active");
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  await user.click(screen.getByRole("button", { name: "Sign out" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.click(dialog.getByRole("button", { name: "Manage billing" }));
+  expect(await dialog.findByRole("alert")).toHaveTextContent(
+    /^You have not bought anything yet, so there is no billing to manage\.$/,
+  );
+
+  billing.mockRejectedValue("provider_unavailable: billing lookup failed");
+  await user.click(dialog.getByRole("button", { name: "Manage billing" }));
+  expect(await dialog.findByText(/billing lookup failed/)).toBeVisible();
 });
