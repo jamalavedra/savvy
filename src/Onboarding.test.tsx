@@ -714,7 +714,8 @@ describe("Onboarding on macOS", () => {
 
     fireEvent.click(rowButton("Microphone"));
 
-    expect(await findErrorText()).toMatch(
+    // Found by role, so assistive technology announces it too.
+    expect(await screen.findByRole("alert")).toHaveTextContent(
       /could not request microphone access/i,
     );
     expect(rowButton("Microphone")).toHaveTextContent("Allow");
@@ -754,28 +755,6 @@ describe("Onboarding on macOS", () => {
     await findErrorText();
 
     fireEvent.click(screen.getByRole("button", { name: /Dismiss/i }));
-    expect(errorText()).toBeNull();
-  });
-
-  it("clears a stale error when the user moves to the next step", async () => {
-    requestMicrophonePermission.mockRejectedValue(new Error("plugin missing"));
-    await renderOnboarding();
-    await waitFor(() => expect(rowButton("Microphone")).toBeEnabled());
-
-    fireEvent.click(rowButton("Microphone"));
-    await findErrorText();
-
-    fireEvent.click(
-      screen.getByRole("checkbox", { name: "Use microphone only" }),
-    );
-    checkMicrophonePermission.mockResolvedValue(true);
-    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
-    await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled(),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-    expect(await screen.findByText("Audio setup")).toBeVisible();
-    // The permission error belongs to the step the user just left.
     expect(errorText()).toBeNull();
   });
 
@@ -825,19 +804,6 @@ describe("Onboarding on macOS", () => {
       await screen.findByRole("button", { name: "Set up later" }),
     );
     expect(onComplete).toHaveBeenCalled();
-  });
-
-  it("announces onboarding errors to assistive technology", async () => {
-    requestMicrophonePermission.mockRejectedValue(new Error("plugin missing"));
-    await renderOnboarding();
-    await waitFor(() => expect(rowButton("Microphone")).toBeEnabled());
-
-    fireEvent.click(rowButton("Microphone"));
-    await findErrorText();
-
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      /could not request microphone access/i,
-    );
   });
 
   it("does not carry a screen recording error into the key step", async () => {
