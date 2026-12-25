@@ -327,3 +327,46 @@ it("drops the pagination cursor when the query changes", async () => {
     undefined,
   );
 });
+
+it.each(["Disconnect is pressed", "the connection expires"])(
+  "drops the results of an account when %s",
+  async (reason) => {
+    const connection = (accountId: string | null) => [
+      { provider: "salesforce", accountId, connected: accountId !== null },
+    ];
+    const connections = vi
+      .spyOn(api, "sourceConnections")
+      .mockResolvedValue(connection("account-1"));
+    vi.spyOn(api, "sourceDisconnect").mockResolvedValue();
+    vi.spyOn(api, "sourceSearch").mockResolvedValue({
+      records: [],
+      nextCursor: "page-2",
+    });
+    render(
+      <ConnectedSources
+        client={(await api.getDashboard()).clients[0]}
+        disabled={false}
+        refreshes={[]}
+        onClientChange={vi.fn()}
+      />,
+    );
+    const input = await screen.findByRole("textbox", {
+      name: "Search records",
+    });
+    fireEvent.change(input, { target: { value: "Acme" } });
+    fireEvent.submit(input.closest("form")!);
+    const more = await screen.findByRole("button", { name: "More results" });
+
+    connections.mockResolvedValue(connection(null));
+    if (reason === "Disconnect is pressed")
+      fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+    else fireEvent.focus(window);
+    await screen.findByRole("button", { name: "Connect" });
+    expect(more).not.toBeInTheDocument();
+
+    connections.mockResolvedValue(connection("account-2"));
+    fireEvent.focus(window);
+    await screen.findByRole("button", { name: "Disconnect" });
+    expect(screen.queryByText(/No records found/)).not.toBeInTheDocument();
+  },
+);

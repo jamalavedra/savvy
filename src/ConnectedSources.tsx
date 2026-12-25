@@ -45,8 +45,21 @@ export default function ConnectedSources({
   const [error, setError] = useState<string | null>(null);
   const [connectUrl, setConnectUrl] = useState("");
   const connection = connections.find((item) => item.provider === provider);
+  const accountId = connection?.accountId ?? null;
   const availableKinds = SOURCE_PROVIDERS.find((item) => item.id === provider)
     ?.kinds ?? ["account"];
+
+  function clearResults() {
+    setRecords([]);
+    setSearched(false);
+    setCursor(null);
+  }
+  // Results and their next page belong to the account that was searched.
+  const [resultsAccount, setResultsAccount] = useState(accountId);
+  if (resultsAccount !== accountId) {
+    setResultsAccount(accountId);
+    clearResults();
+  }
 
   useEffect(() => {
     let mounted = true;
@@ -138,9 +151,7 @@ export default function ConnectedSources({
                 SOURCE_PROVIDERS.find((item) => item.id === next)?.kinds[0] ??
                   "account",
               );
-              setRecords([]);
-              setSearched(false);
-              setCursor(null);
+              clearResults();
               setConnectUrl("");
             }}
           />
@@ -157,9 +168,7 @@ export default function ConnectedSources({
             disabled={disabled || working}
             onSelect={(value) => {
               setKind(value);
-              setRecords([]);
-              setSearched(false);
-              setCursor(null);
+              clearResults();
             }}
           />
         </label>
@@ -170,7 +179,6 @@ export default function ConnectedSources({
               void run(async () => {
                 await sourceDisconnect(provider);
                 setConnections(await sourceConnections());
-                setRecords([]);
                 setConnectUrl("");
               })
             }
