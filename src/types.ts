@@ -220,6 +220,8 @@ export type DashboardSnapshot = {
 export type AppStatus = {
   version: string;
   platform: string;
+  /** Why the listening shortcut does not work, in words for the user. */
+  shortcutProblem?: string | null;
 };
 
 export type AppSettings = {

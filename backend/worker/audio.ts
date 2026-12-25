@@ -3,18 +3,18 @@ import {
   AudioRelay,
   CLOSED,
   CONNECTING,
+  HANDSHAKE_MS,
   MAX_QUEUED_AUDIO,
   MAX_TRANSCRIPT,
   OPEN,
   byteLength,
+  upgradeFailure,
   type Frame,
   type RelaySocket,
   type SocketEvents,
 } from "../src/audio-relay.ts";
-import { ApiError, json } from "../src/errors.ts";
+import { json } from "../src/errors.ts";
 import type { ServiceState } from "../src/state.ts";
-
-const HANDSHAKE_MS = 10_000;
 
 /**
  * A Workers WebSocket behind the relay's socket contract. Workers expose no
@@ -31,6 +31,7 @@ class WorkersSocket implements RelaySocket {
   #sent = 0;
   #processed = 0;
   abort: AbortController | undefined;
+  refusedStatus: number | undefined;
 
   constructor(
     readonly limit: number,
@@ -143,8 +144,11 @@ function connectSupplier(
     signal: socket.abort.signal,
   })
     .then((response) => {
-      if (!response.webSocket)
-        throw new Error(`supplier answered ${response.status}`);
+      if (!response.webSocket) {
+        socket.refusedStatus = response.status;
+        socket.terminate();
+        return;
+      }
       socket.attach(response.webSocket);
       if (socket.readyState === CLOSED) response.webSocket.close(1011);
       else socket.opened();
@@ -155,10 +159,7 @@ function connectSupplier(
 }
 
 function rejection(error: unknown) {
-  const failure =
-    error instanceof ApiError
-      ? error
-      : new ApiError("internal", "audio upgrade failed");
+  const failure = upgradeFailure(error);
   return new Response(json(failure), {
     status: failure.status,
     headers: { "content-type": "application/json" },

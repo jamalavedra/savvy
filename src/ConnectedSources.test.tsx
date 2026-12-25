@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import ConnectedSources from "./ConnectedSources";
 import * as api from "./lib/api";
@@ -312,13 +318,19 @@ it("drops the pagination cursor when the query changes", async () => {
   const input = await screen.findByRole("textbox", { name: "Search records" });
   fireEvent.change(input, { target: { value: "Acme" } });
   fireEvent.submit(input.closest("form")!);
-  await screen.findByRole("button", { name: "More results" });
+  const more = await screen.findByRole("button", { name: "More results" });
+  fireEvent.click(more);
+  await waitFor(() => expect(search).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(more).toBeEnabled());
+  expect(screen.getAllByRole("button", { name: "Attach Acme" })).toHaveLength(
+    1,
+  );
   fireEvent.change(input, { target: { value: "Beta" } });
   expect(
     screen.queryByRole("button", { name: "More results" }),
   ).not.toBeInTheDocument();
   fireEvent.submit(input.closest("form")!);
-  await waitFor(() => expect(search).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(search).toHaveBeenCalledTimes(3));
   expect(search).toHaveBeenLastCalledWith(
     "salesforce",
     "account",
@@ -326,4 +338,85 @@ it("drops the pagination cursor when the query changes", async () => {
     "Beta",
     undefined,
   );
+});
+
+it.each(["Disconnect is pressed", "the connection expires"])(
+  "drops the results of an account when %s",
+  async (reason) => {
+    const connection = (accountId: string | null) => [
+      { provider: "salesforce", accountId, connected: accountId !== null },
+    ];
+    const connections = vi
+      .spyOn(api, "sourceConnections")
+      .mockResolvedValue(connection("account-1"));
+    vi.spyOn(api, "sourceDisconnect").mockResolvedValue();
+    vi.spyOn(api, "sourceSearch").mockResolvedValue({
+      records: [],
+      nextCursor: "page-2",
+    });
+    render(
+      <ConnectedSources
+        client={(await api.getDashboard()).clients[0]}
+        disabled={false}
+        refreshes={[]}
+        onClientChange={vi.fn()}
+      />,
+    );
+    const input = await screen.findByRole("textbox", {
+      name: "Search records",
+    });
+    fireEvent.change(input, { target: { value: "Acme" } });
+    fireEvent.submit(input.closest("form")!);
+    const more = await screen.findByRole("button", { name: "More results" });
+
+    connections.mockResolvedValue(connection(null));
+    if (reason === "Disconnect is pressed")
+      fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+    else fireEvent.focus(window);
+    await screen.findByRole("button", { name: "Connect" });
+    expect(more).not.toBeInTheDocument();
+
+    connections.mockResolvedValue(connection("account-2"));
+    fireEvent.focus(window);
+    await screen.findByRole("button", { name: "Disconnect" });
+    expect(screen.queryByText(/No records found/)).not.toBeInTheDocument();
+  },
+);
+
+it("removes a loading error once the list loads and keeps errors of actions until the app changes", async () => {
+  let failLate!: (reason: Error) => void;
+  const connections = vi
+    .spyOn(api, "sourceConnections")
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockReturnValueOnce(new Promise((_, reject) => (failLate = reject)))
+    .mockResolvedValue([
+      { provider: "salesforce", accountId: "account-1", connected: true },
+    ]);
+  vi.spyOn(api, "sourceSearch").mockRejectedValue(new Error("rate limited"));
+  render(
+    <ConnectedSources
+      client={(await api.getDashboard()).clients[0]}
+      disabled={false}
+      refreshes={[]}
+      onClientChange={vi.fn()}
+    />,
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent("offline");
+  fireEvent.focus(window);
+  fireEvent.focus(window);
+  const input = await screen.findByRole("textbox", { name: "Search records" });
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  // The second request was sent before the network came back and ends last.
+  await act(async () => failLate(new Error("timed out")));
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  fireEvent.change(input, { target: { value: "Acme" } });
+  fireEvent.submit(input.closest("form")!);
+  expect(await screen.findByRole("alert")).toHaveTextContent("rate limited");
+  await act(async () => fireEvent.focus(window));
+  expect(connections).toHaveBeenCalledTimes(4);
+  expect(screen.getByRole("alert")).toHaveTextContent("rate limited");
+  fireEvent.click(screen.getByRole("button", { name: "App" }));
+  fireEvent.click(screen.getByRole("option", { name: "Gmail" }));
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });

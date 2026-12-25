@@ -56,7 +56,8 @@ function value(table: string, sql: string, column: Column, k: number) {
   if (/int/i.test(column.type)) return integer(column.name, k);
   if (/date/i.test(column.type))
     return new Date(Number(BASE_MS) + k * 1000).toISOString();
-  return `Zoë 🎙️ ${table}.${column.name} #${k} — 東京`;
+  // U+2028 and U+2029 are line ends to some readers, though not in JSON.
+  return `Zoë\u2028🎙️\u2029${table}.${column.name} #${k} — 東京`;
 }
 
 function order(db: Db, tables: string[]) {
@@ -117,7 +118,7 @@ function fill(db: Db, skip: string[] = []) {
   }
 }
 
-/** Both VPS databases, built by the real migrations, with rows in every table. */
+/** Both Node databases, built by the real migrations, with rows in every table. */
 export async function buildFixture(paths: { auth: string; service: string }) {
   const env = {
     BETTER_AUTH_URL: "http://127.0.0.1:8788",

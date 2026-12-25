@@ -36,17 +36,7 @@ impl SystemAudioCapture {
     }
 
     pub fn level(&self) -> Result<f32, AudioError> {
-        if let Some(error) = self
-            .last_error
-            .lock()
-            .map_err(|_| AudioError::Capture("system audio error lock poisoned".into()))?
-            .as_ref()
-        {
-            return Err(AudioError::Capture(format!(
-                "System audio capture stopped: {error}"
-            )));
-        }
-        Ok(f32::from_bits(self.level.load(Ordering::Relaxed)))
+        system_audio_level(&self.last_error, &self.level)
     }
 
     pub fn configure(&mut self, selected_device: Option<String>) -> Result<(), AudioError> {
@@ -260,7 +250,10 @@ mod tests {
         capture.configure(Some("Headphones".into())).unwrap();
         capture.sender.send(frame).unwrap();
         *capture.last_error.lock().unwrap() = Some("device disconnected".into());
+        let lost = meeting_level(&MicrophoneCapture::new(), Some(&capture)).unwrap_err();
+        assert!(lost.to_string().contains("device disconnected"));
         assert_eq!(capture.take_error().as_deref(), Some("device disconnected"));
+        assert!(meeting_level(&MicrophoneCapture::new(), Some(&capture)).is_ok());
         assert_eq!(capture.take_error(), None);
         capture.stop().unwrap();
         capture.pause().unwrap();

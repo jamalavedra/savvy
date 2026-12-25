@@ -119,6 +119,56 @@ it("checks native eligibility without capture or synthetic transcription success
   expect(start).toHaveBeenCalledTimes(1);
 });
 
+it.each([
+  {
+    selected: "is signed out",
+    codex: { available: true, credentialPresent: false },
+    claude: { available: false, credentialPresent: false },
+    assistance: "Provider sign-in required",
+  },
+  {
+    selected: "is missing but the other one is ready",
+    codex: { available: false, credentialPresent: false },
+    claude: { available: true, credentialPresent: true },
+    assistance: "Provider available",
+  },
+])(
+  "promises the advice a meeting would get when the selected tool $selected",
+  async ({ codex, claude, assistance }) => {
+    const settings = await api.getAppSettings();
+    const status = await api.getAppStatus();
+    window.__TAURI_INTERNALS__ = { invoke: vi.fn() };
+    vi.spyOn(api, "getAppStatus").mockResolvedValue({
+      ...status,
+      platform: "windows",
+    });
+    vi.spyOn(api, "getTranscriptionKeyStatus").mockResolvedValue({
+      deepgram: true,
+      assemblyAi: false,
+    });
+    vi.spyOn(api, "getRecommendationProviderStatus").mockResolvedValue([
+      { provider: "codex", message: "", ...codex },
+      { provider: "claude", message: "", ...claude },
+    ]);
+    render(
+      <MeetingReadiness
+        settings={{ ...settings, recommendationProvider: "codex" }}
+        clientName="Meeting readiness"
+        busy={false}
+        onBack={vi.fn()}
+        onStart={vi.fn()}
+        onConfigure={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText(assistance)).toBeVisible();
+    expect(
+      screen
+        .getByRole("button", { name: "Start meeting" })
+        .hasAttribute("disabled"),
+    ).toBe(assistance !== "Provider available");
+  },
+);
+
 it("keeps managed start disabled after failed checks until an explicit successful recheck", async () => {
   const settings = await api.getAppSettings();
   const status = await api.getAppStatus();

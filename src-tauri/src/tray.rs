@@ -4,6 +4,7 @@ use tauri::{
     tray::TrayIconBuilder,
     App, AppHandle, Emitter, Manager, WindowEvent, Wry,
 };
+use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 struct StartMenuItem(MenuItem<Wry>);
 
@@ -113,11 +114,18 @@ pub(crate) fn set_visible(app: &AppHandle, visible: bool) -> Result<(), String> 
 pub(crate) fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
+        // A minimized window ignores the focus.
+        let _ = window.unminimize();
         let _ = window.set_focus();
     }
 }
 
 pub(crate) fn update_shortcut_label(app: &AppHandle, shortcut: &str) {
+    let item = app.state::<StartMenuItem>();
+    if !app.global_shortcut().is_registered(shortcut) {
+        let _ = item.0.set_text("Start listening");
+        return;
+    }
     let label = if cfg!(target_os = "windows") {
         shortcut
             .replace("Command", "Win")
@@ -131,8 +139,5 @@ pub(crate) fn update_shortcut_label(app: &AppHandle, shortcut: &str) {
             .replace("Shift", "⇧")
             .replace('+', "")
     };
-    let _ = app
-        .state::<StartMenuItem>()
-        .0
-        .set_text(format!("Start listening · {label}"));
+    let _ = item.0.set_text(format!("Start listening · {label}"));
 }

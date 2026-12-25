@@ -198,7 +198,8 @@ known, searchable record per kind. Set `COMPOSIO_API_KEY` and
 `SAVVY_CONNECTED_LIVE_FIXTURE` to the private fixture path, then run
 `test:connected-live`. It checks account status, search and fetch for all 10 released kinds,
 including source URL, modification time, expected text and size. It prints only case
-names and pass/fail status; keep the fixture and key outside version control.
+names, pass/fail status and what is missing, never a value from the fixture; keep the
+fixture and key outside version control.
 
 `test:native-auth` runs the real sign-in page with delivered local email, then hands
 the callback to the Rust transport test. Rust owns PKCE and token exchange.
@@ -274,14 +275,18 @@ account totals exclude seat grants; `/v1/account` adds `organization` and
 `organizationAllowance`. Advice and audio inherit the session's payer. Seat loss,
 exhaustion, refund or dispute never causes fallback to another allowance. Any
 partial refund invalidates that invoice's whole seat budget. A won dispute cannot
-undo a refund or another open dispute. Reassignment transfers only the unspent
+undo a refund or another open dispute. A team whose subscription has ended can buy
+seats again when its paid month is over, or at once if that payment was refunded or
+its dispute lost. Reassignment transfers only the unspent
 remainder, without transferring personal data or creating fresh allowance.
 
 New desktop preferences are stored per verified issuer and subject. Paid pending
-brief files include their original identity and funding choice. A different payer
-cannot silently recover them as a new request. Legacy managed pending files
-without this metadata remain preserved and require explicit local recovery;
-they are not regenerated or charged automatically.
+brief files include their original identity and funding choice. When a crash or a
+full disk interrupts saving a brief, the desktop finishes that save by itself the
+next time Prepare opens or another brief is requested, without a new charge. It
+answers a request with such a brief only if the prompt, identity and payer are the
+same. Any other request, also after a legacy pending file without this metadata,
+is generated and charged on its own.
 
 Acquisition defaults off. The packaged `capability` command supports `show`,
 `configure-team-portal`, `disable-team-purchases`, and `activate-team-purchases`; each requires
