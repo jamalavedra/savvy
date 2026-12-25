@@ -396,11 +396,6 @@ export async function getPreparationSnapshot(
 ): Promise<PreparationSnapshot> {
   if (!window.__TAURI_INTERNALS__) {
     return {
-      guidelines: {
-        indexStatus: "ready",
-        documentCount: 8,
-        checkedAt: new Date().toISOString(),
-      },
       client:
         clientId === demoClient.id && !removedDemoClientIds.has(demoClient.id)
           ? demoClient
