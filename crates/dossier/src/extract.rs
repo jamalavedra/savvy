@@ -112,14 +112,26 @@ fn extract_isolated(
         .spawn()
         .map_err(|e| read_error(original, e))?;
     let deadline = Instant::now() + Duration::from_secs(15);
+    let mut next_check = Instant::now() + Duration::from_millis(25);
     loop {
-        let memory = Command::new("/bin/ps")
-            .args(["-o", "rss=", "-p", &child.id().to_string()])
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
+        // Most documents take less than 25 ms, so look for the exit often. Checking the limits
+        // starts a process, so do that less often.
+        let status = child.try_wait().map_err(|e| read_error(original, e))?;
+        if status.is_none() && Instant::now() < next_check {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        let memory = match status {
+            // The reader is gone, and its process ID may already belong to another process.
+            Some(_) => 0,
+            None => Command::new("/bin/ps")
+                .args(["-o", "rss=", "-p", &child.id().to_string()])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0),
+        };
         if Instant::now() >= deadline
             || memory > 512 * 1024
             || output
@@ -131,7 +143,7 @@ fn extract_isolated(
             let _ = child.wait();
             return Err(ExtractionError::Limit(original.into()));
         }
-        if let Some(status) = child.try_wait().map_err(|e| read_error(original, e))? {
+        if let Some(status) = status {
             if !status.success() {
                 return Err(match status.code() {
                     Some(EXIT_LIMIT) => ExtractionError::Limit(original.into()),
@@ -144,11 +156,16 @@ fn extract_isolated(
             output
                 .seek(SeekFrom::Start(0))
                 .map_err(|e| read_error(original, e))?;
-            return serde_json::from_reader(output.take(8 * 1024 * 1024))
-                .map_err(|e| read_error(original, e));
+            return parse_output(output.take(8 * 1024 * 1024)).map_err(|e| read_error(original, e));
         }
-        std::thread::sleep(Duration::from_millis(25));
+        next_check = Instant::now() + Duration::from_millis(25);
     }
+}
+
+/// Parses what the isolated reader wrote. Without the buffer, `serde_json` asks the file for one
+/// byte at a time.
+fn parse_output(output: impl Read) -> serde_json::Result<Vec<ExtractedSection>> {
+    serde_json::from_reader(std::io::BufReader::new(output))
 }
 
 /// Called before native app initialization, in an isolated child process.
@@ -643,6 +660,26 @@ mod tests {
             extract_document(&path, DocumentKind::Docx),
             Err(ExtractionError::Limit(_))
         ));
+    }
+
+    #[test]
+    fn the_isolated_readers_output_is_not_read_byte_by_byte() {
+        struct CountReads<R>(R, usize);
+        impl<R: Read> Read for CountReads<R> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.1 += 1;
+                self.0.read(buffer)
+            }
+        }
+        let sections = vec![ExtractedSection {
+            text: "Protect margin. ".repeat(10_000),
+            locator: SourceLocator::document("Document body"),
+        }];
+        let output = serde_json::to_vec(&sections).unwrap();
+        let mut counted = CountReads(output.as_slice(), 0);
+        assert_eq!(parse_output(&mut counted).unwrap(), sections);
+        let reads = counted.1;
+        assert!(reads < 100, "{reads} reads for {} bytes", output.len());
     }
 
     #[test]
