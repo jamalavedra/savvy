@@ -532,6 +532,7 @@ fn separates_words(element: QName) -> bool {
         )
 }
 
+/// Reads the text that a part of a document shows.
 fn extract_markup_text(
     markup: &[u8],
     kind: DocumentKind,
@@ -544,10 +545,21 @@ fn extract_markup_text(
     reader.config_mut().expand_empty_elements = true;
     let mut text = String::new();
     let mut depth = 0usize;
+    // Word and PowerPoint show the text of `t` elements. Others hold field codes and settings.
+    let mut is_shown = is_book;
     loop {
         match reader.read_event().map_err(|_| malformed())? {
+            // Word keeps what was deleted or moved away with tracked changes.
+            Event::Start(element)
+                if !is_book && matches!(element.local_name().as_ref(), b"del" | b"moveFrom") =>
+            {
+                reader
+                    .read_to_end(element.name())
+                    .map_err(|_| malformed())?;
+            }
             Event::Start(element) => {
                 depth += 1;
+                is_shown |= element.local_name().as_ref() == b"t";
                 if is_book || separates_words(element.name()) {
                     text.push(' ');
                 } else if element.local_name().as_ref() == b"noBreakHyphen" {
@@ -556,12 +568,15 @@ fn extract_markup_text(
             }
             Event::End(element) => {
                 depth = depth.checked_sub(1).ok_or_else(malformed)?;
+                is_shown = is_book;
                 if is_book || separates_words(element.name()) {
                     text.push(' ');
                 }
             }
-            Event::Text(part) => text.push_str(&part.decode().map_err(|_| malformed())?),
-            Event::GeneralRef(entity) => {
+            Event::Text(part) if is_shown => {
+                text.push_str(&part.decode().map_err(|_| malformed())?);
+            }
+            Event::GeneralRef(entity) if is_shown => {
                 let name = entity.decode().map_err(|_| malformed())?;
                 match (entity.resolve_char_ref(), resolve_html5_entity(&name)) {
                     (Ok(Some(character)), _) => text.push(character),
@@ -798,6 +813,25 @@ mod tests {
         ] {
             assert_eq!(text_of(part, markup), expected);
         }
+    }
+
+    #[test]
+    fn text_that_word_does_not_show_is_left_out() {
+        let markup = concat!(
+            r#"<w:p><w:r><w:t xml:space="preserve">Discount is </w:t></w:r>"#,
+            "<w:del><w:r><w:delText>10%</w:delText></w:r></w:del>",
+            "<w:ins><w:r><w:t>15%</w:t></w:r></w:ins></w:p>",
+            "<w:p><w:moveFrom><w:r><w:t>Old place</w:t></w:r></w:moveFrom>",
+            "<w:moveTo><w:r><w:t>New place</w:t></w:r></w:moveTo></w:p>",
+            // Only the end of this paragraph was deleted.
+            "<w:p><w:pPr><w:rPr><w:del/></w:rPr></w:pPr><w:r><w:t>Visit </w:t></w:r>",
+            r#"<w:r><w:instrText> HYPERLINK "https://example.com" </w:instrText></w:r>"#,
+            "<w:r><w:t>our site</w:t></w:r></w:p>",
+        );
+        assert_eq!(
+            text_of(WORD, markup),
+            "Discount is 15% New place Visit our site"
+        );
     }
 
     #[test]
