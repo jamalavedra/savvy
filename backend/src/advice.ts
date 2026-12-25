@@ -365,10 +365,13 @@ export function completeRequest(
       "recommendation canceled before completion",
     );
 }
-// Reserve 8,000 input tokens for live transcript/ledger. Fireworks uses a
-// conservative byte bound, so leave enough room for a full generated brief.
-const adviceInputLimit = (state: ServiceState) =>
-  state.config.aiProvider === "fireworks" ? 40_000 : 24_000;
+// The start check leaves room for what a meeting adds later: its notes and the last
+// 90 seconds of talk. Fireworks counts bytes, not tokens. In replayed meetings those
+// two grew to 24,000 in English and 28,000 in Russian.
+const adviceInputLimits = (state: ServiceState) =>
+  state.config.aiProvider === "fireworks"
+    ? { start: 48_000, live: 76_000 }
+    : { start: 16_000, live: 24_000 };
 const adviceRequestBody = (
   state: ServiceState,
   request: z.infer<typeof adviceRequest>,
@@ -427,14 +430,10 @@ export async function checkMeetingContext(
         ),
       )
       .immediate();
-    await checkInput(
-      state,
-      adviceRequestBody(state, request),
-      adviceInputLimit(state) - 8_000,
-      signal,
-    );
+    const { start, live } = adviceInputLimits(state);
+    await checkInput(state, adviceRequestBody(state, request), start, signal);
     active();
-    return { ready: true, reservedInputTokens: 8_000 };
+    return { ready: true, reservedInputTokens: live - start };
   } finally {
     state.aiInFlight.delete(account);
   }
@@ -541,7 +540,7 @@ export async function recommend(
     signal = AbortSignal.any([signal, controller.signal]);
     try {
       const upstream = adviceRequestBody(state, body.request);
-      await checkInput(state, upstream, adviceInputLimit(state), signal);
+      await checkInput(state, upstream, adviceInputLimits(state).live, signal);
       const advice = validateAdvice(
         await generate(state, upstream, {
           maxTokens: 1024,
