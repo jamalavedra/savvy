@@ -24,7 +24,7 @@ So "How soon can you start" triggers even without punctuation. "Podemos revisar 
 
 ### 2. Someone touched a red line
 
-Hard constraints come from three lists in your brief: red lines, prohibited claims, and commitments you are not authorised to make. Savvy checks every final turn, from either speaker, against them. A constraint matches when at least half of its distinctive words (four letters or longer) appear in the turn as whole words. The best-scoring constraint wins.
+Hard constraints come from three lists in your brief: red lines, prohibited claims, and commitments you are not authorised to make. Savvy checks every final turn, from either speaker, against them. A constraint matches when at least half of its distinctive words (four letters or longer) appear in the turn as whole words. A constraint without such a word, like "No SLA", matches on its short words, except for filler such as "no" or "max". The best-scoring constraint wins.
 
 Savvy handles this trigger twice. First, it builds a local card before calling the model: "Pause and clarify the exact scope and authority before agreeing", with the matching constraint as the avoid line, labelled 95% grounded. Then Savvy asks the model to refine it with the brief and evidence. The status line reads "Checking a red line".
 

@@ -76,11 +76,11 @@ fn is_question(text: &str) -> bool {
 /// The hard constraint that best matches the turn, if at least half of its
 /// distinctive words appear as whole words in the turn.
 pub fn matching_constraint<'a>(text: &str, constraints: &'a [String]) -> Option<&'a String> {
-    let words = tokenize(text);
+    let words = split_words(text);
     constraints
         .iter()
         .filter_map(|constraint| {
-            let terms = tokenize(constraint);
+            let terms = distinctive_words(constraint);
             if terms.is_empty() {
                 return None;
             }
@@ -94,10 +94,27 @@ pub fn matching_constraint<'a>(text: &str, constraints: &'a [String]) -> Option<
         .map(|(constraint, _)| constraint)
 }
 
+/// The words of four letters or longer. A constraint without any, such as "No SLA", is told by its
+/// short words instead, except for filler.
+fn distinctive_words(constraint: &str) -> HashSet<String> {
+    let mut words = tokenize(constraint);
+    if words.is_empty() {
+        words = split_words(constraint);
+        words.retain(|word| !SHORT_FILLER.contains(&word.as_str()));
+    }
+    words
+}
+
 fn tokenize(text: &str) -> HashSet<String> {
+    let mut words = split_words(text);
+    words.retain(|word| word.len() >= 4);
+    words
+}
+
+fn split_words(text: &str) -> HashSet<String> {
     text.to_lowercase()
         .split(|character: char| !character.is_alphanumeric())
-        .filter(|word| word.len() >= 4)
+        .filter(|word| !word.is_empty())
         .map(str::to_owned)
         .collect()
 }
@@ -106,6 +123,27 @@ fn contains_phrase(words: &HashSet<String>, phrase: &str) -> bool {
     phrase.split_whitespace().all(|word| words.contains(word))
 }
 
+/// Words of up to three letters that turn up in every conversation, or are left of one, like the
+/// "don" and "t" of "don't". English, then Spanish and Catalan, then French, German, Italian,
+/// Portuguese and Dutch.
+const SHORT_FILLER: &[&str] = &[
+    "a", "all", "am", "an", "and", "any", "are", "as", "ask", "at", "be", "big", "bit", "but",
+    "by", "can", "d", "day", "did", "do", "don", "few", "for", "get", "go", "got", "had", "has",
+    "he", "her", "him", "his", "how", "i", "if", "in", "is", "isn", "it", "its", "let", "ll",
+    "lot", "m", "max", "may", "me", "min", "my", "new", "no", "non", "nor", "not", "now", "of",
+    "off", "ok", "on", "one", "or", "our", "out", "own", "per", "put", "re", "s", "say", "see",
+    "she", "so", "t", "the", "to", "too", "try", "two", "up", "us", "use", "ve", "via", "was",
+    "way", "we", "who", "why", "won", "yes", "yet", "you", "al", "als", "amb", "ara", "bé", "cap",
+    "com", "con", "dar", "de", "del", "dia", "dir", "dos", "e", "el", "els", "em", "en", "ens",
+    "es", "ese", "eso", "et", "fa", "fer", "fue", "ha", "han", "hay", "hem", "hi", "ho", "hoy",
+    "ja", "jo", "l", "la", "las", "le", "les", "li", "lo", "los", "mai", "mes", "mi", "mis", "muy",
+    "n", "ni", "nos", "o", "pel", "poc", "por", "pot", "que", "qui", "res", "se", "ser", "si",
+    "sin", "som", "son", "su", "sus", "sí", "tan", "te", "tot", "tu", "u", "un", "una", "uno",
+    "va", "ver", "vez", "voy", "y", "ya", "yo", "él", "és", "au", "auf", "aux", "bei", "che", "da",
+    "das", "dem", "den", "der", "des", "di", "die", "du", "een", "ein", "er", "est", "gli", "het",
+    "ich", "il", "im", "ist", "je", "mit", "na", "ne", "nie", "nur", "os", "pas", "sem", "sie",
+    "sur", "um", "uma", "und", "une", "van", "von", "wir", "zu",
+];
 const QUESTION_PREFIXES: &[&str] = &[
     "what ",
     "why ",
@@ -464,6 +502,33 @@ mod tests {
         turn.channel = SpeakerChannel::Other;
         turn.is_final = false;
         assert!(!is_meaningful_remote_turn(&turn));
+    }
+
+    #[test]
+    fn constraints_of_short_words_match_what_they_forbid_not_their_filler() {
+        let constraints = [
+            "No SLA",
+            "Max 20%",
+            "Cap NDA",
+            "Don't do it",
+            "No IVA without approval",
+        ]
+        .map(str::to_owned);
+        for (text, expected) in [
+            ("We need an SLA by March.", Some("No SLA")),
+            ("Could you do 20%?", Some("Max 20%")),
+            ("Ens cal un NDA.", Some("Cap NDA")),
+            ("No, the max is fine and I don't need it.", None),
+            ("No tinc cap problema.", None),
+            // With a longer word in the constraint, only words that long count.
+            ("The IVA is extra.", None),
+        ] {
+            assert_eq!(
+                matching_constraint(text, &constraints).map(String::as_str),
+                expected,
+                "{text}"
+            );
+        }
     }
 
     #[test]
