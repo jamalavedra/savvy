@@ -3578,6 +3578,7 @@ function SettingsView({
   const [confirmSwitch, setConfirmSwitch] = useState(false);
   const [inputs, setInputs] = useState<AudioDevice[]>([]);
   const [outputs, setOutputs] = useState<AudioDevice[]>([]);
+  const [devicesError, setDevicesError] = useState<string | null>(null);
   const [paths, setPaths] = useState<AppPaths | null>(null);
   const [keyStatus, setKeyStatus] = useState<TranscriptionKeyStatus | null>(
     null,
@@ -3590,13 +3591,22 @@ function SettingsView({
   useEffect(() => {
     if (section !== "general") return;
     let cancelled = false;
-    Promise.all([getInputDevices(), getOutputDevices()])
-      .then(([nextInputs, nextOutputs]) => {
+    // One list that cannot be read must not empty the other.
+    void Promise.allSettled([getInputDevices(), getOutputDevices()]).then(
+      ([microphones, players]) => {
         if (cancelled) return;
-        setInputs(nextInputs);
-        setOutputs(nextOutputs);
-      })
-      .catch(() => undefined);
+        const failed: string[] = [];
+        if (microphones.status === "fulfilled") setInputs(microphones.value);
+        else failed.push(`microphones (${microphones.reason})`);
+        if (players.status === "fulfilled") setOutputs(players.value);
+        else failed.push(`output devices (${players.reason})`);
+        setDevicesError(
+          failed.length
+            ? `Could not list your ${failed.join(" and ")}. Leave this page and come back to try again.`
+            : null,
+        );
+      },
+    );
     return () => {
       cancelled = true;
     };
@@ -3681,6 +3691,9 @@ function SettingsView({
           microphoneOnly={settings.microphoneOnly}
         />
         <SettingsGroup title="Sound">
+          {devicesError && (
+            <Alert className="settings-error">{devicesError}</Alert>
+          )}
           <ToggleSetting
             title="Microphone only"
             detail="Hear your microphone without capturing system audio. Change between meetings."

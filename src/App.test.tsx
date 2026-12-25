@@ -2769,6 +2769,25 @@ describe("App", () => {
     expect(unlisten).toHaveBeenCalledOnce();
   });
 
+  it("lists the microphones although the output devices cannot be read, and says so", async () => {
+    vi.spyOn(api, "getInputDevices").mockResolvedValue([
+      { name: "System default", isDefault: true, channels: 1 },
+      { name: "Desk microphone", isDefault: false, channels: 1 },
+    ]);
+    vi.spyOn(api, "getOutputDevices").mockRejectedValue(
+      "audio device is unavailable",
+    );
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "General" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not list your output devices (audio device is unavailable).",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Microphone" }));
+    expect(
+      await screen.findByRole("option", { name: "Desk microphone" }),
+    ).toBeVisible();
+  });
+
   it("disables setting switches while their save is pending", async () => {
     const settings = await api.getAppSettings();
     let finish!: (value: typeof settings) => void;
