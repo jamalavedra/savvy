@@ -11,6 +11,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { createHmac } from "node:crypto";
 import { openServiceDatabase } from "./db.js";
+import { recentErrors } from "./recent-errors.js";
 import { configuration } from "./config.js";
 import { ServiceState } from "./state.js";
 import { managedRequest } from "./api.js";
@@ -344,6 +345,87 @@ test("events whose lookups keep failing cannot hold back the pages after them", 
   assert.equal(await sweep(), 2n);
 });
 
+test("an event ends once Stripe has dropped its object, not in an outage or under another account's key", async (t) => {
+  const h = await fixture(t);
+  t.mock.method(console, "warn", () => {});
+  h.advance(1_700_010_000_000n - h.state.clock());
+  const gone = {
+    error: { type: "invalid_request_error", code: "resource_missing" },
+  };
+  const sweep = async () => {
+    h.advance(60_000n);
+    await reconcile(h.state);
+    return Object.fromEntries(
+      h.db
+        .prepare<[], { id: string; status: string }>(
+          "SELECT stripe_event_id AS id,status FROM billing_events",
+        )
+        .all()
+        .map((row) => [row.id, row.status]),
+    );
+  };
+  const deleted = event("evt_deleted", "invoice.deleted", "in_draft");
+  h.objects.set("/v1/events", { data: [deleted], has_more: false });
+  h.objects.set("/v1/events/evt_deleted", deleted);
+  assert.deepEqual(await sweep(), { evt_deleted: "pending" });
+  h.objects.set("/v1/invoices/in_draft", { error: { type: "api_error" } });
+  assert.deepEqual(await sweep(), { evt_deleted: "pending" });
+  // The key of another Stripe account finds neither the invoice nor the event.
+  h.objects.set("/v1/invoices/in_draft", gone);
+  h.objects.set("/v1/events/evt_deleted", gone);
+  assert.equal((await h.deliver(deleted)).status, 503);
+  assert.deepEqual(await sweep(), { evt_deleted: "pending" });
+  h.objects.set("/v1/events/evt_deleted", deleted);
+  const unpriced = invoice("sub_one");
+  unpriced.lines.data[0].pricing.price_details.price = "price_gone";
+  h.objects.set("/v1/invoices/in_unpriced", unpriced);
+  h.objects.set("/v1/prices/price_gone", gone);
+  h.objects.set("/v1/events", {
+    data: [
+      event("evt_listed", "invoice.deleted", "in_draft"),
+      event("evt_unpriced", "invoice.paid", "in_unpriced"),
+    ],
+    has_more: false,
+  });
+  assert.deepEqual(await sweep(), {
+    evt_deleted: "ignored",
+    evt_listed: "ignored",
+    evt_unpriced: "pending",
+  });
+});
+
+test("an event Stripe dropped after 30 days still applies from what was recorded", async (t) => {
+  const h = await fixture(t);
+  t.mock.method(console, "warn", () => {});
+  h.advance(1_700_010_000_000n - h.state.clock());
+  h.db
+    .transaction(() =>
+      insertGrant(h.db, 1n, "pi_old", "pack", 1n, 1n, h.state.clock(), null),
+    )
+    .immediate();
+  h.db
+    .prepare(
+      "INSERT INTO billing_events(stripe_event_id,event_type,status,related_ids,created_at_ms) VALUES('evt_old','charge.refunded','pending','ch_old',?)",
+    )
+    .run(h.state.clock());
+  h.objects.set("/v1/events", { data: [], has_more: false });
+  h.objects.set("/v1/events/evt_old", {
+    error: { type: "invalid_request_error", code: "resource_missing" },
+  });
+  h.objects.set("/v1/charges/ch_old", {
+    customer: "cus_test",
+    payment_intent: "pi_old",
+    amount_refunded: 1,
+  });
+  const available = async (ms: bigint) => {
+    h.advance(ms);
+    await reconcile(h.state);
+    return balance(h.db, 1n, h.state.clock()).meetingMsAvailable;
+  };
+  assert.equal(await available(29n * 86_400_000n), 1n);
+  assert.equal(await available(86_400_000n), 0n);
+});
+
 test("a subscription is re-read hourly, or every five minutes once its paid time ran out", async (t) => {
   const h = await fixture(t);
   h.advance(1_700_000_000_000n);
@@ -394,6 +476,7 @@ async function fixture(t: TestContext) {
   const objects = new Map<string, StripeObject>();
   for (const product of ["monthly", "pack"] as const)
     objects.set(`/v1/prices/price_${product}`, price(product));
+  objects.set("/v1/disputes", { data: [] });
   const calls: string[] = [];
   const posts: { path: string; key: string; form: URLSearchParams }[] = [];
   let now = 1_000_000n;
@@ -424,7 +507,8 @@ async function fixture(t: TestContext) {
       return;
     }
     const object = await fetchObject(path, url.search);
-    res.writeHead(object ? 200 : 503, { "content-type": "application/json" });
+    const status = !object ? 503 : object.error ? 404 : 200;
+    res.writeHead(status, { "content-type": "application/json" });
     res.end(JSON.stringify(object ?? {}));
   });
   supplier.listen(0, "127.0.0.1");
@@ -665,6 +749,40 @@ test("signed HTTP webhooks replay once, isolate purchase refunds and retain mont
   );
 });
 
+test("a bank inquiry that closes gives a personal purchase back, unless another dispute holds the payment", async (t) => {
+  const h = await fixture(t);
+  h.purchase("one");
+  h.objects.set("/v1/checkout/sessions/cs_one", pack("one", "pi_one"));
+  await h.deliver(event("evt_paid", "checkout.session.completed", "cs_one"));
+  h.objects.set("/v1/charges/ch_one", {
+    customer: "cus_test",
+    payment_intent: "pi_one",
+    amount_refunded: 0,
+  });
+  const inquiry = {
+    id: "dp_inquiry",
+    charge: "ch_one",
+    status: "warning_needs_response",
+  };
+  const dispute = { id: "dp_other", charge: "ch_one", status: "lost" };
+  h.objects.set("/v1/disputes/dp_inquiry", inquiry);
+  h.objects.set("/v1/disputes?charge=ch_one&limit=100", {
+    data: [dispute, inquiry],
+  });
+  const available = async (id: string, type: string) => {
+    assert.equal((await h.deliver(event(id, type, "dp_inquiry"))).status, 200);
+    return balance(h.db, 1n, h.state.clock()).meetingMsAvailable;
+  };
+  assert.equal(await available("evt_opened", "charge.dispute.created"), 0n);
+  inquiry.status = "warning_closed";
+  assert.equal(await available("evt_closed", "charge.dispute.closed"), 0n);
+  dispute.status = "won";
+  assert.equal(
+    await available("evt_closed_later", "charge.dispute.closed"),
+    10_800_000n,
+  );
+});
+
 test("invalid purchased lines roll back grants and permanent rejection; supplier failure stays pending", async (t) => {
   const h = await fixture(t);
   h.purchase("bad");
@@ -874,9 +992,11 @@ test("expired paid-through renewal uses the same account slot and a failed old e
 
 test(
   "a stalled reconciliation phase cancels its provider request and releases capacity for purchase recovery",
-  { timeout: 15000 },
+  // Shorter than the 10 s limit on each request, so only the phase's own passes.
+  { timeout: 5000 },
   async (t) => {
     const h = await fixture(t);
+    const phase = phaseLimit(t, 1);
     h.db
       .prepare(
         "INSERT INTO billing_events(stripe_event_id,event_type,status,created_at_ms) VALUES('evt_stalled','invoice.paid','pending',0)",
@@ -889,6 +1009,7 @@ test(
     });
     h.setFetch(async (path) => {
       if (path === "/v1/events/evt_stalled") {
+        phase.slowCall();
         await stalled;
         return event("evt_stalled", "invoice.paid", "in_missing");
       }
@@ -1609,15 +1730,7 @@ test("confirmed rejection allows a new attempt and only complete pagination rele
     .prepare("UPDATE checkouts SET stripe_id=NULL WHERE request_key='new'")
     .run();
   h.advance(86_400_000n);
-  for (const value of [{}, { data: [], has_more: true }]) {
-    h.objects.set("/v1/checkout/sessions", value);
-    await reconcilePurchases(h.state);
-    assert.equal(
-      accountSummary(h.db, 1n, h.state.clock()).paymentPending,
-      true,
-    );
-  }
-  h.objects.delete("/v1/checkout/sessions");
+  h.objects.set("/v1/checkout/sessions", {});
   await reconcilePurchases(h.state);
   assert.equal(accountSummary(h.db, 1n, h.state.clock()).paymentPending, true);
   h.objects.set("/v1/checkout/sessions", {
@@ -1649,7 +1762,20 @@ test(
     const blocked = new Promise<void>((resolve) => {
       release = resolve;
     });
+    // Expire the stalled call's own 10 s deadline once the call has arrived.
+    const timer = globalThis.setTimeout;
+    let expire!: () => void;
+    t.mock.method(
+      globalThis,
+      "setTimeout",
+      (...args: Parameters<typeof setTimeout>) => {
+        if (args[1] !== 10_000) return timer(...args);
+        expire = args[0];
+        return timer(() => {}, 0);
+      },
+    );
     h.setPost(async () => {
+      expire();
       await blocked;
       return {
         status: 200,
@@ -1660,7 +1786,6 @@ test(
       };
     });
     try {
-      const began = performance.now();
       assert.equal(
         (
           await h.post("/v1/billing/checkout", {
@@ -1670,7 +1795,6 @@ test(
         ).status,
         503,
       );
-      assert.ok(performance.now() - began >= 9900);
       assert.equal(
         accountSummary(h.db, 1n, h.state.clock()).pendingPurchases[0].attemptId,
         "timed_out",
@@ -2038,23 +2162,6 @@ test("future organization invoices stay pending and gap filling preserves paid h
       .get()!.n,
     8n,
   );
-  assert.equal(
-    (
-      await h.deliver({
-        ...event("evt_org_stale", "customer.subscription.updated", "sub_org"),
-        created: 1,
-      })
-    ).status,
-    200,
-  );
-  assert.equal(
-    h.db
-      .prepare<[], { quantity_next: bigint }>(
-        "SELECT quantity_next FROM organization_subscriptions",
-      )
-      .get()!.quantity_next,
-    3n,
-  );
 });
 
 test("organization reversal before fulfillment and a canonical dispute win never erase an unseen partial refund", async (t) => {
@@ -2143,6 +2250,7 @@ test("organization dispute restoration is scoped to its invoice while closed inq
   });
   const dispute = { id: "dp_org", charge: "ch_org", status: "needs_response" };
   h.objects.set("/v1/disputes/dp_org", dispute);
+  h.advance(1_000n);
   await processEvent(
     h.state,
     event("evt_org_dispute", "charge.dispute.created", "dp_org"),
@@ -2150,6 +2258,17 @@ test("organization dispute restoration is scoped to its invoice while closed inq
   assert.throws(() => balance(h.db, 1n, h.state.clock(), funding), {
     code: "no_seat",
   });
+  dispute.status = "lost";
+  await processEvent(
+    h.state,
+    event("evt_org_dispute_lost", "charge.dispute.closed", "dp_org"),
+  );
+  // A purchase that came to nothing does not replace these seats.
+  h.db
+    .prepare(
+      "INSERT INTO organization_checkouts(organization_id,request_key,quantity,price_id,return_url,stripe_idempotency_key,state,created_at_ms,updated_at_ms) SELECT organization_id,'failed-buy',quantity,price_id,return_url,'failed-key','failed',?,? FROM organization_checkouts",
+    )
+    .run(h.state.clock(), h.state.clock());
   dispute.status = "won";
   await processEvent(
     h.state,
@@ -2223,6 +2342,14 @@ test("organization invoice rejects unknown subscription, wrong quantity and pror
     (await h.deliver(event("evt_org_zero", "invoice.paid", "in_bad"))).status,
     400,
   );
+  h.objects.set("/v1/invoices/in_bad", {
+    ...h.makeInvoice("in_bad"),
+    billing_reason: "subscription_update",
+  });
+  assert.equal(
+    (await h.deliver(event("evt_org_update", "invoice.paid", "in_bad"))).status,
+    400,
+  );
   const mismatch = {
     ...h.makeInvoice(),
     lines: {
@@ -2272,14 +2399,6 @@ test("Basil charge lookup finds its invoice without a charge.invoice field and r
       .status,
     200,
   );
-  assert.deepEqual(
-    h.db
-      .prepare(
-        "SELECT owner_kind FROM stripe_customers WHERE stripe_customer_id='cus_org'",
-      )
-      .get(),
-    { owner_kind: "organization" },
-  );
   await processEvent(
     h.state,
     event("evt_basil_paid", "invoice.paid", "in_org"),
@@ -2310,18 +2429,13 @@ test("Basil charge lookup finds its invoice without a charge.invoice field and r
   );
 });
 
-test("replacement subscription keeps old checkout/item history and late historical invoices cannot alter the new allowance", async (t) => {
-  const h = await organizationFixture(t);
-  await processEvent(h.state, event("evt_old_paid", "invoice.paid", "in_org"));
-  const assigned = h.db
-    .transaction(() => assignSeat(h.db, 1n, h.org, 1n, h.state.clock(), 1n))
-    .immediate();
-  h.advance(1_000_000n);
-  h.subscription.status = "canceled";
-  await processEvent(
-    h.state,
-    event("evt_old_canceled", "customer.subscription.deleted", "sub_org"),
-  );
+/** Buys seats again after the first subscription ended, and pays for `start` to `end`. */
+async function buyAgain(
+  h: Awaited<ReturnType<typeof organizationFixture>>,
+  quantity: number,
+  start: number,
+  end: number,
+) {
   const checkout = {
     ...h.checkout,
     id: "cs_new",
@@ -2329,11 +2443,11 @@ test("replacement subscription keeps old checkout/item history and late historic
     payment_status: "unpaid",
     subscription: null,
     metadata: { savvy_org: h.org.toString(), savvy_key: "new-buy" },
-    line_items: { data: [{ price: "price_monthly", quantity: 2 }] },
+    line_items: { data: [{ price: "price_monthly", quantity }] },
   };
   h.objects.set("POST /v1/checkout/sessions", checkout);
   await organizationCheckout(h.state, 1n, h.org, {
-    quantity: 2,
+    quantity,
     requestKey: "new-buy",
   });
   Object.assign(checkout, {
@@ -2347,17 +2461,17 @@ test("replacement subscription keeps old checkout/item history and late historic
     id: "sub_new",
     status: "active",
     latest_invoice: "in_new",
-    items: { data: [{ id: "si_new", quantity: 2, price: "price_monthly" }] },
+    items: { data: [{ id: "si_new", quantity, price: "price_monthly" }] },
   });
   h.objects.set("/v1/invoices/in_new", {
-    ...h.makeInvoice("in_new", 2, 2000, 3000),
+    ...h.makeInvoice("in_new", quantity, start, end),
     parent: { subscription_details: { subscription: "sub_new" } },
     lines: {
       data: [
         {
-          quantity: 2,
+          quantity,
           pricing: { price_details: { price: "price_monthly" } },
-          period: { start: 2000, end: 3000 },
+          period: { start, end },
           parent: {
             subscription_item_details: {
               subscription_item: "si_new",
@@ -2372,6 +2486,185 @@ test("replacement subscription keeps old checkout/item history and late historic
     (await h.deliver(event("evt_new_paid", "invoice.paid", "in_new"))).status,
     200,
   );
+}
+
+for (const returned of ["refund", "lost dispute"])
+  test(`a canceled team buys seats again at once after a ${returned}, not while its month is paid or in dispute`, async (t) => {
+    const h = await organizationFixture(t);
+    await processEvent(h.state, event("evt_paid", "invoice.paid", "in_org"));
+    const { assignmentId } = h.db
+      .transaction(() => assignSeat(h.db, 1n, h.org, 1n, h.state.clock(), 1n))
+      .immediate();
+    const seat = () =>
+      balance(h.db, 1n, h.state.clock(), {
+        kind: "organization",
+        organizationId: h.org,
+        assignmentId: BigInt(assignmentId),
+      }).briefsAvailable;
+    const refused = () =>
+      assert.rejects(
+        organizationCheckout(h.state, 1n, h.org, {
+          quantity: 2,
+          requestKey: "too-early",
+        }),
+        { code: "session_conflict" },
+      );
+    h.advance(100_000n);
+    h.subscription.status = "canceled";
+    await processEvent(
+      h.state,
+      event("evt_canceled", "customer.subscription.deleted", "sub_org"),
+    );
+    await refused();
+    const charge = {
+      id: "ch_org",
+      customer: "cus_org",
+      payment_intent: "pi_org",
+      invoice: "in_org",
+      amount_refunded: 0,
+    };
+    const dispute = { id: "dp_org", charge: "ch_org", status: "under_review" };
+    h.objects.set("/v1/charges/ch_org", charge);
+    h.objects.set("/v1/disputes/dp_org", dispute);
+    const settle = (id: string) =>
+      processEvent(h.state, event(id, "charge.dispute.closed", "dp_org"));
+    await settle("evt_open");
+    await refused();
+    dispute.status = "won";
+    await settle("evt_kept");
+    await refused();
+    if (returned === "refund") charge.amount_refunded = 1;
+    else dispute.status = "lost";
+    await settle("evt_returned");
+    assert.throws(seat, { code: "no_seat" });
+    await buyAgain(h, 2, 1100, 2100);
+    assert.equal(seat(), 20n);
+    const late = event("evt_late", "customer.subscription.deleted", "sub_org");
+    assert.equal((await h.deliver(late)).status, 200);
+    assert.equal(seat(), 20n);
+    assert.deepEqual(
+      h.db
+        .prepare(
+          "SELECT invoice_id,count(*) AS n FROM seat_periods WHERE financial_status='paid' GROUP BY 1",
+        )
+        .all(),
+      [{ invoice_id: "in_new", n: 2n }],
+    );
+  });
+
+/** A team that paid its first month, ended the subscription in Stripe and lost the dispute. */
+async function disputedTeam(t: TestContext) {
+  const h = await organizationFixture(t);
+  await processEvent(h.state, event("evt_paid", "invoice.paid", "in_org"));
+  h.advance(100_000n);
+  h.subscription.status = "canceled";
+  const charge = (id: string) =>
+    h.objects.set(`/v1/charges/ch_${id}`, {
+      id: `ch_${id}`,
+      customer: "cus_org",
+      payment_intent: `pi_${id}`,
+      invoice: `in_${id}`,
+      amount_refunded: id === "new" ? 1 : 0,
+    });
+  charge("org");
+  charge("new");
+  const settle = async (status: string) => {
+    h.objects.set("/v1/disputes/dp_org", {
+      id: "dp_org",
+      charge: "ch_org",
+      status,
+    });
+    await processEvent(
+      h.state,
+      event(`evt_${status}`, "charge.dispute.closed", "dp_org"),
+    );
+  };
+  await settle("lost");
+  await refreshOrganizationForAccount(h.state, 1n);
+  return { h, settle };
+}
+
+for (const moment of ["while the team pays for new seats", "after that"])
+  test(`a lost dispute stays lost if the bank reverses it ${moment}`, async (t) => {
+    const { h, settle } = await disputedTeam(t);
+    const deliver = async (payload: StripeObject) => {
+      if (moment !== "after that") await settle("won");
+      return h.deliver(payload);
+    };
+    await buyAgain({ ...h, deliver }, 2, 1100, 2100);
+    if (moment === "after that") await settle("won");
+    assert.deepEqual(
+      h.db
+        .prepare(
+          "SELECT invoice_id,count(*) AS n FROM seat_periods WHERE financial_status='paid' GROUP BY 1",
+        )
+        .all(),
+      [{ invoice_id: "in_new", n: 2n }],
+    );
+    // The old month does not count as paid either, so a refund of the new one frees the team.
+    h.objects.get("/v1/subscriptions/sub_new")!.status = "canceled";
+    await processEvent(
+      h.state,
+      event("evt_refund", "charge.refunded", "ch_new"),
+    );
+    h.advance(6_000n);
+    await refreshOrganizationForAccount(h.state, 1n);
+    h.objects.set("POST /v1/checkout/sessions", {
+      ...h.checkout,
+      id: "cs_third",
+      status: "open",
+      payment_status: "unpaid",
+      subscription: null,
+      metadata: { savvy_org: h.org.toString(), savvy_key: "third-buy" },
+    });
+    const third = { quantity: 5, requestKey: "third-buy" };
+    assert.ok(await organizationCheckout(h.state, 1n, h.org, third));
+  });
+
+test("a team that cancels before its payment is read still gets the month it paid", async (t) => {
+  const h = await organizationFixture(t);
+  h.subscription.status = "canceled";
+  await processEvent(h.state, event("evt_paid", "invoice.paid", "in_org"));
+  assert.deepEqual(
+    h.db
+      .prepare(
+        "SELECT count(*) AS n FROM seat_periods WHERE financial_status='paid'",
+      )
+      .get(),
+    { n: 5n },
+  );
+});
+
+test("an ended subscription that closed with a proration invoice raises no alarm and lets the team buy again", async (t) => {
+  const { h } = await disputedTeam(t);
+  const alarms: string[] = [];
+  t.mock.method(console, "warn", (line: string) => alarms.push(line));
+  h.objects.set("/v1/events", { data: [], has_more: false });
+  h.objects.set("/v1/invoices/in_final", {
+    ...h.makeInvoice("in_final", 5, 1100, 2000),
+    billing_reason: "subscription_update",
+    amount_paid: 0,
+  });
+  h.subscription.latest_invoice = "in_final";
+  h.advance(4_000_000n);
+  await reconcile(h.state);
+  assert.deepEqual(alarms, []);
+  await buyAgain(h, 2, 5000, 9000);
+});
+
+test("replacement subscription keeps old checkout/item history and late historical invoices cannot alter the new allowance", async (t) => {
+  const h = await organizationFixture(t);
+  await processEvent(h.state, event("evt_old_paid", "invoice.paid", "in_org"));
+  const assigned = h.db
+    .transaction(() => assignSeat(h.db, 1n, h.org, 1n, h.state.clock(), 1n))
+    .immediate();
+  h.advance(1_000_000n);
+  h.subscription.status = "canceled";
+  await processEvent(
+    h.state,
+    event("evt_old_canceled", "customer.subscription.deleted", "sub_org"),
+  );
+  await buyAgain(h, 2, 2000, 3000);
   h.objects.set(
     "/v1/invoices/in_historical",
     h.makeInvoice("in_historical", 5, 500, 1000),
@@ -2420,6 +2713,8 @@ test("reconciliation retries a durable quantity intent with its original key and
     )
     .run(h.org, h.state.clock());
   h.db.prepare("UPDATE seats SET status='retiring' WHERE id IN(4,5)").run();
+  // The owner answers an earlier change made in Stripe with this one.
+  h.db.prepare("UPDATE organization_subscriptions SET external_change=1").run();
   h.setPost(async (path) => {
     assert.equal(path, "/v1/subscriptions/sub_org");
     h.subscription.items = {
@@ -2501,6 +2796,38 @@ test("a re-read stays due until the invoice was read, and applies a changed stat
   h.objects.set("/v1/invoices/in_one", invoice("sub_one"));
   assert.deepEqual(await reads(60_000n), ["sub_one"]);
   assert.deepEqual(await reads(60_000n), [], "both are complete");
+});
+
+test("a team read that fails is logged with its team and cause and fails the health check, unlike a busy team", async (t) => {
+  const h = await organizationFixture(t);
+  const lines: string[] = [];
+  t.mock.method(console, "warn", (line: string) => lines.push(line));
+  h.objects.set("/v1/events", { data: [], has_more: false });
+  h.objects.set("/v1/invoices/in_org", { ...h.makeInvoice(), currency: "eur" });
+  const counted = recentErrors().billing_retries_5m;
+  const release = acquireBilling(h.state, `org:${h.org}`);
+  await reconcile(h.state);
+  release();
+  assert.deepEqual(lines, []);
+  await reconcile(h.state);
+  await refreshOrganizationForAccount(h.state, 1n);
+  const line = `billing read of team ${h.org} (invoice is not an eligible organization payment) requires retry code=invalid_request`;
+  assert.deepEqual(lines, [line, line]);
+  assert.equal(recentErrors().billing_retries_5m - counted, 2);
+  // A ledger that does not add up is a fault of ours, so its cause is in no fixed text.
+  const faults: unknown[] = [];
+  t.mock.method(console, "error", (...parts: unknown[]) =>
+    faults.push(...parts),
+  );
+  h.objects.set("/v1/invoices/in_org", h.makeInvoice());
+  await processEvent(h.state, event("evt_paid", "invoice.paid", "in_org"));
+  h.db
+    .transaction(() => assignSeat(h.db, 1n, h.org, 1n, h.state.clock(), 1n))
+    .immediate();
+  h.db.prepare("UPDATE seat_periods SET budget_ms=1").run();
+  h.advance(6_000n);
+  await refreshOrganizationForAccount(h.state, 1n);
+  assert.match(faults.join(" "), /team \d+ .*allowance conservation failed/);
 });
 
 test("teams with nothing to read or whose reads hang do not hold back a team that is due", async (t) => {

@@ -4195,6 +4195,7 @@ version = "0.1.0"
 dependencies = [
  "flume",
  "futures-util",
+ "hyper-util",
  "log",
  "savvy-audio",
  "savvy-domain",
@@ -4202,6 +4203,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
+ "tower-service",
 ]
 
 [[package]]

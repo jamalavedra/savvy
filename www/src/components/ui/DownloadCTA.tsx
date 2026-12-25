@@ -44,7 +44,7 @@ const PLATFORMS = [
   {
     label: "Download for Windows",
     href: LINKS.downloadWindows,
-    note: "Free. Windows 10 or higher",
+    note: "Free. Windows 11, Intel or AMD",
     icon: <WindowsIcon />,
     className: "gloss-windows",
   },

@@ -245,6 +245,8 @@ export async function postBrief(
     state.db
       .transaction(() => {
         state.requireAssistance();
+        // A renewal recorded during the waits above is only valid from then on.
+        const now = state.clock();
         reserveBrief(
           state.db,
           account,

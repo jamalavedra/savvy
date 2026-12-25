@@ -24,9 +24,9 @@ So "How soon can you start" triggers even without punctuation. "Podemos revisar 
 
 ### 2. Someone touched a red line
 
-Hard constraints come from three lists in your brief: red lines, prohibited claims, and commitments you are not authorised to make. Savvy checks every final turn, from either speaker, against them. A constraint matches when at least half of its distinctive words (four letters or longer) appear in the turn as whole words. The best-scoring constraint wins.
+Hard constraints come from three lists in your brief: red lines, prohibited claims, and commitments you are not authorised to make. Savvy checks every final turn, from either speaker, against them. A constraint matches when at least half of its distinctive words (four letters or longer) appear in the turn as whole words. A constraint without such a word, like "No SLA", matches on its short words, except for filler such as "no" or "max". The best-scoring constraint wins.
 
-Savvy handles this trigger twice. First, it builds a local card before calling the model: "Pause and clarify the exact scope and authority before agreeing", with the matching constraint as the avoid line, labelled 95% grounded. Then Savvy asks the model to refine it with the brief and evidence. The status line reads "Checking a red line".
+Savvy handles this trigger twice. First, it builds a local card before calling the model: "Pause and clarify the exact scope and authority before agreeing" (in English, Spanish or Catalan), with the matching constraint as the avoid line, labelled 95% grounded. Then Savvy asks the model to refine it with the brief and evidence. The status line reads "Checking a red line".
 
 ### 3. You pressed Advice
 
@@ -70,11 +70,11 @@ The same cases exist in Catalan and Spanish, because the triggers do.
 
 A show answer still has to pass validation before it becomes a card:
 
-- The response language must match the brief's response-language setting.
+- If you picked a conversation language, the answer must be in that language.
 - Every transcript turn it cites must be one it was given. An unknown turn id rejects the answer.
 - A scan answer must cite at least one of the focal turns that caused the scan. Otherwise Savvy rejects it as unrelated to the scan.
-- Savvy drops evidence ids absent from the request and keeps the real citations.
-- The line to say must be under 90 words. The prompt asks for under 60, entirely in the response language.
+- Every document excerpt it cites must be one it was given. An unknown id rejects the answer.
+- The line to say must be under 90 words. The prompt asks for under 60, all in one language.
 
 ## The grounding score
 

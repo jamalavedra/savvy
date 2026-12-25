@@ -18,6 +18,7 @@ export type ThinkingState = {
 export type GenerationCursor = {
   sessionId: string;
   generationId: number;
+  /** Of the last transcript event: advice can overtake a turn that is still being saved. */
   sequence: number;
   terminalGenerationId: number;
 };
@@ -80,7 +81,7 @@ export function reduceMeetingEvent(
       cursor: {
         sessionId: event.sessionId,
         generationId: event.generationId,
-        sequence: Math.max(current.sequence, event.sequence),
+        sequence: sameSession ? current.sequence : 0,
         terminalGenerationId: sameSession ? current.terminalGenerationId : 0,
       },
       thinking: {
@@ -95,10 +96,7 @@ export function reduceMeetingEvent(
   if (event.type === "recommendationThinking") {
     return {
       kind: "phase",
-      cursor: {
-        ...current,
-        sequence: Math.max(current.sequence, event.sequence),
-      },
+      cursor: current,
       generationId: event.generationId,
     };
   }
@@ -107,7 +105,7 @@ export function reduceMeetingEvent(
     cursor: {
       sessionId: event.sessionId,
       generationId: event.generationId,
-      sequence: Math.max(current.sequence, event.sequence),
+      sequence: current.sequence,
       terminalGenerationId: Math.max(
         current.terminalGenerationId,
         event.generationId,
@@ -123,10 +121,8 @@ export function meetingEventIsStale(event: MeetingEvent, current: StaleCursor) {
   if (event.type === "transcript") return event.sequence <= current.sequence;
   if (event.type === "recommendationStarted") {
     return (
-      event.generationId < current.generationId ||
-      event.generationId <= (current.terminalGenerationId ?? 0) ||
-      (event.generationId === current.generationId &&
-        event.sequence <= current.sequence)
+      event.generationId <= current.generationId ||
+      event.generationId <= (current.terminalGenerationId ?? 0)
     );
   }
   return (
@@ -149,6 +145,8 @@ export type MeetingState = {
   turns: TranscriptTurn[];
   thinking: ThinkingState | null;
   recommendation: Recommendation | null;
+  /** Managed time left, while the overlay says so. */
+  minutesLeft: number | null;
 };
 
 export type MeetingAction =
@@ -160,6 +158,7 @@ export type MeetingAction =
       recommendation: Recommendation | null;
     }
   | { type: "stopped"; sessionId: string }
+  | { type: "timeLeft"; sessionId: string; minutesLeft: number | null }
   | { type: "event"; event: MeetingEvent }
   | { type: "recommendationRequested" }
   | { type: "recommendationRequestFailed" }
@@ -178,6 +177,7 @@ export const idleMeeting: MeetingState = {
   turns: [],
   thinking: null,
   recommendation: null,
+  minutesLeft: null,
 };
 
 /**
@@ -206,6 +206,15 @@ export function reduceMeeting(
     case "stopped":
       if (state.session?.id !== action.sessionId) return state;
       return { ...state, stopped: true, thinking: null };
+    case "timeLeft":
+      // One that arrives just after a mute would otherwise appear on the resume.
+      if (
+        state.session?.id !== action.sessionId ||
+        state.session.state !== "recording"
+      ) {
+        return state;
+      }
+      return { ...state, minutesLeft: action.minutesLeft };
     case "event":
       return reduceEvent(state, action.event);
     case "recommendationRequested":
@@ -236,8 +245,10 @@ function reduceSession(state: MeetingState, session: MeetingSession) {
     }
     return { ...idleMeeting, endedSessionId: session.id };
   }
-  const thinking = session.state === "paused" ? null : state.thinking;
-  if (current) return { ...state, session, thinking };
+  const paused = session.state === "paused";
+  const thinking = paused ? null : state.thinking;
+  const minutesLeft = paused ? null : state.minutesLeft;
+  if (current) return { ...state, session, thinking, minutesLeft };
   return {
     ...idleMeeting,
     session,
@@ -434,7 +445,9 @@ function transcriptTurnsMatch(
   // budget; use a bounded matching algorithm if long-form echo accuracy matters.
   if (work > budget.remaining) return false;
   budget.remaining -= work;
-  return orderedCoverage(leftWords, rightWords) >= 0.7;
+  // Rust's rule for the history: an echo is mostly words that the other side said.
+  const microphone = left.channel === "selfSpeaker" ? leftWords : rightWords;
+  return commonWords(leftWords, rightWords) / microphone.length >= 0.7;
 }
 
 function words(text: string) {
@@ -444,7 +457,8 @@ function words(text: string) {
     .filter(Boolean);
 }
 
-function orderedCoverage(left: string[], right: string[]) {
+/** How many words the two have in common, in the same order. */
+function commonWords(left: string[], right: string[]) {
   let previous = Array(right.length + 1).fill(0) as number[];
   for (const leftWord of left) {
     const current = Array(right.length + 1).fill(0) as number[];
@@ -456,7 +470,7 @@ function orderedCoverage(left: string[], right: string[]) {
     });
     previous = current;
   }
-  return previous[right.length] / Math.min(left.length, right.length);
+  return previous[right.length];
 }
 
 function intervalGap(left: TranscriptTurn, right: TranscriptTurn) {
