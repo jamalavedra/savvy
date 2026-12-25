@@ -948,7 +948,10 @@ export class ComposioSources {
                   )
                   .join(" | "),
               );
-            else if (!["paragraph", "divider", "table"].includes(type))
+            else if (
+              !Array.isArray(inner.rich_text) &&
+              !["paragraph", "divider", "table"].includes(type)
+            )
               throw new ApiError(
                 "invalid_request",
                 `unsupported Notion block: ${type}`,

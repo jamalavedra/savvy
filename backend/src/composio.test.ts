@@ -600,6 +600,44 @@ test("Notion rejects an empty body before adding the page title and URL", async 
   }
 });
 
+test("Notion pages may hold empty text blocks but no unsupported ones", async (t) => {
+  const h = fixture(t);
+  const page = (type: string, block: object) => {
+    h.setResponse(({ endpoint }: { endpoint: string }) =>
+      endpoint.includes("/blocks/")
+        ? {
+            results: [
+              {
+                type: "paragraph",
+                paragraph: { rich_text: [{ plain_text: "Hello" }] },
+              },
+              { type, [type]: block },
+            ],
+          }
+        : { url: "https://notion.so/acme" },
+    );
+    return h.service.fetch(1n, {
+      provider: "notion",
+      kind: "page",
+      accountId: "account-one",
+      recordId: "page-1",
+    });
+  };
+  for (const type of [
+    "bulleted_list_item",
+    "numbered_list_item",
+    "heading_2",
+    "to_do",
+    "toggle",
+    "quote",
+  ])
+    assert.match((await page(type, { rich_text: [] })).content, /Hello$/, type);
+  await assert.rejects(page("image", { caption: [] }), {
+    code: "invalid_request",
+    message: "unsupported Notion block: image",
+  });
+});
+
 test("Gong is unavailable for discovery, connection and reads, but can be disconnected", async (t) => {
   const h = fixture(t);
   const unavailable = (error: unknown) =>
