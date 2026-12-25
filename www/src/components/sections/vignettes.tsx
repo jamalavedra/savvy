@@ -1,6 +1,6 @@
 import Image from "next/image";
 import type { CSSProperties, ReactNode } from "react";
-import { iconProps, MicIcon, StatusLine, WAVE } from "@/components/overlay/pieces";
+import { iconProps, MicIcon, StatusLine, StopIcon, WAVE } from "@/components/overlay/pieces";
 import { RecommendationCard } from "@/components/overlay/RecommendationCard";
 import { CHECK_PATH } from "@/components/sections/primitives";
 
@@ -259,9 +259,9 @@ export function AdviceVignette() {
           </div>
           <Wave cls="" />
           <div className="sbase-r">
-            <kbd className="rounded-md bg-black/5 px-1.5 py-0.5 font-mono text-[11px] text-black/55">
-              ⌥⇧S
-            </kbd>
+            <span className="sx sstop" aria-hidden="true">
+              <StopIcon />
+            </span>
           </div>
         </div>
       </div>

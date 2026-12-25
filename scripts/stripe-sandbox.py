@@ -33,9 +33,11 @@ def main():
                 selectors[key] = value
     if not selectors.get("SAVVY_STRIPE_SECRET_KEY", "").startswith("sk_test_"):
         raise ValueError("Stripe sandbox requires a test secret")
-    for name in ["BETTER_AUTH_SECRET", "SMTP_HOST", "SMTP_FROM", "SAVVY_ANTHROPIC_API_KEY", "SAVVY_DEEPGRAM_API_KEY"]:
+    for name in ["BETTER_AUTH_SECRET", "SMTP_HOST", "SMTP_FROM", "SAVVY_DEEPGRAM_API_KEY"]:
         if not os.environ.get(name):
             raise ValueError(f"Load private backend configuration: missing {name}")
+    if not (os.environ.get("SAVVY_FIREWORKS_API_KEY") or os.environ.get("SAVVY_ANTHROPIC_API_KEY")):
+        raise ValueError("Load private backend configuration: missing SAVVY_FIREWORKS_API_KEY or SAVVY_ANTHROPIC_API_KEY")
     if len(os.environ["BETTER_AUTH_SECRET"]) < 32:
         raise ValueError("BETTER_AUTH_SECRET must have at least 32 characters; retain it across restarts")
     origin = os.environ.get("BETTER_AUTH_URL", "http://127.0.0.1:18788")

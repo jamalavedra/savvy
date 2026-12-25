@@ -166,7 +166,7 @@ export async function managedRequest(
     if (path === "/v1/sources/connections" && req.method === "GET") {
       const account = await state.authorize(req.headers);
       send(res, {
-        connections: await sourceResult(() =>
+        connections: await sourceResult(path, undefined, () =>
           sources(state).connections(account.accountId),
         ),
       });
@@ -177,7 +177,7 @@ export async function managedRequest(
       const body = await readObject(req);
       send(
         res,
-        await sourceResult(() =>
+        await sourceResult(path, body.provider, () =>
           sources(state).connect(account.accountId, body.provider),
         ),
       );
@@ -188,7 +188,7 @@ export async function managedRequest(
       const body = await readObject(req);
       send(
         res,
-        await sourceResult(() =>
+        await sourceResult(path, body.provider, () =>
           sources(state).disconnect(account.accountId, body.provider),
         ),
       );
@@ -199,7 +199,7 @@ export async function managedRequest(
       const body = await readObject(req);
       send(
         res,
-        await sourceResult(() =>
+        await sourceResult(path, body.provider, () =>
           sources(state).search(account.accountId, body),
         ),
       );
@@ -210,7 +210,9 @@ export async function managedRequest(
       const body = await readObject(req);
       send(
         res,
-        await sourceResult(() => sources(state).fetch(account.accountId, body)),
+        await sourceResult(path, body.provider, () =>
+          sources(state).fetch(account.accountId, body),
+        ),
       );
       return;
     }

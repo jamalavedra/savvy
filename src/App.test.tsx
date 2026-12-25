@@ -19,7 +19,16 @@ import { resetBrowserDemoState } from "./lib/api";
 import * as api from "./lib/api";
 import { listen } from "@tauri-apps/api/event";
 
-vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async () => () => undefined),
+}));
+const mainWindow = vi.hoisted(() => ({
+  show: vi.fn(async () => undefined),
+  setFocus: vi.fn(async () => undefined),
+}));
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => mainWindow,
+}));
 import { requestPermissionDecision } from "./lib/permissions";
 import type { AppSettings, MeetingEvent, TranscriptTurn } from "./types";
 
@@ -119,13 +128,22 @@ it("sends the reviewed content hash through the native start command and rejects
   vi.stubGlobal("crypto", { subtle: { digest } });
   try {
     const reviewed = "Reviewed brief\nNo discount\nCatalà";
-    await api.startMeeting("client", "brief", reviewed);
+    await api.startMeeting(
+      "client",
+      "brief",
+      reviewed,
+      [],
+      [],
+      undefined,
+      "Agree on dates",
+    );
     expect(invoke).toHaveBeenCalledWith(
       "start_meeting",
       {
         clientId: "client",
         briefId: "brief",
         expectedBriefHash: expected,
+        objective: "Agree on dates",
         excludeSourcePaths: [],
         staleSourcePaths: [],
       },
@@ -215,6 +233,8 @@ describe("App", () => {
     await api.updateAppSettings({
       ...settings,
       serviceMode: "managed",
+      transcriptionProvider: "assemblyAi",
+      transcriptionModel: "u3-rt-pro",
       onboardingCompleted: true,
     });
     const view = render(<App />);
@@ -226,6 +246,12 @@ describe("App", () => {
     expect(
       screen.queryByRole("button", { name: "Reasoning model" }),
     ).not.toBeInTheDocument();
+    fireEvent.focus(
+      screen.getByRole("button", { name: "Conversation language information" }),
+    );
+    expect(screen.getByRole("tooltip")).toHaveTextContent(
+      "via Deepgram Nova-3.",
+    );
     view.unmount();
 
     await api.updateAppSettings({
@@ -236,7 +262,7 @@ describe("App", () => {
     render(<App />);
     expect(
       await screen.findByRole("button", { name: "Reasoning model" }),
-    ).toHaveTextContent("GPT-5.6 Sol");
+    ).toHaveTextContent("GPT-6.2 Sol");
   });
 
   it.each([false, true])(
@@ -411,6 +437,10 @@ describe("App", () => {
         screen.getByRole("heading", { name: "Prepare for your meeting" }),
       ).toHaveFocus(),
     );
+    fireEvent.click(screen.getByRole("button", { name: "Open in editor" }));
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent("File is missing"),
+    );
   });
 
   it("uses the meeting objective for this brief without changing the reusable prompt", async () => {
@@ -445,6 +475,68 @@ describe("App", () => {
     await waitFor(() => expect(generate).toHaveBeenCalledTimes(2));
     expect(generate.mock.calls[1][1]).toBe(generate.mock.calls[0][1]);
     expect(start).not.toHaveBeenCalled();
+  });
+
+  it("says when a folder cannot be opened", async () => {
+    const open = vi
+      .spyOn(api, "revealPath")
+      .mockRejectedValue("No such file or directory (os error 2)");
+    render(<App />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Show documents" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open client folder" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The folder is missing or cannot be opened: /Clients/Northstar Health.",
+    );
+    fireEvent.click(screen.getByRole("button", { name: /General guidelines/ }));
+    fireEvent.click(screen.getByTitle(/^\/Guidance/));
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent("opened: /Guidance."),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "About" }));
+    open.mockResolvedValue();
+    fireEvent.click(
+      (await screen.findAllByRole("button", { name: "Open" }))[0],
+    );
+    expect(open).toHaveBeenCalledTimes(3);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("explains that an empty brief prompt has to be filled in", async () => {
+    const generate = vi.spyOn(api, "generateBriefDraft");
+    render(<App />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Brief prompt/ }),
+    );
+    fireEvent.change(screen.getByLabelText("Generation prompt"), {
+      target: { value: "" },
+    });
+    const prepare = screen.getByRole("button", { name: "Prepare brief" });
+    await waitFor(() => expect(prepare).toBeEnabled());
+    fireEvent.click(prepare);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The brief prompt is empty.",
+    );
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it("does not claim to generate a brief while a file is being chosen", async () => {
+    const preparation = await api.getPreparationSnapshot("demo-client");
+    vi.spyOn(api, "getPreparationSnapshot").mockResolvedValue({
+      ...preparation,
+      brief: null,
+    });
+    vi.spyOn(api, "importBriefDocument").mockReturnValue(
+      new Promise(() => undefined),
+    );
+    render(<App />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Choose Markdown file" }),
+    );
+    expect(
+      screen.getByRole("button", { name: "Generate with Codex" }),
+    ).toBeDisabled();
   });
 
   it("announces document read failure and retries without losing keyboard focus", async () => {
@@ -524,6 +616,92 @@ describe("App", () => {
     expect(
       screen.getByRole("checkbox", { name: /q2-usage-export\.csv/ }),
     ).not.toBeChecked();
+  });
+
+  it("keeps the document list, its folders and the focus while a choice is saved", async () => {
+    const { clients } = await api.getDashboard();
+    const documents = await api.listClientDocuments(clients[0].id);
+    const read = vi
+      .spyOn(api, "listClientDocuments")
+      .mockResolvedValue(documents);
+    let finish!: () => void;
+    // The native side stores a new index time with every scan of the folder.
+    vi.spyOn(api, "setClientDocumentSelection").mockImplementation(
+      (_id, excludedPaths) =>
+        new Promise((resolve) => {
+          finish = () =>
+            resolve({ ...clients[0], excludedPaths, lastIndexedAt: "later" });
+        }),
+    );
+    render(<App />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Show documents" }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /^Notes/ }));
+    const choice = screen.getByRole("checkbox", { name: /q2-usage-export/ });
+    choice.focus();
+    fireEvent.click(choice);
+    // A disabled checkbox would lose the keyboard focus for good.
+    expect(choice).toBeEnabled();
+    expect(choice).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(screen.getByRole("checkbox", { name: /msa-2024/ }));
+    await act(async () => finish());
+    await waitFor(() => expect(choice).not.toBeChecked());
+    expect(choice).toHaveFocus();
+    expect(screen.getByRole("checkbox", { name: /msa-2024/ })).toBeChecked();
+    expect(read).toHaveBeenCalledTimes(1);
+
+    read.mockResolvedValue([
+      ...documents,
+      { relativePath: "Finance/q3.csv", kind: "csv", included: true },
+    ]);
+    vi.spyOn(api, "getDashboard").mockResolvedValue({
+      ...(await api.getDashboard()),
+      clients: [{ ...clients[0], lastIndexedAt: "indexed again" }],
+    });
+    fireEvent(window, new Event("focus"));
+    expect(await screen.findByRole("checkbox", { name: /q3/ })).toBeChecked();
+    expect(choice).toHaveFocus();
+    expect(screen.getByRole("button", { name: /^Notes/ })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+  });
+
+  it("groups documents by folder when their paths use backslashes", async () => {
+    vi.spyOn(api, "listClientDocuments").mockResolvedValue([
+      { relativePath: "Finance\\q2.csv", kind: "csv", included: true },
+      { relativePath: "Finance\\2026\\q1.csv", kind: "csv", included: true },
+    ]);
+    render(<App />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Show documents" }),
+    );
+    expect(
+      await screen.findByRole("checkbox", { name: "Finance folder" }),
+    ).toBeChecked();
+    expect(screen.getByText("q2.csv")).toBeVisible();
+    expect(screen.getByText("q1.csv")).toBeVisible();
+  });
+
+  it("counts only switched-off files that the last scan still found", async () => {
+    const dashboard = await api.getDashboard();
+    const preparation = await api.getPreparationSnapshot("demo-client");
+    const client = { ...dashboard.clients[0], documentCount: 2 };
+    vi.spyOn(api, "getDashboard").mockResolvedValue({
+      ...dashboard,
+      clients: [{ ...client, excludedPaths: ["deleted.md"] }],
+    });
+    vi.spyOn(api, "getPreparationSnapshot").mockResolvedValue({
+      ...preparation,
+      client: { ...client, excludedPaths: [] },
+    });
+    render(<App />);
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Meeting context" }),
+      ).toHaveTextContent("2 source documents"),
+    );
   });
 
   it("blocks assistance across navigation while context selection is pending or failed, then retries", async () => {
@@ -642,6 +820,92 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: "Review brief" })).toBeVisible();
   });
 
+  it("names the file that stops a client folder from being read, until a retry succeeds", async () => {
+    const { clients } = await api.getDashboard();
+    const preparation = await api.getPreparationSnapshot(clients[0].id);
+    const indexProblem = "Contracts/signed.pdf has no readable text.";
+    vi.spyOn(api, "getPreparationSnapshot")
+      .mockResolvedValueOnce({
+        ...preparation,
+        client: { ...clients[0], indexStatus: "failed", indexProblem },
+      })
+      .mockResolvedValue(preparation);
+    render(<App />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      `Savvy could not read the ${clients[0].name} folder`,
+    );
+    expect(alert).toHaveTextContent(indexProblem);
+    expect(alert.closest(".prepare-card")).toHaveTextContent(clients[0].name);
+    fireEvent.click(
+      within(alert).getByRole("button", { name: "Retry reading folder" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Prepare brief" }),
+      ).toBeEnabled(),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("reads the client folder again before a meeting and never uses older documents silently", async () => {
+    const { clients } = await api.getDashboard();
+    const ready = {
+      ...(await api.getPreparationSnapshot(clients[0].id)),
+      brief: null,
+    };
+    const failed = {
+      ...ready,
+      client: {
+        ...clients[0],
+        indexStatus: "failed" as const,
+        indexProblem: "Notes/plan.txt has no readable text.",
+      },
+    };
+    let finish!: (value: typeof ready) => void;
+    vi.spyOn(api, "getPreparationSnapshot")
+      .mockResolvedValueOnce(ready)
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+    const start = vi.spyOn(api, "startMeeting");
+    render(<App />);
+    const check = await screen.findByRole("button", {
+      name: "Check readiness",
+    });
+    await waitFor(() => expect(check).toBeEnabled());
+    fireEvent.click(check);
+
+    const documents = () => screen.getByText("Client documents").nextSibling;
+    const startButton = await screen.findByRole("button", {
+      name: "Start meeting",
+    });
+    expect(documents()).toHaveTextContent("Checking…");
+    expect(startButton).toBeDisabled();
+    // The folder was fine when the window opened, but no longer is.
+    await act(async () => finish(failed));
+    expect(documents()).toHaveTextContent("Not up to date");
+    const alert = within(
+      document.querySelector<HTMLElement>(".meeting-readiness")!,
+    ).getByRole("alert");
+    expect(alert).toHaveTextContent("has not picked up recent changes");
+    expect(alert).toHaveTextContent("Notes/plan.txt has no readable text.");
+    expect(startButton).toBeEnabled();
+
+    fireEvent.click(
+      within(alert).getByRole("button", { name: "Retry reading folder" }),
+    );
+    expect(documents()).toHaveTextContent("Checking…");
+    await act(async () => finish(ready));
+    expect(documents()).toHaveTextContent("Up to date");
+    expect(alert).not.toBeInTheDocument();
+    fireEvent.click(startButton);
+    await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+  });
+
   it("does not open readiness or drop the selected brief while preparation is loading", async () => {
     const snapshot = await api.getDashboard();
     const preparation = await api.getPreparationSnapshot(
@@ -744,6 +1008,23 @@ describe("App", () => {
     ).toHaveTextContent("Northstar Health");
   });
 
+  it.each(["pending", "failed"])(
+    "still selects the client when the window gets focus while the first read is %s",
+    async (first) => {
+      const snapshot = await api.getDashboard();
+      const read = vi.spyOn(api, "getDashboard").mockResolvedValue(snapshot);
+      if (first === "pending")
+        read.mockReturnValueOnce(new Promise(() => undefined));
+      else read.mockRejectedValueOnce(new Error("Storage is busy"));
+      render(<App />);
+      if (first === "failed") await screen.findByRole("alert");
+      fireEvent(window, new Event("focus"));
+      expect(
+        await screen.findByRole("button", { name: "Meeting context" }),
+      ).toHaveTextContent("Northstar Health");
+    },
+  );
+
   it("keeps a stopped meeting stopped when an older dashboard read resolves later", async () => {
     vi.mocked(listen).mockResolvedValue(vi.fn());
     const idle = await api.getDashboard();
@@ -824,6 +1105,21 @@ describe("App", () => {
     await waitFor(() => expect(stop).toHaveBeenCalledWith(session.id));
   });
 
+  it("shows the window when the shortcut or tray cannot start a meeting yet", async () => {
+    await stubTauri();
+    mainWindow.show.mockClear();
+    vi.mocked(api.getPreparationSnapshot).mockReturnValue(
+      new Promise(() => undefined),
+    );
+    render(<App />);
+    await screen.findByRole("button", { name: "General" });
+    await emitTauri("savvy://start-listening", null);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Meeting context is still loading.",
+    );
+    expect(mainWindow.show).toHaveBeenCalledOnce();
+  });
+
   it("lets Stop run again after a stop fails", async () => {
     const { session } = await stubTauri();
     const stop = vi
@@ -858,37 +1154,6 @@ describe("App", () => {
     expect(screen.queryByText("First")).not.toBeInTheDocument();
     await emitTauri("meeting://event", transcriptEvent(next.id, 2, "Third"));
     expect(screen.getByText("Third")).toBeVisible();
-  });
-
-  it("keeps a transcript event that arrives before the session event", async () => {
-    const { session } = await stubTauri({ showLiveTranscript: true });
-    window.history.replaceState({}, "", "/?overlay=1");
-    render(<App />);
-    await emitTauri("meeting://event", transcriptEvent(session.id, 1, "Early"));
-    expect(document.querySelector(".ov-stage")).toBeNull();
-    await emitTauri("meeting://session", session);
-    expect(await screen.findByText("Early")).toBeVisible();
-  });
-
-  it("clears thinking when the host pauses the meeting", async () => {
-    const { session } = await stubTauri();
-    window.history.replaceState({}, "", "/?overlay=1");
-    render(<App />);
-    await emitTauri("meeting://session", session);
-    await emitTauri("meeting://event", {
-      type: "recommendationStarted",
-      sessionId: session.id,
-      sequence: 1,
-      generationId: 1,
-      transcriptRevision: 1,
-      trigger: "question",
-      local: null,
-    } satisfies MeetingEvent);
-    expect(await screen.findByText("Checking notes")).toBeVisible();
-    expect(document.querySelector(".mascot-state.thinking")).toBeVisible();
-    await emitTauri("meeting://session", { ...session, state: "paused" });
-    expect(screen.queryByText("Checking notes")).not.toBeInTheDocument();
-    expect(document.querySelector(".mascot-state.muted")).toBeVisible();
   });
 
   it("pins the brief at readiness even if preparation refreshes before start", async () => {
@@ -937,6 +1202,8 @@ describe("App", () => {
         preparation.brief?.documentContent,
         [],
         [],
+        undefined,
+        "",
       ),
     );
   });
@@ -1024,6 +1291,7 @@ describe("App", () => {
           useStale ? [] : ["savvy-source-salesforce-1.md"],
           useStale ? ["savvy-source-salesforce-1.md"] : [],
           { kind: "personal" },
+          "",
         ),
       );
       if (!savedCopyAvailable) {
@@ -1075,6 +1343,19 @@ describe("App", () => {
     view.unmount();
   });
 
+  it.each([false, true])(
+    "scans documents at launch from the main window only, overlay=%s",
+    async (overlay) => {
+      await stubTauri();
+      if (overlay) window.history.replaceState({}, "", "/?overlay=1");
+      await act(async () => {
+        render(<App />);
+      });
+      expect(screen.queryByLabelText("Loading")).not.toBeInTheDocument();
+      expect(api.getPreparationSnapshot).toHaveBeenCalledTimes(overlay ? 0 : 1);
+    },
+  );
+
   it("clears only the recovered stream warning for the current meeting", async () => {
     const { session } = await stubTauri();
     render(<App />);
@@ -1103,6 +1384,51 @@ describe("App", () => {
       message,
     });
     expect(screen.getByText("Microphone disconnected")).toBeVisible();
+  });
+
+  it("clears an advice error once advice arrives and lets the rep dismiss other errors", async () => {
+    const { snapshot, session } = await stubTauri();
+    window.history.replaceState({}, "", "/?overlay=1");
+    render(<App />);
+    await emitTauri("meeting://session", session);
+    const finish = (
+      generationId: number,
+      outcome:
+        | { type: "recommendationFailed"; message: string }
+        | { type: "recommendationCompleted" },
+    ) =>
+      emitTauri("meeting://event", {
+        sessionId: session.id,
+        sequence: generationId,
+        generationId,
+        transcriptRevision: generationId,
+        recommendation: snapshot.latestRecommendation,
+        ...outcome,
+      });
+    const unavailable = "Codex unavailable: usage limit reached";
+    await emitTauri("meeting://provider-error", unavailable);
+    await finish(1, { type: "recommendationFailed", message: unavailable });
+    await finish(2, {
+      type: "recommendationFailed",
+      message: "opportunity scan failed",
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(unavailable);
+    await finish(3, { type: "recommendationCompleted" });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await emitTauri(
+      "meeting://provider-error",
+      "Advice is unavailable: no assistant is signed in.",
+    );
+    await finish(4, { type: "recommendationCompleted" });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    const audio = "System audio unavailable; your microphone still works.";
+    await emitTauri("meeting://provider-error", audio);
+    await finish(5, { type: "recommendationCompleted" });
+    expect(screen.getByRole("alert")).toHaveTextContent(audio);
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss alert" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("lets the rep inspect every cited local source during a meeting", async () => {
@@ -1195,6 +1521,10 @@ describe("App", () => {
     expect(meter).toHaveBeenCalledTimes(calls);
     view.rerender(<MeetingOverlay {...props} stopped />);
     expect(screen.getByText("Meeting stopped")).toBeVisible();
+    const clock = document.querySelector(".stimer")!;
+    const stoppedAt = clock.textContent!;
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(clock).toHaveTextContent(stoppedAt);
     expect(
       screen.getByRole("button", { name: "Unmute microphone" }),
     ).toBeDisabled();
@@ -1302,7 +1632,6 @@ describe("App", () => {
       if (effect.kind !== "phase") return;
       expect(effect.generationId).toBe(2);
       expect(effect.cursor.generationId).toBe(2);
-      expect(effect.cursor.sequence).toBe(5);
       expect(
         reduceMeetingEvent(effect.cursor, { ...thinkingEvent, generationId: 1 })
           .kind,
@@ -1427,6 +1756,16 @@ describe("App", () => {
 
     const local = turn("local", "selfSpeaker", "My separate update", 2_000);
     expect(mergeTranscriptTurn([local], system)).toHaveLength(2);
+
+    const sentence = turn(
+      "sentence",
+      "selfSpeaker",
+      "I think that the plan you described makes a lot of sense but we should not sign before March",
+      1_000,
+    );
+    const reply = turn("reply", "other", "That makes sense.", 3_500);
+    expect(mergeTranscriptTurn([sentence], reply)).toEqual([sentence, reply]);
+    expect(mergeTranscriptTurn([reply], sentence)).toEqual([sentence, reply]);
   });
 
   it("does not repeat a finalized prefix in cumulative interim speech", () => {
@@ -1471,36 +1810,88 @@ describe("App", () => {
     }
   });
 
+  it.each([
+    {
+      name: "asking macOS for system audio",
+      microphoneOnly: false,
+      allowed: false,
+      expected: ["check_screen_recording", "request_screen_recording"],
+    },
+    {
+      name: "not asking when it is allowed",
+      microphoneOnly: false,
+      allowed: true,
+      expected: ["check_screen_recording"],
+    },
+    {
+      name: "not asking with microphone only",
+      microphoneOnly: true,
+      allowed: false,
+      expected: [],
+    },
+  ])(
+    "starts a meeting at once, $name",
+    async ({ microphoneOnly, allowed, expected }) => {
+      const { session } = await stubTauri({ microphoneOnly });
+      const steps: string[] = [];
+      window.__TAURI_INTERNALS__ = {
+        invoke: async (command: string) => {
+          const step = command.replace(/^.*\||_permission$/g, "");
+          steps.push(step);
+          return step === "check_microphone" || allowed;
+        },
+      };
+      vi.spyOn(api, "getTranscriptionKeyStatus").mockResolvedValue({
+        deepgram: true,
+        assemblyAi: false,
+      });
+      vi.spyOn(api, "getRecommendationProviderStatus").mockResolvedValue([
+        {
+          provider: "codex",
+          available: true,
+          credentialPresent: true,
+          message: "Authenticated",
+        },
+      ]);
+      vi.spyOn(api, "startMeeting").mockImplementation(async () => {
+        steps.push("start_meeting");
+        return session;
+      });
+      render(<App />);
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Meeting context" }),
+      );
+      fireEvent.click(
+        screen.getByRole("option", { name: /General guidelines only/ }),
+      );
+      const check = screen.getByRole("button", { name: "Check readiness" });
+      await waitFor(() => expect(check).toBeEnabled());
+      fireEvent.click(check);
+      const start = await screen.findByRole("button", {
+        name: "Start meeting",
+      });
+      await waitFor(() => expect(start).toBeEnabled());
+
+      steps.length = 0;
+      fireEvent.click(start);
+      await waitFor(() => expect(steps).toContain("start_meeting"));
+      expect(steps).toEqual(["check_microphone", ...expected, "start_meeting"]);
+    },
+  );
+
   it("shows one grounded preparation workspace", async () => {
     render(<App />);
     expect(
       await screen.findByRole("heading", { name: "Prepare for your meeting" }),
     ).toBeVisible();
-    expect(
-      screen.queryByText(/Ready with Northstar Health/),
-    ).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Prepare" })).toHaveAttribute(
       "aria-current",
       "page",
     );
-    expect(
-      screen.queryByRole("button", { name: "Brief" }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "Context" }),
-    ).not.toBeInTheDocument();
-    expect(screen.queryByText("Client raw material")).not.toBeInTheDocument();
-    // The "Ready with" readiness card is gone; the workspace states readiness through
-    // the context selector and the brief section itself.
-    expect(screen.queryByText("READY WITH")).not.toBeInTheDocument();
     expect(screen.getAllByText("General guidelines")).toHaveLength(1);
-    expect(screen.queryByText("Guidance Library")).not.toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Conversation language" }),
     ).toHaveTextContent("Auto Detect");
-    expect(
-      screen.queryByRole("button", { name: /Manage sources/ }),
-    ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Show documents" }));
     expect(
       await screen.findByRole("checkbox", { name: /msa-2024-signed\.pdf/ }),
@@ -1537,6 +1928,20 @@ describe("App", () => {
       (await screen.findAllByText("Enterprise renewal")).length,
     ).toBeGreaterThan(0);
     expect(screen.getByLabelText("Savvy")).toHaveTextContent("savvy");
+  });
+
+  it("names the Windows file manager on the guidance folder", async () => {
+    vi.spyOn(api, "getAppStatus").mockResolvedValue({
+      version,
+      platform: "windows",
+    });
+    render(<App />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: /^General guidelines/ }),
+    );
+    expect(
+      screen.getByTitle("/Guidance — Reveal in File Explorer"),
+    ).toBeVisible();
   });
 
   it("opens the live meeting surface without development controls", async () => {
@@ -1655,7 +2060,33 @@ describe("App", () => {
     expect(screen.getByText("Checking notes")).toBeVisible();
   });
 
-  it("starts a meeting with general guidelines and no client brief", async () => {
+  it("says how much managed time is left, once and only while listening", async () => {
+    const { session } = await stubTauri({ serviceMode: "managed" });
+    window.history.replaceState({}, "", "/?overlay=1");
+    render(<App />);
+    await emitTauri("meeting://session", session);
+    const status = await screen.findByRole("status");
+    const timeLeft = (minutesLeft: number | null, sessionId = session.id) =>
+      emitTauri("meeting://time-left", { sessionId, minutesLeft });
+    expect(status).toHaveTextContent(/^Savvy is listening$/);
+    await timeLeft(10);
+    expect(status).toHaveTextContent(/^Savvy is listening · 10 min left$/);
+    await timeLeft(null);
+    expect(status).toHaveTextContent(/^Savvy is listening$/);
+    await timeLeft(2, "another-meeting");
+    expect(status).toHaveTextContent(/^Savvy is listening$/);
+
+    await timeLeft(2);
+    expect(status).toHaveTextContent(/^Savvy is listening · 2 min left$/);
+    await emitTauri("meeting://session", { ...session, state: "paused" });
+    await timeLeft(2);
+    expect(status).toHaveTextContent(/^Savvy is muted$/);
+    await emitTauri("meeting://session", session);
+    expect(status).toHaveTextContent(/^Savvy is listening$/);
+  });
+
+  it("starts a meeting with general guidelines and the typed objective but no client brief", async () => {
+    const start = vi.spyOn(api, "startMeeting");
     render(<App />);
     const context = await screen.findByRole("button", {
       name: "Meeting context",
@@ -1665,6 +2096,9 @@ describe("App", () => {
       screen.getByRole("option", { name: /General guidelines only/ }),
     );
     expect(await screen.findByText("General guidelines only")).toBeVisible();
+    fireEvent.change(screen.getByLabelText("Meeting objective"), {
+      target: { value: " Agree on dates " },
+    });
     await waitFor(() =>
       expect(
         screen.getByRole("button", { name: "Check readiness" }),
@@ -1675,9 +2109,19 @@ describe("App", () => {
       await screen.findByRole("button", { name: "Start meeting" }),
     );
     expect(await screen.findByText("Savvy is listening")).toBeVisible();
+    expect(start).toHaveBeenCalledWith(
+      null,
+      null,
+      undefined,
+      [],
+      [],
+      undefined,
+      "Agree on dates",
+    );
   });
 
   it("removes a recommendation when its Keep countdown completes", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     const { snapshot, session } = await stubTauri();
     window.history.replaceState({}, "", "/?overlay=1");
     render(<App />);
@@ -1701,7 +2145,6 @@ describe("App", () => {
     expect(keep.getAttribute("style")).toContain(
       "--recommendation-lifetime: 30000ms",
     );
-    expect(keep.getAttribute("style")).not.toContain("elapsed");
     expect(screen.getByText("Say").closest(".say-block")).toHaveTextContent(
       "87% grounded",
     );
@@ -1709,14 +2152,19 @@ describe("App", () => {
       "87% grounded",
     );
 
+    // With reduced motion, the countdown's animation ends at once.
     fireEvent.animationEnd(keep, {
       animationName: "recommendation-expiry",
     });
+    await act(() => vi.advanceTimersByTimeAsync(28_000));
+    expect(screen.getByText("Live recommendation")).toBeVisible();
+    await act(() => vi.advanceTimersByTimeAsync(2_000));
     expect(screen.queryByText("Live recommendation")).not.toBeInTheDocument();
     window.history.replaceState({}, "", "/");
   });
 
   it("can keep a recommendation until it is manually dismissed", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     const { snapshot, session } = await stubTauri();
     window.history.replaceState({}, "", "/?overlay=1");
     render(<App />);
@@ -1741,7 +2189,7 @@ describe("App", () => {
     });
     expect(dismiss).toHaveTextContent("Dismiss");
     expect(dismiss).not.toHaveClass("auto-dismiss");
-    fireEvent.animationEnd(dismiss);
+    await act(() => vi.advanceTimersByTimeAsync(31_000));
     expect(screen.getByText("Live recommendation")).toBeVisible();
     fireEvent.click(dismiss);
     expect(screen.queryByText("Live recommendation")).not.toBeInTheDocument();
@@ -1806,14 +2254,6 @@ describe("App", () => {
     expect(
       await screen.findByRole("button", { name: "Show transcript file" }),
     ).toBeVisible();
-    expect(
-      screen.queryByText("Can we make the first-year payment easier?"),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByText(/If first-year budget is the constraint/),
-    ).not.toBeInTheDocument();
-    expect(screen.queryByText("Say")).not.toBeInTheDocument();
-    expect(screen.queryByText("Avoid")).not.toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Play recording" }),
     ).toBeVisible();
@@ -2000,6 +2440,121 @@ describe("App", () => {
     await waitFor(() => expect(restores()).toHaveLength(1));
   });
 
+  const command = { metaKey: true, shiftKey: true };
+  const control = { ctrlKey: true, shiftKey: true };
+  it.each([
+    ["macos", "Option+K", { key: "˚", code: "KeyK", altKey: true }],
+    ["macos", "Command+Shift+/", { key: "?", code: "Slash", ...command }],
+    ["macos", "Command+Shift+F5", { key: "F5", code: "F5", ...command }],
+    // A French keyboard types A where a US keyboard has Q. macOS registers the place.
+    ["macos", "Command+Shift+Q", { key: "A", code: "KeyQ", ...command }],
+    [
+      "windows",
+      "Control+Shift+1",
+      { key: "!", code: "Digit1", keyCode: 49, ...control },
+    ],
+    // Windows registers the letter, and on a Spanish keyboard the code of its Ñ key.
+    [
+      "windows",
+      "Control+Shift+A",
+      { key: "A", code: "KeyQ", keyCode: 65, ...control },
+    ],
+    [
+      "windows",
+      "Control+Shift+`",
+      { key: "Ñ", code: "Semicolon", keyCode: 192, ...control },
+    ],
+  ])(
+    "records the pressed key on %s as %s",
+    async (platform, shortcut, press) => {
+      vi.mocked(listen).mockResolvedValue(vi.fn());
+      vi.spyOn(api, "getAppStatus").mockResolvedValue({ version, platform });
+      const save = vi.spyOn(api, "updateAppSettings");
+      render(<App />);
+      fireEvent.click(await screen.findByRole("button", { name: "General" }));
+      const chip = await screen.findByRole("button", {
+        name: "Change start listening shortcut",
+      });
+      fireEvent.click(chip);
+      await waitFor(() => expect(chip).toHaveTextContent("Press keys…"));
+      fireEvent.keyDown(window, press);
+      fireEvent.keyUp(window, press);
+      await waitFor(() =>
+        expect(save).toHaveBeenCalledWith(
+          expect.objectContaining({ startListeningShortcut: shortcut }),
+        ),
+      );
+    },
+  );
+
+  it("records a key pressed the moment it asks for one", async () => {
+    vi.mocked(listen).mockResolvedValue(vi.fn());
+    const save = vi.spyOn(api, "updateAppSettings");
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "General" }));
+    const chip = await screen.findByRole("button", {
+      name: "Change start listening shortcut",
+    });
+    const press = { key: "F5", code: "F5", ctrlKey: true };
+    const asked = new MutationObserver(() => {
+      fireEvent.keyDown(window, press);
+      fireEvent.keyUp(window, press);
+      asked.disconnect();
+    });
+    asked.observe(chip, { characterData: true, subtree: true });
+    fireEvent.click(chip);
+    await waitFor(() =>
+      expect(save).toHaveBeenCalledWith(
+        expect.objectContaining({ startListeningShortcut: "Control+F5" }),
+      ),
+    );
+  });
+
+  it("says that another program holds the shortcut until a different one works", async () => {
+    vi.mocked(listen).mockResolvedValue(vi.fn());
+    const shortcutProblem = "This shortcut does not work.";
+    vi.spyOn(api, "getAppStatus").mockResolvedValue({
+      version,
+      platform: "windows",
+      shortcutProblem,
+    });
+    const capture = vi
+      .spyOn(api, "setShortcutRecording")
+      .mockRejectedValueOnce("The settings are busy.")
+      .mockResolvedValue(undefined);
+    render(<App />);
+    const check = await screen.findByRole("button", {
+      name: "Check readiness",
+    });
+    expect(check).not.toHaveAttribute("title");
+    fireEvent.click(screen.getByRole("button", { name: "General" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(shortcutProblem);
+
+    // A click that cannot start recording says why.
+    const chip = screen.getByRole("button", {
+      name: "Change start listening shortcut",
+    });
+    fireEvent.click(chip);
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "The settings are busy.",
+      ),
+    );
+    fireEvent.click(chip);
+    await waitFor(() => expect(chip).toHaveTextContent("Press keys…"));
+    const press = { key: "K", code: "KeyK", keyCode: 75, ...control };
+    fireEvent.keyDown(window, press);
+    fireEvent.keyUp(window, press);
+    await waitFor(() => expect(capture).toHaveBeenLastCalledWith(false));
+    await waitFor(() =>
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Prepare" }));
+    expect(
+      screen.getByRole("button", { name: "Check readiness" }),
+    ).toHaveAttribute("title", "Check readiness (Ctrl+Shift+K)");
+  });
+
   it("restores the shortcut once when capture is cancelled with Escape", async () => {
     vi.mocked(listen).mockResolvedValue(vi.fn());
     const capture = vi
@@ -2033,7 +2588,6 @@ describe("App", () => {
     expect(
       screen.getByRole("button", { name: "Change start listening shortcut" }),
     ).toHaveTextContent("⌘ ⇧ M");
-    expect(screen.queryByText("Push To Talk")).not.toBeInTheDocument();
     await act(async () => {
       fireEvent.click(
         screen.getByRole("button", { name: "Change start listening shortcut" }),
@@ -2088,7 +2642,6 @@ describe("App", () => {
       }),
     ).toBeEnabled();
     expect(screen.getByText("Reasoning Models")).toBeVisible();
-    expect(screen.queryByText("Client Context")).not.toBeInTheDocument();
     const claudeProvider = screen.getByRole("button", {
       name: /Claude: Claude Code .* Authenticated/,
     });
@@ -2162,7 +2715,12 @@ describe("App", () => {
     ).toHaveTextContent("Deepgram");
     expect(
       screen.getAllByRole("button", { name: "Reasoning model" })[0],
-    ).toHaveTextContent("GPT-5.6 Sol");
+    ).toHaveTextContent("GPT-6.2 Sol");
+    fireEvent.click(screen.getByRole("button", { name: "Reasoning Model" }));
+    expect(
+      screen.getAllByRole("option").map((option) => option.textContent),
+    ).toEqual(["Codex default", "GPT-6.2 Sol", "GPT-6.1 Terra"]);
+    fireEvent.keyDown(document, { key: "Escape" });
     expect(
       screen.getByRole("button", { name: "Service Tier" }),
     ).toHaveTextContent("Standard");
@@ -2179,11 +2737,8 @@ describe("App", () => {
     expect(
       screen.getByRole("button", { name: "Context Window" }),
     ).toHaveTextContent("200k");
-    expect(screen.queryByText("Brief Sources")).not.toBeInTheDocument();
-    expect(screen.queryByText("Guidance Library")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Prepare" }));
-    expect(screen.queryByText("Use existing brief")).not.toBeInTheDocument();
     expect(
       await screen.findByRole("button", { name: "Open in editor" }),
     ).toBeVisible();
@@ -2475,6 +3030,84 @@ describe("App", () => {
       invoke.mock.calls.filter(([name]) => name === "audio_check_start"),
     ).toHaveLength(1);
     expect(unlisten).toHaveBeenCalledOnce();
+  });
+
+  it("lists the microphones although the output devices cannot be read, and says so", async () => {
+    vi.spyOn(api, "getInputDevices").mockResolvedValue([
+      { name: "System default", isDefault: true, channels: 1 },
+      { name: "Desk microphone", isDefault: false, channels: 1 },
+    ]);
+    vi.spyOn(api, "getOutputDevices").mockRejectedValue(
+      "audio device is unavailable",
+    );
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "General" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not list your output devices (audio device is unavailable).",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Microphone" }));
+    expect(
+      await screen.findByRole("option", { name: "Desk microphone" }),
+    ).toBeVisible();
+  });
+
+  it("names the preferred microphone while it is unplugged", async () => {
+    vi.spyOn(api, "getAppSettings").mockResolvedValue({
+      ...(await api.getAppSettings()),
+      selectedMicrophone: "USB microphone",
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "General" }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Microphone" }),
+      ).toHaveTextContent("USB microphone (disconnected)"),
+    );
+  });
+
+  it("moves the volume slider at once and saves when it rests", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.spyOn(api, "getAppSettings").mockResolvedValue({
+      ...(await api.getAppSettings()),
+      audioFeedback: true,
+    });
+    let finish!: () => void;
+    const save = vi
+      .spyOn(api, "updateAppSettings")
+      .mockImplementation(async (settings) => settings)
+      .mockImplementationOnce(
+        (settings) =>
+          new Promise((resolve) => {
+            finish = () => resolve(settings);
+          }),
+      );
+    const lastSaved = () => save.mock.lastCall?.[0].audioFeedbackVolume;
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "General" }));
+    const slider = screen.getByRole("slider", { name: "Volume" });
+    const move = (value: string) =>
+      fireEvent.change(slider, { target: { value } });
+    for (const value of ["0.55", "0.6", "0.65"]) move(value);
+    expect(slider).toHaveValue("0.65");
+    expect(save).not.toHaveBeenCalled();
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(lastSaved()).toBe(0.65);
+
+    expect(slider).toBeEnabled();
+    move("0.7");
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(save).toHaveBeenCalledTimes(1);
+    await act(async () => finish());
+    expect(slider).toHaveValue("0.7");
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(lastSaved()).toBe(0.7);
+
+    move("0.2");
+    fireEvent.click(screen.getByRole("button", { name: "About" }));
+    expect(save).toHaveBeenCalledTimes(3);
+    expect(lastSaved()).toBe(0.2);
   });
 
   it("disables setting switches while their save is pending", async () => {

@@ -1,22 +1,29 @@
 use flume::Receiver;
 use futures_util::{SinkExt, StreamExt};
+use hyper_util::client::legacy::connect::HttpConnector;
 use savvy_audio::{downmix_to_mono, AudioFrame, AudioSource};
 use savvy_domain::SpeakerChannel;
 use serde_json::Value;
 use std::collections::VecDeque;
+use std::error::Error as _;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc::Sender, watch};
 use tokio_tungstenite::{
-    connect_async_with_config,
+    client_async_tls_with_config,
     tungstenite::{
-        client::IntoClientRequest, http::HeaderValue, protocol::WebSocketConfig, Message,
+        self, client::IntoClientRequest, http::HeaderValue, http::Request,
+        protocol::WebSocketConfig, Message,
     },
+    MaybeTlsStream, WebSocketStream,
 };
+use tower_service::Service;
 
 const ASSUMED_CONFIDENCE: f32 = 0.8;
-const MAX_PROVIDER_MESSAGE: usize = 65_536;
+/// AssemblyAI lists every word of a turn in about 100 bytes, so a full MAX_TRANSCRIPT_BYTES fits.
+const MAX_PROVIDER_MESSAGE: usize = 262_144;
 const MAX_TRANSCRIPT_BYTES: usize = 8_192;
 const MAX_TRANSCRIPT_WORDS: usize = 256;
 const MAX_RECONCILE_HISTORY: usize = 32;
@@ -28,6 +35,33 @@ fn socket_config() -> WebSocketConfig {
         .max_frame_size(Some(MAX_PROVIDER_MESSAGE))
         .write_buffer_size(0)
         .max_write_buffer_size(MAX_PROVIDER_MESSAGE)
+}
+
+/// Does what `connect_async_with_config` does, except that it reaches the server the way hosted
+/// HTTP calls do: IPv4 is tried too once IPv6 has been silent for 0.3 s. Some networks announce
+/// IPv6 but don't carry all of it, and waiting for one silent address would use up the time limit.
+async fn connect_socket(
+    request: Request<()>,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, tungstenite::Error> {
+    let mut connector = HttpConnector::new();
+    connector.enforce_http(false);
+    let stream = connector
+        .call(http_address(&request).parse()?)
+        .await
+        // Its own text only says that connecting failed.
+        .map_err(|error| match error.source() {
+            Some(reason) => std::io::Error::other(reason.to_string()),
+            None => std::io::Error::other(error),
+        })?
+        .into_inner();
+    let (socket, _) =
+        client_async_tls_with_config(request, stream, Some(socket_config()), None).await?;
+    Ok(socket)
+}
+
+/// The connector knows the standard ports of http and https, not of ws and wss.
+fn http_address(request: &Request<()>) -> String {
+    request.uri().to_string().replacen("ws", "http", 1)
 }
 
 fn incoming_message(window: &mut (Instant, u32)) -> Result<(), TranscriptionError> {
@@ -122,6 +156,8 @@ const MICROPHONE_FINAL_HOLD: Duration = Duration::from_millis(3_500);
 const ECHO_MATCH_WINDOW_MS: u64 = 4_500;
 const SHORT_ECHO_MATCH_WINDOW_MS: u64 = 1_500;
 const ECHO_HISTORY: Duration = Duration::from_millis(6_000);
+/// How long live text can wait for its final version. The supplier took older text back.
+const LIVE_TEXT_AGE: Duration = Duration::from_secs(4);
 
 #[derive(Debug)]
 struct TimedTranscript {
@@ -243,7 +279,7 @@ fn echo_match(
     if microphone_words.is_empty() {
         return None;
     }
-    if microphone_words.len() > MAX_TRANSCRIPT_WORDS * 2 {
+    if microphone_words.len() > MAX_TRANSCRIPT_WORDS * 4 {
         return None;
     }
     let candidates = system
@@ -339,6 +375,8 @@ pub async fn assemble_transcripts(
     let mut reconciler = CrossStreamReconciler::new(system_available);
     let mut endpoint_timer = tokio::time::interval(std::time::Duration::from_millis(100));
     let mut stop_deadline = None;
+    // The live text of each source that has no final version yet.
+    let mut unfinished = [None, None];
     loop {
         if *stop.borrow() && stop_deadline.is_none() {
             stop_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
@@ -351,9 +389,14 @@ pub async fn assemble_transcripts(
             event = transcript_receiver.recv() => {
                 let Some(event) = event else { break };
                 if event.kind == TranscriptEventKind::Interim {
+                    unfinished[event.source as usize] = Some(TimedTranscript {
+                        transcript: event.clone(),
+                        received_at: std::time::Instant::now(),
+                    });
                     on_interim(event);
                     (Vec::new(), false)
                 } else {
+                    unfinished[event.source as usize] = None;
                     (assembler.push(event).into_iter().collect(), false)
                 }
             }
@@ -380,7 +423,7 @@ pub async fn assemble_transcripts(
             on_tick();
         }
     }
-    for transcript in assembler.flush_expired(std::time::Duration::ZERO) {
+    for transcript in assembler.finish_all(unfinished, std::time::Instant::now()) {
         for reconciled in reconciler.push(transcript, std::time::Instant::now()) {
             on_final(reconciled);
         }
@@ -478,9 +521,32 @@ impl TurnAssembler {
             confidence: pending.confidence_sum / pending.confidence_count.max(1) as f32,
         })
     }
+
+    /// Completes every turn once the streams have ended. Words still without a final text are kept
+    /// as they were last heard.
+    fn finish_all(
+        &mut self,
+        unfinished: [Option<TimedTranscript>; 2],
+        now: Instant,
+    ) -> Vec<LiveTranscript> {
+        let mut completed = Vec::new();
+        for heard in unfinished.into_iter().flatten() {
+            if now.duration_since(heard.received_at) < LIVE_TEXT_AGE {
+                completed.extend(self.push(LiveTranscript {
+                    kind: TranscriptEventKind::TurnFinal,
+                    ..heard.transcript
+                }));
+            }
+        }
+        completed.extend(self.flush_expired(Duration::ZERO));
+        completed
+    }
 }
 
 const STREAMING_CHUNK_BYTES: usize = 1_600;
+
+/// `stream_transcription` fails if it has no connection by then.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_transcription(
@@ -522,7 +588,7 @@ pub async fn stream_transcription(
 }
 
 async fn stream_provider_socket(
-    request: tokio_tungstenite::tungstenite::http::Request<()>,
+    request: Request<()>,
     provider: StreamingProvider,
     language: &str,
     frames: Receiver<AudioFrame>,
@@ -535,10 +601,10 @@ async fn stream_provider_socket(
     }
     while frames.try_recv().is_ok() {}
     let connection = tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(10), connect_async_with_config(request, Some(socket_config()), false)) => result,
+        result = tokio::time::timeout(CONNECT_TIMEOUT, connect_socket(request)) => result,
         _ = stop.changed() => return Ok(()),
     };
-    let (socket, _) = connection
+    let socket = connection
         .map_err(|_| TranscriptionError::Failed("provider connection timed out".into()))?
         .map_err(|error| {
             if let tokio_tungstenite::tungstenite::Error::Http(response) = &error {
@@ -559,20 +625,13 @@ async fn stream_provider_socket(
     keepalive.tick().await;
     let mut audio_buffer = Vec::with_capacity(STREAMING_CHUNK_BYTES * 2);
 
+    let result: Result<(), TranscriptionError> = async {
     loop {
         tokio::select! {
             changed = stop.changed() => {
                 if changed.is_ok() && !*stop.borrow() {
                     continue;
                 }
-                let close = match provider {
-                    StreamingProvider::Deepgram => r#"{"type":"CloseStream"}"#,
-                    StreamingProvider::AssemblyAi => r#"{"type":"Terminate"}"#,
-                };
-                let _ = tokio::time::timeout(Duration::from_millis(500), async {
-                    writer.send(Message::Text(close.into())).await?;
-                    writer.close().await
-                }).await;
                 return Ok(());
             }
             _ = keepalive.tick() => {
@@ -621,6 +680,51 @@ async fn stream_provider_socket(
             }
         }
     }
+    }.await;
+    result?;
+    let goodbye = match provider {
+        StreamingProvider::Deepgram => r#"{"type":"CloseStream"}"#,
+        StreamingProvider::AssemblyAi => r#"{"type":"Terminate"}"#,
+    };
+    finish_stopped_stream(
+        writer,
+        reader,
+        Message::Text(goodbye.into()),
+        &transcripts,
+        |message| {
+            parse_provider_message(provider, message, language, source)
+                .map(|transcript| rebase_transcript(transcript, connection_epoch))
+        },
+    )
+    .await;
+    Ok(())
+}
+
+/// Says goodbye after a stop and delivers what still arrives, because the supplier sends the final
+/// text of the last words only now. Stop and Pause wait for this, so a slow server is cut off.
+async fn finish_stopped_stream<W, R>(
+    mut writer: W,
+    mut reader: R,
+    goodbye: Message,
+    transcripts: &Sender<LiveTranscript>,
+    parse: impl Fn(&str) -> Option<LiveTranscript>,
+) where
+    W: futures_util::Sink<Message> + Unpin,
+    R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let _ = tokio::time::timeout(Duration::from_millis(750), async {
+        writer.send(goodbye).await.ok()?;
+        while let Some(Ok(message)) = reader.next().await {
+            let Message::Text(text) = message else {
+                continue;
+            };
+            if let Some(transcript) = parse(text.as_ref()) {
+                transcripts.send(transcript).await.ok()?;
+            }
+        }
+        Some(())
+    })
+    .await;
 }
 
 /// Managed transcription: the same PCM stream goes to Savvy's relay instead of
@@ -663,10 +767,10 @@ pub async fn stream_managed_transcription(
     }
     while frames.try_recv().is_ok() {}
     let connection = tokio::select! {
-        result=tokio::time::timeout(Duration::from_secs(10),connect_async_with_config(request, Some(socket_config()), false))=>result,
+        result=tokio::time::timeout(Duration::from_secs(10),connect_socket(request))=>result,
         _=stop.changed()=>return Ok(()),
     };
-    let (socket, _) = connection
+    let socket = connection
         .map_err(|_| TranscriptionError::Failed("Savvy service connection timed out".into()))?
         .map_err(|error| {
             if let tokio_tungstenite::tungstenite::Error::Http(response) = &error {
@@ -687,8 +791,10 @@ pub async fn stream_managed_transcription(
     let mut audio_buffer = Vec::with_capacity(STREAMING_CHUNK_BYTES * 2);
     // Capture callbacks can bunch up after scheduling or socket delays. Send
     // each 50 ms chunk at real time instead of uploading the backlog in a burst.
+    // Only chunks that a stall held up follow at once, or every stall would add to
+    // the delay. The relay accepts that: it is still no faster than real time.
     let mut pacing = tokio::time::interval(Duration::from_millis(50));
-    pacing.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    pacing.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
 
     let started = Instant::now();
     let mut captured_frames = 0_u64;
@@ -717,10 +823,10 @@ pub async fn stream_managed_transcription(
                 if changed.is_ok() && !*stop.borrow() {
                     continue;
                 }
-                let _ = tokio::time::timeout(Duration::from_millis(500),writer.close()).await;
                 return Ok(());
             }
-            frame = frames.recv_async() => {
+            // Past half a second, audio waits in the capture queue instead of being thrown away.
+            frame = frames.recv_async(), if audio_buffer.len() < 16_000 => {
                 let frame = frame.map_err(|_| TranscriptionError::Failed("capture stream ended".into()))?;
                 captured_frames += 1;
                 last_frame = Some(Instant::now());
@@ -729,7 +835,7 @@ pub async fn stream_managed_transcription(
                 if audio_buffer.len()+pcm.len()>32_000 {discarded_bytes += audio_buffer.len(); audio_buffer.clear();}
                 audio_buffer.extend(pcm);
             }
-            _ = pacing.tick() => {
+            _ = pacing.tick(), if audio_buffer.len() >= STREAMING_CHUNK_BYTES => {
                 if let Some(chunk) = take_streaming_chunk(&mut audio_buffer) {
                     tokio::select! {
                         result=tokio::time::timeout(Duration::from_secs(2),writer.send(Message::Binary(chunk.into())))=>{
@@ -785,6 +891,14 @@ pub async fn stream_managed_transcription(
         }
     }
     }.await;
+    if result.is_ok() {
+        // The relay forwards nothing more once it sees this, but a final text can be under way.
+        let parse = |message: &str| {
+            parse_provider_message(StreamingProvider::Deepgram, message, language, source)
+                .map(|transcript| rebase_transcript(transcript, connection_epoch))
+        };
+        finish_stopped_stream(writer, reader, Message::Close(None), &transcripts, parse).await;
+    }
     // Only timing and counts: never log tokens, URLs, audio, or supplier text.
     log::info!(
         "{}",
@@ -914,15 +1028,20 @@ fn parse_provider_message(
         return None;
     }
     let value: Value = serde_json::from_str(message).ok()?;
-    let transcript = match provider {
+    let mut transcript = match provider {
         StreamingProvider::Deepgram => parse_deepgram(value, configured_language, source),
         StreamingProvider::AssemblyAi => parse_assembly_ai(value, configured_language, source),
     }?;
-    (transcript.text.len() <= MAX_TRANSCRIPT_BYTES
-        && transcript.language.len() <= 32
-        && transcript.end_ms >= transcript.start_ms
-        && transcript.end_ms - transcript.start_ms <= 300_000
-        && normalized_words(&transcript.text).len() <= MAX_TRANSCRIPT_WORDS)
+    // Someone who talks without a pause makes one long turn. Cut it at the limits, never drop it.
+    let mut kept = transcript.text.len().min(MAX_TRANSCRIPT_BYTES);
+    while !transcript.text.is_char_boundary(kept) {
+        kept -= 1;
+    }
+    transcript.text.truncate(kept);
+    transcript.end_ms = transcript
+        .end_ms
+        .min(transcript.start_ms.saturating_add(300_000));
+    (transcript.language.len() <= 32 && transcript.end_ms >= transcript.start_ms)
         .then_some(transcript)
 }
 
@@ -973,9 +1092,10 @@ fn parse_deepgram(
         text: text.to_owned(),
         language: transcript_language(
             configured_language,
-            value
-                .get("channel")
-                .and_then(|channel| channel.get("detected_language"))
+            // The languages of this answer, the main one first. Only `multi` reports them.
+            alternative
+                .get("languages")
+                .and_then(|languages| languages.get(0))
                 .and_then(Value::as_str),
         ),
         start_ms,
@@ -1000,9 +1120,6 @@ fn parse_assembly_ai(
         return None;
     }
     let words = value.get("words").and_then(Value::as_array);
-    if words.is_some_and(|words| words.len() > MAX_TRANSCRIPT_WORDS) {
-        return None;
-    }
     let start_ms = words
         .and_then(|words| words.first())
         .and_then(|word| word.get("start"))
@@ -1087,6 +1204,76 @@ pub fn resample_linear(samples: &[f32], source_rate: u32, target_rate: u32) -> V
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn a_silent_ipv6_address_does_not_hold_up_ipv4() {
+        use std::{net::Ipv6Addr, time::Duration};
+        use tokio::{net::TcpStream, time::timeout};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        // `localhost` is ::1 and 127.0.0.1. The server listens on the second. Nobody accepts on the
+        // first, and once its queue is full, Macs drop new connections without an answer.
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let silent = tokio::net::TcpSocket::new_v6().unwrap();
+        silent.bind((Ipv6Addr::LOCALHOST, port).into()).unwrap();
+        let silent = silent.listen(1).unwrap();
+        let mut queue = Vec::new();
+        let answers = Duration::from_millis(200);
+        let connect = || timeout(answers, TcpStream::connect((Ipv6Addr::LOCALHOST, port)));
+        while let Ok(Ok(waiting)) = connect().await {
+            queue.push(waiting);
+        }
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = server.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap();
+        });
+        let request = format!("ws://localhost:{port}/audio").into_client_request();
+        timeout(
+            Duration::from_secs(4),
+            super::connect_socket(request.unwrap()),
+        )
+        .await
+        .expect("IPv4 is tried although IPv6 is still silent")
+        .unwrap();
+        server.await.unwrap();
+        drop((silent, queue));
+    }
+
+    #[tokio::test]
+    async fn secure_addresses_are_reached_with_tls_on_their_standard_port() {
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let request = |url: &str| url.into_client_request().unwrap();
+        assert_eq!(
+            super::http_address(&request("wss://audio.example/v1?language=en")),
+            "https://audio.example/v1?language=en"
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("wss://{}/audio", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.read_u8().await.unwrap()
+        });
+        assert!(super::connect_socket(request(&url)).await.is_err());
+        let first_byte = tokio::time::timeout(std::time::Duration::from_secs(4), server)
+            .await
+            .expect("the server is reached")
+            .unwrap();
+        assert_eq!(first_byte, 22, "a TLS handshake starts with 22");
+    }
+
+    #[tokio::test]
+    async fn a_failed_connection_names_the_reason_of_the_system() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/audio", closed.local_addr().unwrap());
+        drop(closed);
+        let request = url.into_client_request().unwrap();
+        let error = super::connect_socket(request).await.unwrap_err();
+        assert!(error.to_string().contains("os error"), "{error}");
+    }
 
     #[tokio::test]
     async fn rejected_api_key_is_a_terminal_error_not_a_reconnect() {
@@ -1416,16 +1603,15 @@ mod tests {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
+            let opened = std::time::Instant::now();
             let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
             ready_tx.send(()).unwrap();
-            let mut first = None;
             for _ in 0..20 {
                 let message = socket.next().await.unwrap().unwrap();
                 assert!(message.is_binary());
                 assert_eq!(message.len(), 1600);
-                first.get_or_insert_with(std::time::Instant::now);
             }
-            assert!(first.unwrap().elapsed() >= std::time::Duration::from_millis(900));
+            assert!(opened.elapsed() >= std::time::Duration::from_millis(900));
             socket
         });
         let (frames_tx, frames_rx) = flume::bounded(2);
@@ -1468,6 +1654,154 @@ mod tests {
             .unwrap()
             .unwrap();
         drop(socket);
+    }
+
+    /// Connects a managed stream to a local relay that accepts it after `opening`, which gets the
+    /// capture queue first. Returns the queue, the relay's socket and the stop signal.
+    async fn managed_call(
+        opening: impl FnOnce(&flume::Sender<AudioFrame>),
+    ) -> (
+        flume::Sender<AudioFrame>,
+        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        watch::Sender<bool>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (capture, frames) = flume::bounded(64);
+        let (stop_tx, stop) = watch::channel(false);
+        tokio::spawn(async move {
+            let (transcripts, _) = tokio::sync::mpsc::channel(4);
+            let url = format!("http://{address}");
+            let source = AudioSource::System;
+            stream_managed_transcription(
+                &url,
+                "id",
+                "token",
+                None,
+                None,
+                "en",
+                1,
+                frames,
+                stop,
+                transcripts,
+                source,
+            )
+            .await
+        });
+        let (stream, _) = listener.accept().await.unwrap();
+        opening(&capture);
+        let relay = tokio_tungstenite::accept_async(stream).await.unwrap();
+        (capture, relay, stop_tx)
+    }
+
+    fn captured_audio(milliseconds: usize) -> AudioFrame {
+        AudioFrame {
+            source: AudioSource::System,
+            samples: vec![0.0; milliseconds * 16],
+            sample_rate: 16_000,
+            channels: 1,
+            timestamp_ms: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_audio_catches_up_after_a_stall() {
+        let (capture, mut relay, _stop) = managed_call(|_| {}).await;
+        for busy_computer in [true, false] {
+            capture.send(captured_audio(50)).unwrap();
+            assert!(relay.next().await.unwrap().unwrap().is_binary());
+            // Either nothing runs for 600 ms, or only the capture device is late.
+            let stall = Duration::from_millis(600);
+            if busy_computer {
+                std::thread::sleep(stall);
+            } else {
+                tokio::time::sleep(stall).await;
+            }
+            for _ in 0..12 {
+                capture.send(captured_audio(50)).unwrap();
+            }
+            let resumed = Instant::now();
+            for _ in 0..12 {
+                assert!(relay.next().await.unwrap().unwrap().is_binary());
+            }
+            let behind = resumed.elapsed();
+            assert!(behind < Duration::from_millis(300), "{behind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_audio_captured_while_connecting_is_not_thrown_away() {
+        let (_capture, mut relay, _stop) = managed_call(|capture| {
+            for _ in 0..64 {
+                capture.send(captured_audio(20)).unwrap();
+            }
+        })
+        .await;
+        for chunk in 0..64 * 20 / 50 {
+            let sent = tokio::time::timeout(Duration::from_secs(1), relay.next()).await;
+            assert!(sent.is_ok(), "only {chunk} chunks were sent");
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_waits_for_the_final_text_of_the_last_words() {
+        let deepgram = r#"{"type":"Results","is_final":true,"channel":{"alternatives":[{"transcript":"on Friday"}]}}"#;
+        let assembly_ai = r#"{"type":"Turn","end_of_turn":true,"transcript":"on Friday"}"#;
+        for (provider, final_text) in [
+            (Some(StreamingProvider::Deepgram), deepgram),
+            (Some(StreamingProvider::AssemblyAi), assembly_ai),
+            (None, deepgram),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (_capture, frames) = flume::bounded(1);
+            let (stop_tx, stop) = watch::channel(false);
+            let (transcripts, mut words) = tokio::sync::mpsc::channel(4);
+            let source = AudioSource::Microphone;
+            let client = tokio::spawn(async move {
+                let Some(provider) = provider else {
+                    let url = format!("http://{address}");
+                    return stream_managed_transcription(
+                        &url,
+                        "id",
+                        "token",
+                        None,
+                        None,
+                        "en",
+                        1,
+                        frames,
+                        stop,
+                        transcripts,
+                        source,
+                    )
+                    .await;
+                };
+                let request = format!("ws://{address}").into_client_request().unwrap();
+                stream_provider_socket(request, provider, "en", frames, stop, transcripts, source)
+                    .await
+            });
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut server = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let live_text = final_text.replace("true", "false").replace(" Friday", "");
+            server.send(Message::Text(live_text.into())).await.unwrap();
+            assert_eq!(words.recv().await.unwrap().text, "on");
+            stop_tx.send(true).unwrap();
+            if provider.is_some() {
+                // A supplier finishes the last words when it is told that no more audio comes.
+                assert!(server.next().await.unwrap().unwrap().is_text());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = server.send(Message::Text(final_text.into())).await;
+            let _ = server.close(None).await;
+            let last = words.recv().await.map(|words| (words.text, words.kind));
+            assert!(
+                last.as_ref().is_some_and(
+                    |(text, kind)| text == "on Friday" && *kind != TranscriptEventKind::Interim
+                ),
+                "{provider:?} lost the last words: {last:?}"
+            );
+            client.await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1615,22 +1949,44 @@ mod tests {
     }
 
     #[test]
-    fn rejects_oversized_supplier_fields_and_bounds_event_and_turn_work() {
-        let message = |text: &str| {
-            serde_json::json!({"type":"Turn", "transcript":text, "end_of_turn":true}).to_string()
+    fn a_long_assembly_ai_turn_is_kept_and_cut_only_at_the_size_limit() {
+        let turn = |word: &str, count: usize| {
+            let words = (0..count).map(|index| {
+                let start = index * 400;
+                serde_json::json!({"text":word, "start":start, "end":start + 300, "confidence":0.9,
+                    "word_is_final":true})
+            });
+            let message = serde_json::json!({"type":"Turn", "end_of_turn":true,
+                "transcript":vec![word; count].join(" "), "words":words.collect::<Vec<_>>()});
+            let provider = StreamingProvider::AssemblyAi;
+            parse_provider_message(provider, &message.to_string(), "en", AudioSource::System)
         };
-        for text in [
-            "a".repeat(MAX_TRANSCRIPT_BYTES + 1),
-            "word ".repeat(MAX_TRANSCRIPT_WORDS + 1),
-        ] {
-            assert!(parse_provider_message(
-                StreamingProvider::AssemblyAi,
-                &message(&text),
-                "en",
-                AudioSource::Microphone
-            )
-            .is_none());
-        }
+        // Seven minutes without a pause.
+        let long = turn("word", 1_000).expect("a long turn is kept");
+        assert_eq!(long.text, vec!["word"; 1_000].join(" "));
+        assert_eq!(long.kind, TranscriptEventKind::TurnFinal);
+        let endless = turn("després", 1_200).expect("an endless turn is cut");
+        assert!((8_180..=MAX_TRANSCRIPT_BYTES).contains(&endless.text.len()));
+    }
+
+    #[test]
+    fn the_echo_of_a_long_turn_is_recognised() {
+        let now = Instant::now();
+        let speech = (0..700)
+            .map(|index| format!("w{index}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut reconciler = CrossStreamReconciler::new(true);
+        reconciler.push(transcript(AudioSource::System, &speech, 0, 280_000), now);
+        let echo = transcript(AudioSource::Microphone, &speech, 0, 280_000);
+        assert!(matches!(
+            reconciler.push(echo, now)[..],
+            [ReconciledTranscript::Suppressed { .. }]
+        ));
+    }
+
+    #[test]
+    fn rejects_oversized_supplier_fields_and_bounds_event_and_turn_work() {
         assert!(parse_provider_message(StreamingProvider::Deepgram,
             r#"{"type":"Results","start":1e100,"duration":1e100,"channel":{"alternatives":[{"transcript":"test"}]}}"#,
             "en", AudioSource::Microphone).is_none());
@@ -1786,6 +2142,22 @@ mod tests {
     }
 
     #[test]
+    fn auto_detect_takes_the_language_that_deepgram_heard() {
+        // The shape of a live answer. Deepgram lists the main language first.
+        let answer = r#"{"type":"Results","is_final":true,"channel":{"alternatives":[
+            {"transcript":"Buenos días.","confidence":0.99,"languages":["es","en"]}]}}"#;
+        for (configured, expected) in [("multi", "es"), ("ca", "ca")] {
+            let heard = parse_provider_message(
+                StreamingProvider::Deepgram,
+                answer,
+                configured,
+                AudioSource::System,
+            );
+            assert_eq!(heard.unwrap().language, expected);
+        }
+    }
+
+    #[test]
     fn exact_language_overrides_provider_detection() {
         assert_eq!(transcript_language("ca", Some("es")), "ca");
         assert_eq!(transcript_language("multi", Some("es")), "es");
@@ -1887,6 +2259,60 @@ mod tests {
                     .is_err());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn words_without_a_final_text_are_kept_when_the_meeting_stops() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(64);
+        let (_stop, stop) = watch::channel(true);
+        for (source, kind, text) in [
+            (AudioSource::System, TranscriptEventKind::Interim, "We"),
+            (
+                AudioSource::System,
+                TranscriptEventKind::TurnFinal,
+                "We agree",
+            ),
+            (
+                AudioSource::Microphone,
+                TranscriptEventKind::SegmentFinal,
+                "Let us sign",
+            ),
+            (AudioSource::Microphone, TranscriptEventKind::Interim, "on"),
+            (
+                AudioSource::Microphone,
+                TranscriptEventKind::Interim,
+                "on Friday",
+            ),
+        ] {
+            let event = LiveTranscript {
+                kind,
+                ..transcript(source, text, 0, 100)
+            };
+            sender.send(event).await.unwrap();
+        }
+        drop(sender);
+        let mut saved = Vec::new();
+        let save = |event| {
+            if let ReconciledTranscript::Emit(turn) = event {
+                saved.push(turn.text);
+            }
+        };
+        assemble_transcripts(receiver, stop, true, save, |_| {}, || {}).await;
+        assert_eq!(saved, ["We agree", "Let us sign on Friday"]);
+    }
+
+    #[test]
+    fn live_text_the_supplier_took_back_is_not_kept() {
+        let received_at = Instant::now();
+        let heard = || TimedTranscript {
+            transcript: transcript(AudioSource::Microphone, "a cough", 0, 100),
+            received_at,
+        };
+        let mut assembler = TurnAssembler::default();
+        let recent = assembler.finish_all([Some(heard()), None], received_at);
+        assert_eq!(recent.len(), 1);
+        let old = assembler.finish_all([Some(heard()), None], received_at + LIVE_TEXT_AGE);
+        assert!(old.is_empty());
     }
 
     #[test]

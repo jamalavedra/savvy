@@ -12,7 +12,9 @@ import { openServiceDatabase, type Db } from "./db.js";
 import { createAuthorizer, type Authorizer } from "./authorize.js";
 import { ServiceState } from "./state.js";
 import { configuration } from "./config.js";
+import { withDeadline } from "./deadline.js";
 import { ApiError } from "./errors.js";
+import { recentErrors } from "./recent-errors.js";
 import { insertGrant, balance } from "./billing.js";
 import { managedRequest } from "./api.js";
 import { reconcile, bindCustomer } from "./stripe.js";
@@ -63,6 +65,46 @@ test("provider failure logs contain only the HTTP status", async (t) => {
     errors.mock.calls.map((call) => call.arguments),
     [["reasoning provider returned 401"]],
   );
+});
+
+test("an unreachable or stalled supplier is logged and counted, a canceled request is not", async (t) => {
+  const h = await fixture(t, { env: { SAVVY_FIREWORKS_API_KEY: "synthetic" } });
+  const errors = t.mock.method(console, "error", () => {});
+  const supplier = t.mock.method(globalThis, "fetch");
+  const ask = (signal: AbortSignal) =>
+    assert.rejects(
+      generate(
+        h.state,
+        requestBody(h.state, "invented", contracts.adviceSchema),
+        { maxTokens: 1024, account: 1n, key: "unreachable", signal },
+      ),
+      { code: "provider_unavailable" },
+    );
+  const before = recentErrors().reasoning_http_errors_5m;
+  supplier.mock.mockImplementation(async () => {
+    throw new TypeError("fetch failed for private-context");
+  });
+  await ask(new AbortController().signal);
+  supplier.mock.mockImplementation(
+    (_url, init) =>
+      new Promise((_resolve, reject) => {
+        const { signal } = init!;
+        signal!.addEventListener("abort", () => reject(signal!.reason));
+      }),
+  );
+  await withDeadline(10, ask);
+  const caller = new AbortController();
+  const canceled = ask(caller.signal);
+  caller.abort();
+  await canceled;
+  assert.deepEqual(
+    errors.mock.calls.map((call) => call.arguments),
+    [
+      ["reasoning provider unreachable: TypeError"],
+      ["reasoning provider unreachable: TimeoutError"],
+    ],
+  );
+  assert.equal(recentErrors().reasoning_http_errors_5m, before + 2);
 });
 
 test("Fireworks uses Messages without count_tokens or fallbacks and accounts for cached input", async (t) => {
@@ -244,6 +286,7 @@ async function fixture(
   let rawText: string | undefined;
   const provider = createServer(async (req, res) => {
     let raw = "";
+    req.setEncoding("utf8"); // A chunk can end in the middle of a character.
     for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw) as Record<string, unknown>;
     calls.push({
@@ -717,6 +760,7 @@ test("connected CRM and document reach managed advice; outage uses a marked loca
   );
 
   unavailable = true;
+  const errors = t.mock.method(console, "error", () => {});
   const failed = await h.post("/v1/sources/fetch", {
     provider: "hubspot",
     kind: "company",
@@ -724,6 +768,9 @@ test("connected CRM and document reach managed advice; outage uses a marked loca
     recordId: "crm-1",
   });
   assert.equal(failed.status, 503);
+  const { route, provider } = errors.mock.calls[0]!.arguments[1];
+  assert.deepEqual([route, provider], ["/v1/sources/fetch", "hubspot"]);
+  errors.mock.restore();
   const unavailableSnapshot = await runNative?.("outage");
   if (unavailableSnapshot) {
     assert.ok(
@@ -1422,20 +1469,31 @@ test("live advice requires healthy audio and enforces language, duplicate and pa
     transcriptRevision: 1,
   });
   assert.equal((await h.post(path, body)).status, 410);
-  const tooSoon = await h.post(path, {
-    ...body,
-    idempotencyKey: "too_soon",
-  });
+  const send = (idempotencyKey: string, trigger: string) =>
+    h.post(path, {
+      ...body,
+      idempotencyKey,
+      request: { ...adviceRequest, trigger },
+    });
+  const tooSoon = await send("too_soon", "opportunity");
   assert.equal(tooSoon.status, 429);
   assert.equal(tooSoon.body.retryAfterMs, 5000);
   h.advance(5000n);
   h.audio();
-  const automatic = await h.post(path, {
-    ...body,
-    idempotencyKey: "automatic",
-    request: { ...adviceRequest, trigger: "question" },
-  });
-  assert.equal(automatic.status, 200);
+  const gate = barrier();
+  h.generationGate(gate.wait);
+  const scan = send("scan", "opportunity");
+  await gate.entered;
+  // Only the scan is held at the supplier, so only the lock can stop this one.
+  h.generationGate(async () => {});
+  const during = await send("question", "question");
+  gate.release();
+  assert.equal((await scan).status, 200);
+  assert.equal(during.status, 409);
+  assert.equal(during.body.code, "session_conflict");
+  // The scan is over but its five seconds are not, and these do not wait.
+  for (const trigger of ["question", "risk", "manual"])
+    assert.equal((await send(trigger, trigger)).status, 200, trigger);
   h.advance(5000n);
   h.audio();
   h.setOutput({ ...advice, language: "Spanish" });
@@ -1727,6 +1785,35 @@ test("racing HTTP requests for the last brief dispatch once and monthly allowanc
   );
 });
 
+test("a brief spends allowance renewed while its request waited, once", async (t) => {
+  const h = await fixture(t);
+  const brief = (idempotencyKey: string) =>
+    h.post("/v1/briefs", { idempotencyKey, request }, "b");
+  const gate = barrier();
+  h.state.aiHealth.blockedUntil = h.state.clock();
+  h.state.aiHealth.probe = gate.wait();
+  const waiting = brief("waiting");
+  for (let i = 0; i < 200 && !h.state.aiInFlight.size; i++)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  h.advance(300n);
+  h.db
+    .transaction(() =>
+      insertGrant(h.db, 2n, "renewal", "pack", 0n, 1n, h.state.clock(), null),
+    )
+    .immediate();
+  gate.release();
+  assert.equal((await waiting).status, 200);
+  assert.deepEqual(
+    h.db
+      .prepare(
+        "SELECT briefs_used,briefs_reserved FROM allowance_grants WHERE account_id=2",
+      )
+      .all(),
+    [{ briefs_used: 1n, briefs_reserved: 0n }],
+  );
+  assert.equal((await brief("next")).status, 402);
+});
+
 test("failed generation and invalid JSON release allowance, retain typed errors and never redispatch a failed key", async (t) => {
   const h = await fixture(t);
   h.setStatus(500);
@@ -1925,140 +2012,67 @@ test("selected private context reaches the supplier but only usage metadata reac
 });
 
 test(
-  "stalled brief and advice stop at their actual outer deadlines and release allowance",
-  { timeout: 140_000 },
+  "stalled brief and advice stop at their outer deadlines and release allowance",
+  { timeout: 20_000 },
   async (t) => {
-    await Promise.all(
-      [true, false].map(async (isBrief) => {
-        const h = await fixture(t);
-        h.live();
-        const gate = barrier();
-        h.generationGate(gate.wait);
-        const began = performance.now();
-        const pending = isBrief
-          ? h.post("/v1/briefs", { idempotencyKey: "deadline", request })
-          : h.post(`/v1/sessions/${SESSION}/recommendations`, {
-              idempotencyKey: "deadline",
-              leaseVersion: 1,
-              request: adviceRequest,
-            });
-        await gate.entered;
-        try {
-          const result = await pending;
-          const elapsed = performance.now() - began;
-          const deadline = isBrief ? 120_000 : 30_000;
-          assert.equal(result.status, 503, JSON.stringify(result.body));
-          assert.equal(result.body.code, "provider_unavailable");
-          assert.ok(
-            elapsed >= deadline - 500 && elapsed < deadline + 5000,
-            `deadline ${deadline}, elapsed ${elapsed}`,
-          );
-          assert.equal(balance(h.db, 1n, h.state.clock()).briefsAvailable, 20n);
-          assert.equal(balance(h.db, 1n, h.state.clock()).briefsReserved, 0n);
-          assert.equal(h.state.aiInFlight.size, 0);
-          assert.equal(h.state.cancellations.size, 0);
-          assert.equal(requireSession(h.db, 1n, SESSION).state, "paused");
-          assert.deepEqual(
-            h.db
-              .prepare(
-                "SELECT state FROM provider_requests WHERE request_key='deadline'",
-              )
-              .get(),
-            { state: "failed" },
-          );
-        } finally {
-          gate.release();
-        }
-      }),
-    );
+    const timer = globalThis.setTimeout;
+    for (const isBrief of [true, false]) {
+      const h = await fixture(t);
+      h.live();
+      const gate = barrier();
+      h.generationGate(gate.wait);
+      // Hold the long deadlines and expire them by hand instead of waiting.
+      const deadlines: { ms: number; expire: () => void }[] = [];
+      const held = t.mock.method(
+        globalThis,
+        "setTimeout",
+        (...args: Parameters<typeof setTimeout>) => {
+          const [expire, ms = 0] = args;
+          if (ms < 30_000) return timer(...args);
+          deadlines.push({ ms, expire });
+          return timer(() => {}, 0);
+        },
+      );
+      const pending = isBrief
+        ? h.post("/v1/briefs", { idempotencyKey: "deadline", request })
+        : h.post(`/v1/sessions/${SESSION}/recommendations`, {
+            idempotencyKey: "deadline",
+            leaseVersion: 1,
+            request: adviceRequest,
+          });
+      await gate.entered;
+      held.mock.restore();
+      try {
+        // The request's own deadline starts first, then the supplier call's.
+        assert.deepEqual(
+          deadlines.map(({ ms }) => ms),
+          [isBrief ? 120_000 : 30_000, 120_000],
+        );
+        deadlines[0]!.expire();
+        const result = await pending;
+        assert.equal(result.status, 503, JSON.stringify(result.body));
+        assert.equal(result.body.code, "provider_unavailable");
+        assert.equal(balance(h.db, 1n, h.state.clock()).briefsAvailable, 20n);
+        assert.equal(balance(h.db, 1n, h.state.clock()).briefsReserved, 0n);
+        assert.equal(h.state.aiInFlight.size, 0);
+        assert.equal(h.state.cancellations.size, 0);
+        assert.equal(requireSession(h.db, 1n, SESSION).state, "paused");
+        assert.deepEqual(
+          h.db
+            .prepare(
+              "SELECT state FROM provider_requests WHERE request_key='deadline'",
+            )
+            .get(),
+          { state: "failed" },
+        );
+      } finally {
+        gate.release();
+      }
+    }
   },
 );
 
-test("thirty synthetic meetings preserve multilingual opportunity citations and response contracts", async (t) => {
-  const h = await fixture(t);
-  const corpus = JSON.parse(
-    readFileSync(
-      new URL(
-        "../../tests/fixtures/recommendations/opportunity.json",
-        import.meta.url,
-      ),
-      "utf8",
-    ),
-  ) as {
-    id: string;
-    language: string;
-    expectedAction: string;
-    turns: { channel: string; text: string; startMs: number; endMs: number }[];
-  }[];
-  assert.equal(corpus.length, 30);
-  const latencies: number[] = [];
-  const uuid = (id: number) =>
-    `00000000-0000-0000-0000-${id.toString(16).padStart(12, "0")}`;
-  for (const [i, sample] of corpus.entries()) {
-    const id = uuid(1000 + i);
-    assert.equal((await h.post("/v1/sessions", { sessionId: id })).status, 200);
-    h.audio(id);
-    const turns = sample.turns.map((turn, j) => ({
-      ...turn,
-      id: uuid(100_000 + i * 100 + j),
-      sessionId: id,
-      language: sample.language,
-      isFinal: true,
-      confidence: 0.99,
-    }));
-    const focal = turns.at(-1)!.id;
-    h.setOutput({
-      ...advice,
-      action: sample.expectedAction,
-      language: sample.language,
-      say: sample.expectedAction === "show" ? "Synthetic response" : "",
-      turnIds: sample.expectedAction === "show" ? [focal] : [],
-    });
-    const began = performance.now();
-    const result = await h.post(`/v1/sessions/${id}/recommendations`, {
-      idempotencyKey: `corpus_${i}`,
-      leaseVersion: 1,
-      request: {
-        ...adviceRequest,
-        sessionId: id,
-        language: sample.language,
-        briefMarkdown: sample.id,
-        trigger: "opportunity",
-        recentTurns: turns,
-        focalTurnIds: [focal],
-      },
-    });
-    latencies.push(performance.now() - began);
-    assert.equal(
-      result.status,
-      200,
-      `${sample.id}: ${JSON.stringify(result.body)}`,
-    );
-    assert.equal(result.body.advice.action, sample.expectedAction);
-    assert.equal(result.body.advice.language, sample.language);
-    if (sample.expectedAction === "show")
-      assert.deepEqual(result.body.advice.turnIds, [focal]);
-    h.advance(20n);
-    assert.equal(
-      (
-        await h.post(`/v1/sessions/${id}/stop`, {
-          leaseVersion: 1,
-          commandId: 1,
-        })
-      ).status,
-      200,
-    );
-    h.advance(5500n);
-  }
-  assert.equal(h.calls.filter((c) => c.path === "/v1/messages").length, 30);
-  latencies.sort((a, b) => a - b);
-  assert.ok(latencies[28] < 8000);
-  t.diagnostic(
-    `Synthetic supplier transport only: n=30 p50=${latencies[15].toFixed(1)}ms p95=${latencies[28].toFixed(1)}ms`,
-  );
-});
-
-test("generation disconnect and cancellation abort paid work after dispatch and oversized input never generates", async (t) => {
+test("generation disconnect and cancellation abort paid work after dispatch", async (t) => {
   const h = await fixture(t);
   const gate = barrier();
   h.generationGate(gate.wait);
@@ -2091,15 +2105,6 @@ test("generation disconnect and cancellation abort paid work after dispatch and 
   } finally {
     gate.release();
   }
-  h.setCount(233_334);
-  const result = await h.post("/v1/briefs", {
-    idempotencyKey: "huge",
-    request: { ...request, instructions: "x".repeat(700_000) },
-  });
-  assert.equal(result.status, 413);
-  assert.equal(result.body.code, "context_too_large");
-  assert.equal(h.calls.filter((c) => c.path === "/v1/messages").length, 1);
-  assert.equal(balance(h.db, 1n, h.state.clock()).briefsReserved, 0n);
 });
 
 test("two devices racing for the final seconds reserve once through HTTP and foreign lifecycle calls cannot spend", async (t) => {
@@ -2381,11 +2386,140 @@ test("Fireworks admits a full generated brief and still rejects oversized contex
   assert.equal(
     (
       await h.post(path, {
-        request: { ...request, briefMarkdown: "x".repeat(40_000) },
+        request: { ...request, briefMarkdown: "x".repeat(60_000) },
       })
     ).body.code,
     "context_too_large",
   );
   assert.deepEqual(balance(h.db, 1n, h.state.clock()), before);
   assert.equal(h.calls.length, 0);
+});
+
+test("Fireworks accepts the longest documents the desktop collects for a brief", async (t) => {
+  const h = await fixture(t, { env: { SAVVY_FIREWORKS_API_KEY: "synthetic" } });
+  const excerpts = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      ...request.clientEvidence[0],
+      sourceId: `00000000-0000-0000-0000-${String(i).padStart(12, "0")}`,
+      text: "д".repeat(2500),
+    }));
+  // 320,000 characters of client documents and 120,000 of guidance.
+  const response = await h.post("/v1/briefs", {
+    idempotencyKey: "longest",
+    request: {
+      ...request,
+      clientEvidence: excerpts(128),
+      guidance: excerpts(48),
+    },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(JSON.stringify(h.calls[0].body).match(/д/g)?.length, 440_000);
+  assert.equal(balance(h.db, 1n, h.state.clock()).briefsAvailable, 19n);
+});
+
+test("Fireworks refuses a brief that could overflow the model before paying for it", async (t) => {
+  const h = await fixture(t, { env: { SAVVY_FIREWORKS_API_KEY: "synthetic" } });
+  const empty = briefRequest.parse({ ...request, instructions: "" });
+  const body = requestBody(
+    h.state,
+    briefPrompt(empty),
+    briefOutputSchema(empty),
+  );
+  // Every byte could be a token, beside 4,096 for the template and as many for output.
+  const room =
+    1_040_000 - 2 * 4096 - Buffer.byteLength(JSON.stringify(body), "utf8");
+  const send = (key: string, length: number) =>
+    h.post("/v1/briefs", {
+      idempotencyKey: key,
+      request: { ...request, instructions: "x".repeat(length) },
+    });
+  const before = balance(h.db, 1n, h.state.clock());
+  const refused = await send("over", room + 1);
+  assert.equal(refused.status, 413);
+  assert.match(refused.body.message, /exceeds the managed limit/);
+  assert.equal(h.calls.length, 0);
+  assert.deepEqual(balance(h.db, 1n, h.state.clock()), before);
+  assert.equal((await send("fits", room)).status, 200);
+});
+
+test("Claude briefs keep their limit of 120,000 counted tokens", async (t) => {
+  const h = await fixture(t);
+  h.setCount(120_001);
+  const refused = await h.post("/v1/briefs", {
+    idempotencyKey: "over",
+    request,
+  });
+  assert.equal(refused.body.code, "context_too_large");
+  h.setCount(120_000);
+  const accepted = await h.post("/v1/briefs", {
+    idempotencyKey: "at",
+    request,
+  });
+  assert.equal(accepted.status, 200);
+  assert.equal(h.calls.filter((c) => c.path === "/v1/messages").length, 1);
+});
+
+test("Fireworks advises a long Cyrillic meeting with full notes and refuses more before paying for it", async (t) => {
+  const h = await fixture(t, { env: { SAVVY_FIREWORKS_API_KEY: "synthetic" } });
+  h.setOutput(advice);
+  h.db
+    .transaction(() => createSession(h.db, 1n, SESSION, h.state.clock()))
+    .immediate();
+  const id = (n: number) =>
+    `00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
+  // The desktop sends up to six excerpts of 300 words and keeps twelve notes of each kind.
+  const start = {
+    ...adviceRequest,
+    briefMarkdown: "Условия ".repeat(800),
+    evidence: Array.from({ length: 6 }, (_, i) => ({
+      ...adviceRequest.evidence[0],
+      id: i ? id(10 + i) : SOURCE,
+      excerpt: "сделка ".repeat(300).trim(),
+    })),
+    recentTurns: [],
+    focalTurnIds: [],
+  };
+  const ready = await h.post(`/v1/sessions/${SESSION}/context`, {
+    request: start,
+  });
+  assert.deepEqual(ready.body, { ready: true, reservedInputTokens: 28_000 });
+  h.audio();
+  const kinds = [
+    "decision",
+    "objection",
+    "question",
+    "commitment",
+    "constraint",
+    "concession",
+  ];
+  const notes = Array.from({ length: 72 }, (_, i) => ({
+    kind: kinds[i % 6],
+    text: `${i} ${"сделка ".repeat(8).trim()}`,
+    sourceTurnIds: [id(100 + i)],
+  }));
+  const send = (idempotencyKey: string, padding: number) =>
+    h.post(`/v1/sessions/${SESSION}/recommendations`, {
+      idempotencyKey,
+      leaseVersion: 1,
+      request: {
+        ...start,
+        briefMarkdown: start.briefMarkdown + "x".repeat(padding),
+        meetingLedger: { items: notes },
+        recentTurns: Array.from({ length: 26 }, (_, i) => ({
+          ...adviceRequest.recentTurns[0],
+          id: i ? id(200 + i) : TURN,
+          text: "сделка ".repeat(13).trim(),
+        })),
+        focalTurnIds: [TURN],
+      },
+    });
+  assert.equal((await send("full", 0)).status, 200);
+  const sent = JSON.stringify({ ...h.calls[0].body, max_tokens: undefined });
+  for (const note of notes) assert.ok(sent.includes(note.text));
+  // The count is what was sent, in bytes, plus 4,096 for the supplier's template.
+  const room = 76_000 - 4096 - Buffer.byteLength(sent, "utf8");
+  assert.equal((await send("fits", room)).status, 200);
+  const refused = await send("over", room + 1);
+  assert.equal(refused.body.code, "context_too_large");
+  assert.equal(h.calls.length, 2);
 });

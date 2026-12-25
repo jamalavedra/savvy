@@ -169,6 +169,11 @@ export function cancelRequest(
   state.cancellations.get(account)?.get(key)?.controller.abort();
   return { canceled: true };
 }
+// On Fireworks the input check counts bytes, never fewer than the tokens, so this
+// always fits GLM-5.3's 1,040,000-token window beside the 4,096 a brief may generate.
+// The desktop sends up to 1 MiB; slide decks and non-Latin text come close to that.
+const briefInputLimit = (state: ServiceState) =>
+  state.config.aiProvider === "fireworks" ? 1_040_000 - 4096 : 120_000;
 export async function postBrief(
   state: ServiceState,
   account: bigint,
@@ -240,6 +245,8 @@ export async function postBrief(
     state.db
       .transaction(() => {
         state.requireAssistance();
+        // A renewal recorded during the waits above is only valid from then on.
+        const now = state.clock();
         reserveBrief(
           state.db,
           account,
@@ -260,7 +267,7 @@ export async function postBrief(
     signal = AbortSignal.any([signal, controller.signal]);
     let brief;
     try {
-      await checkInput(state, upstream, 120_000, signal);
+      await checkInput(state, upstream, briefInputLimit(state), signal);
       brief = validateBrief(
         await generate(state, upstream, {
           maxTokens: 4096,
@@ -358,10 +365,13 @@ export function completeRequest(
       "recommendation canceled before completion",
     );
 }
-// Reserve 8,000 input tokens for live transcript/ledger. Fireworks uses a
-// conservative byte bound, so leave enough room for a full generated brief.
-const adviceInputLimit = (state: ServiceState) =>
-  state.config.aiProvider === "fireworks" ? 40_000 : 24_000;
+// The start check leaves room for what a meeting adds later: its notes and the last
+// 90 seconds of talk. Fireworks counts bytes, not tokens. In replayed meetings those
+// two grew to 24,000 in English and 28,000 in Russian.
+const adviceInputLimits = (state: ServiceState) =>
+  state.config.aiProvider === "fireworks"
+    ? { start: 48_000, live: 76_000 }
+    : { start: 16_000, live: 24_000 };
 const adviceRequestBody = (
   state: ServiceState,
   request: z.infer<typeof adviceRequest>,
@@ -420,14 +430,10 @@ export async function checkMeetingContext(
         ),
       )
       .immediate();
-    await checkInput(
-      state,
-      adviceRequestBody(state, request),
-      adviceInputLimit(state) - 8_000,
-      signal,
-    );
+    const { start, live } = adviceInputLimits(state);
+    await checkInput(state, adviceRequestBody(state, request), start, signal);
     active();
-    return { ready: true, reservedInputTokens: 8_000 };
+    return { ready: true, reservedInputTokens: live - start };
   } finally {
     state.aiInFlight.delete(account);
   }
@@ -498,7 +504,13 @@ export async function recommend(
               ? (attempts.first ?? now) + 3_600_000n - now
               : 1n,
           );
-        if (attempts.last !== null && now - attempts.last < 5000n)
+        // Only background scans wait. Someone is waiting on any other request, and
+        // the one-request lock and the hourly limit still bound those.
+        if (
+          body.request.trigger === "opportunity" &&
+          attempts.last !== null &&
+          now - attempts.last < 5000n
+        )
           throw new ApiError(
             "rate_limited",
             "advice delayed",
@@ -528,7 +540,7 @@ export async function recommend(
     signal = AbortSignal.any([signal, controller.signal]);
     try {
       const upstream = adviceRequestBody(state, body.request);
-      await checkInput(state, upstream, adviceInputLimit(state), signal);
+      await checkInput(state, upstream, adviceInputLimits(state).live, signal);
       const advice = validateAdvice(
         await generate(state, upstream, {
           maxTokens: 1024,

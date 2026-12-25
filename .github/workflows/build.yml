@@ -100,10 +100,9 @@ jobs:
         if: inputs.sign-binaries && runner.os == 'macOS'
         run: |
           set -euo pipefail
+          # awk succeeds without a match, so the check below can explain what is missing.
           CERT_ID=$(security find-identity -v -p codesigning build.keychain \
-            | grep "Developer ID Application" \
-            | awk -F'"' '{print $2}' \
-            | head -1)
+            | awk -F'"' '/Developer ID Application/ && !seen++ { print $2 }')
           if [[ -z "$CERT_ID" ]]; then
             echo "No 'Developer ID Application' certificate found in the keychain." >&2
             exit 1
