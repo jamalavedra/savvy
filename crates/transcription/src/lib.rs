@@ -483,10 +483,8 @@ impl TurnAssembler {
             TranscriptEventKind::UtteranceEnd => self.finish(event.source),
             TranscriptEventKind::SegmentFinal | TranscriptEventKind::TurnFinal => {
                 let source = event.source;
-                // Someone is waiting for the answer to their question, and suppliers only end a
-                // turn at once when they hear a pause.
-                let asks = source == AudioSource::System && event.text.ends_with('?');
-                let complete = asks || event.kind == TranscriptEventKind::TurnFinal;
+                // Suppliers only end a turn at once when they hear a pause.
+                let complete = event.asks() || event.kind == TranscriptEventKind::TurnFinal;
                 let pending = self.pending_mut(source);
                 if pending.is_none() {
                     *pending = Some(PendingTurn {
