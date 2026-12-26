@@ -24,6 +24,9 @@ const KINDS: Record<string, readonly string[]> = Object.fromEntries(
   CATALOG.map((entry) => [entry.id, entry.kinds]),
 );
 
+/** One below the six connections that a request to a Worker may have waiting at once. */
+const NOTION_READS_AT_ONCE = 5;
+
 type RecordPreview = {
   provider: Provider;
   kind: string;
@@ -233,6 +236,55 @@ function base64Text(value: string): string {
 function outlookText(message: Record<string, unknown>): string {
   const { contentType, content } = record(message.body ?? {});
   return contentType === "text" ? str(content) : cleanHtml(str(content));
+}
+/** A Notion block's own text, or null for a type that has none. */
+function notionText(block: Record<string, unknown>): string | null {
+  const type = str(block.type);
+  const inner = record(block[type] ?? {});
+  const rich = list(inner.rich_text ?? [])
+    .map((part) => str(part.plain_text))
+    .join("");
+  if (rich) return rich;
+  if (type === "table_row")
+    return (Array.isArray(inner.cells) ? inner.cells : [])
+      .map((cell) =>
+        list(cell)
+          .map((part) => str(part.plain_text))
+          .join(""),
+      )
+      .join(" | ");
+  if (
+    !Array.isArray(inner.rich_text) &&
+    !["paragraph", "divider", "table"].includes(type)
+  )
+    throw new ApiError(
+      "invalid_request",
+      `unsupported Notion block: ${type}`,
+      undefined,
+      422,
+    );
+  return null;
+}
+/** Blocks of a Notion page that take one request: up to 100 below the page or a block. */
+type NotionPart = { id: string; depth: number; cursor: string };
+/** What is known of a Notion page, in its order. */
+type NotionItem = { text: string | null } | NotionPart | { refusal: unknown };
+
+/** The lines and unread parts of a Notion page, up to the first refusal in it. */
+function notionProgress(page: NotionItem[]) {
+  const lines: string[] = [];
+  const unread: NotionPart[] = [];
+  let refusal: unknown;
+  let blocks = 0;
+  for (const item of page) {
+    if ("id" in item) unread.push(item);
+    else if ("refusal" in item) refusal = item.refusal;
+    else if (++blocks > 200)
+      refusal = new ApiError("context_too_large", "page has too many blocks");
+    else if (item.text !== null) lines.push(item.text);
+    if (refusal) break;
+  }
+  return { lines, unread, refusal };
 }
 /** A thread's messages. One without text, such as a lone attachment, is marked. */
 function threadText(messages: string[]): string {
@@ -774,6 +826,73 @@ export class ComposioSources {
             ) || null,
     };
   }
+  /** Reads one part of a Notion page. A refusal takes its place in the page's order. */
+  private async readNotionPart(account: bigint, part: NotionPart) {
+    const items: NotionItem[] = [];
+    try {
+      if (part.depth > 8)
+        throw new ApiError(
+          "context_too_large",
+          "page nesting exceeds the import limit",
+        );
+      const blocks = await this.proxy(
+        account,
+        "notion",
+        `/v1/blocks/${encodeURIComponent(part.id)}/children`,
+        "GET",
+        [
+          { in: "query", name: "page_size", value: 100 },
+          ...(part.cursor
+            ? [
+                {
+                  in: "query" as const,
+                  name: "start_cursor",
+                  value: part.cursor,
+                },
+              ]
+            : []),
+        ],
+      );
+      for (const block of list(blocks.results)) {
+        const item: NotionItem = { text: null };
+        items.push(item); // First, because a refused block counts as well.
+        item.text = notionText(block);
+        if (block.has_children)
+          items.push({ id: str(block.id), depth: part.depth + 1, cursor: "" });
+      }
+      const cursor = str(blocks.next_cursor);
+      if (cursor) items.push({ ...part, cursor });
+    } catch (refusal) {
+      items.push({ refusal });
+    }
+    return items;
+  }
+  /**
+   * The lines of a Notion page that starts with `page`. Everything indented takes a request
+   * of its own, so several are read at once, but the page's order decides what is asked for
+   * next and which refusal counts.
+   */
+  private async notionLines(account: bigint, page: NotionItem[]) {
+    const reading = new Map<NotionPart, Promise<void>>();
+    for (;;) {
+      const { lines, unread, refusal } = notionProgress(page);
+      if (!unread.length) {
+        if (refusal) throw refusal;
+        return lines;
+      }
+      const next = unread
+        .filter((part) => !reading.has(part))
+        .slice(0, NOTION_READS_AT_ONCE - reading.size);
+      for (const part of next) {
+        const read = this.readNotionPart(account, part).then((items) => {
+          page.splice(page.indexOf(part), 1, ...items);
+          reading.delete(part);
+        });
+        reading.set(part, read);
+      }
+      await Promise.race(reading.values());
+    }
+  }
   async fetch(account: bigint, body: Record<string, unknown>) {
     this.limit(account, "fetch", 30n);
     const name = releasedProvider(body.provider),
@@ -932,6 +1051,12 @@ export class ComposioSources {
           "thread has more than 50 messages",
         );
     } else if (name === "notion") {
+      // Asked for together. If the blocks are refused, that waits until the page is fine.
+      const top = this.readNotionPart(account, {
+        id: recordId,
+        depth: 0,
+        cursor: "",
+      });
       data = await this.proxy(
         account,
         name,
@@ -950,77 +1075,8 @@ export class ComposioSources {
       );
       modifiedAt = str(data.last_edited_time) || null;
       url = str(data.url);
-      let count = 0;
-      const readBlocks = async (
-        id: string,
-        depth: number,
-      ): Promise<string[]> => {
-        if (depth > 8)
-          throw new ApiError(
-            "context_too_large",
-            "page nesting exceeds the import limit",
-          );
-        const lines: string[] = [];
-        let cursor = "";
-        do {
-          const blocks = await this.proxy(
-            account,
-            name,
-            `/v1/blocks/${encodeURIComponent(id)}/children`,
-            "GET",
-            [
-              { in: "query", name: "page_size", value: 100 },
-              ...(cursor
-                ? [
-                    {
-                      in: "query" as const,
-                      name: "start_cursor",
-                      value: cursor,
-                    },
-                  ]
-                : []),
-            ],
-          );
-          for (const block of list(blocks.results)) {
-            if (++count > 200)
-              throw new ApiError(
-                "context_too_large",
-                "page has too many blocks",
-              );
-            const type = str(block.type);
-            const inner = record(block[type] ?? {});
-            const rich = list(inner.rich_text ?? [])
-              .map((part) => str(part.plain_text))
-              .join("");
-            if (rich) lines.push(rich);
-            else if (type === "table_row")
-              lines.push(
-                (Array.isArray(inner.cells) ? inner.cells : [])
-                  .map((cell) =>
-                    list(cell)
-                      .map((part) => str(part.plain_text))
-                      .join(""),
-                  )
-                  .join(" | "),
-              );
-            else if (
-              !Array.isArray(inner.rich_text) &&
-              !["paragraph", "divider", "table"].includes(type)
-            )
-              throw new ApiError(
-                "invalid_request",
-                `unsupported Notion block: ${type}`,
-                undefined,
-                422,
-              );
-            if (block.has_children)
-              lines.push(...(await readBlocks(str(block.id), depth + 1)));
-          }
-          cursor = str(blocks.next_cursor);
-        } while (cursor);
-        return lines;
-      };
-      content = sourceText((await readBlocks(recordId, 0)).join("\n\n"));
+      const lines = await this.notionLines(account, await top);
+      content = sourceText(lines.join("\n\n"));
     } else {
       data = await this.proxy(
         account,
