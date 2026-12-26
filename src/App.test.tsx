@@ -1769,6 +1769,32 @@ describe("App", () => {
     expect(mergeTranscriptTurn([reply], sentence)).toEqual([sentence, reply]);
   });
 
+  it("keeps a reply that repeats the other side's words, but not a late echo", () => {
+    const turn = (
+      channel: "selfSpeaker" | "other",
+      text: string,
+      startMs: number,
+      endMs: number,
+    ) =>
+      ({
+        id: channel,
+        sessionId: "meeting",
+        channel,
+        text,
+        startMs,
+        endMs,
+        isFinal: true,
+      }) as never;
+    const theirs = turn("other", "Two weeks is fine.", 9_000, 10_700);
+    const reply = "Two weeks is fine, great.";
+    expect(
+      mergeTranscriptTurn([theirs], turn("selfSpeaker", reply, 12_300, 16_000)),
+    ).toHaveLength(2);
+    expect(
+      mergeTranscriptTurn([theirs], turn("selfSpeaker", reply, 12_100, 16_000)),
+    ).toEqual([theirs]);
+  });
+
   it("does not repeat a finalized prefix in cumulative interim speech", () => {
     const final: TranscriptTurn = {
       id: "final",
@@ -2194,6 +2220,42 @@ describe("App", () => {
     expect(screen.getByText("Live recommendation")).toBeVisible();
     fireEvent.click(dismiss);
     expect(screen.queryByText("Live recommendation")).not.toBeInTheDocument();
+    window.history.replaceState({}, "", "/");
+  });
+
+  it("leaves a pinned or dismissed warning alone when questions repeat it", async () => {
+    const { snapshot, session } = await stubTauri();
+    window.history.replaceState({}, "", "/?overlay=1");
+    render(<App />);
+    await emitTauri("meeting://session", session);
+    const start = (generationId: number, trigger: "risk" | "question") =>
+      emitTauri("meeting://event", {
+        type: "recommendationStarted",
+        sessionId: session.id,
+        sequence: generationId,
+        generationId,
+        transcriptRevision: generationId,
+        trigger,
+        local: {
+          ...snapshot.latestRecommendation!,
+          id: `warning-${generationId}`,
+          sessionId: session.id,
+          trigger: "risk",
+          sourceTurnIds: ["red-line-turn"],
+          lifecycle: "local",
+        },
+      } satisfies MeetingEvent);
+
+    await start(1, "risk");
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Keep recommendation open" }),
+    );
+    await start(2, "question");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Dismiss recommendation" }),
+    );
+    await start(3, "question");
+    expect(document.querySelector(".recommendation-card")).toBeNull();
     window.history.replaceState({}, "", "/");
   });
 
