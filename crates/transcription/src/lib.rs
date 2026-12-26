@@ -481,7 +481,10 @@ impl TurnAssembler {
             TranscriptEventKind::UtteranceEnd => self.finish(event.source),
             TranscriptEventKind::SegmentFinal | TranscriptEventKind::TurnFinal => {
                 let source = event.source;
-                let complete = event.kind == TranscriptEventKind::TurnFinal;
+                // Someone is waiting for the answer to their question, and suppliers only end a
+                // turn at once when they hear a pause.
+                let asks = source == AudioSource::System && event.text.ends_with('?');
+                let complete = asks || event.kind == TranscriptEventKind::TurnFinal;
                 let pending = self.pending_mut(source);
                 if pending.is_none() {
                     *pending = Some(PendingTurn {
@@ -2650,6 +2653,30 @@ mod tests {
             .expect("completed turn");
         assert_eq!(turn.text, "bon dia com estàs?");
         assert_eq!(turn.kind, TranscriptEventKind::TurnFinal);
+    }
+
+    #[test]
+    fn only_a_final_question_of_theirs_ends_a_turn_without_a_pause() {
+        use TranscriptEventKind::{Interim, SegmentFinal, TurnFinal};
+        for (source, kind, text, ends) in [
+            (AudioSource::System, SegmentFinal, "How much?", true),
+            (AudioSource::System, SegmentFinal, "Why? It is late.", false),
+            (AudioSource::System, TurnFinal, "It is late.", true),
+            // Live text can still lose its question mark.
+            (AudioSource::System, Interim, "How much?", false),
+            // Nobody answers the user's own questions, and their turns wait for echoes.
+            (AudioSource::Microphone, SegmentFinal, "How much?", false),
+        ] {
+            let mut assembler = TurnAssembler::default();
+            let mut hear = |kind, text| {
+                let event = transcript(source, text, 0, 100);
+                assembler.push(LiveTranscript { kind, ..event })
+            };
+            assert!(hear(SegmentFinal, "We like it.").is_none());
+            let turn = hear(kind, text).map(|turn| turn.text);
+            let expected = ends.then(|| format!("We like it. {text}"));
+            assert_eq!(turn, expected, "{source:?} {kind:?} {text}");
+        }
     }
 
     fn transcript(source: AudioSource, text: &str, start_ms: u64, end_ms: u64) -> LiveTranscript {
