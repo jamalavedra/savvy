@@ -129,6 +129,15 @@ pub struct MicrophoneCapture {
 /// Takes the message for the user when a recording ends before its meeting.
 type RecordingFailed = Arc<dyn Fn(String) + Send + Sync>;
 
+/// How long to wait before system audio is opened again after a try that failed. The hosted service
+/// gives up on a silent stream after five seconds.
+#[cfg(target_os = "macos")]
+const REOPEN_EVERY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1_000 });
+/// How often macOS may refuse that although a display is there. Without the permission, every try
+/// can bring up its dialog.
+#[cfg(target_os = "macos")]
+const MAX_REFUSALS: u32 = 5;
+
 #[cfg(target_os = "macos")]
 pub struct SystemAudioCapture {
     stream: Option<SCStream>,
@@ -137,6 +146,14 @@ pub struct SystemAudioCapture {
     level: Arc<AtomicU32>,
     sender: Sender<AudioFrame>,
     receiver: Receiver<AudioFrame>,
+    /// When the first stream was opened. The transcription needs times that count on, so a stream
+    /// that takes over keeps it.
+    started: Option<Instant>,
+    ended_by_user: Arc<std::sync::atomic::AtomicBool>,
+    /// How to open a stream. Tests replace it.
+    open: fn(&mut Self) -> Result<(), AudioError>,
+    /// Hands over the capture that takes over from one that macOS ended.
+    successor: Option<Receiver<Self>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -163,6 +180,10 @@ impl SystemAudioCapture {
             level: Arc::new(AtomicU32::new(0)),
             sender,
             receiver,
+            started: None,
+            ended_by_user: Arc::default(),
+            open: Self::start,
+            successor: None,
         }
     }
 
@@ -185,7 +206,11 @@ impl SystemAudioCapture {
 
     fn error_handler(&self) -> impl SCStreamDelegateTrait {
         let errors = self.last_error.clone();
+        let by_user = self.ended_by_user.clone();
         screencapturekit::stream::delegate_trait::ErrorHandler::new(move |error| {
+            let user_stopped = screencapturekit::error::SCStreamErrorCode::UserStopped;
+            let stopped = error.stream_error_code() == Some(user_stopped);
+            by_user.store(stopped, Ordering::Relaxed);
             if let Ok(mut slot) = errors.lock() {
                 *slot = Some(error.to_string());
             }
@@ -194,6 +219,62 @@ impl SystemAudioCapture {
 
     pub fn frames(&self) -> Receiver<AudioFrame> {
         self.receiver.clone()
+    }
+
+    /// Brings the sound back after macOS ended the capture. It does that together with the display
+    /// the capture belongs to: a monitor that is unplugged, a closed lid, a dark screen. The sound
+    /// is the same on every display that is left. Call this often while a meeting listens. It
+    /// never waits for macOS, which can take long, so that the user can mute meanwhile. Returns
+    /// whether the sound is back.
+    pub fn reopen_if_ended(&mut self) -> bool {
+        if self.level().is_ok() || self.ended_by_user.load(Ordering::Relaxed) {
+            return false;
+        }
+        let successor = self
+            .successor
+            .take()
+            .unwrap_or_else(|| self.open_successor());
+        let Ok(next) = successor.try_recv() else {
+            self.successor = Some(successor);
+            return false;
+        };
+        self.stream = next.stream;
+        self.last_error = next.last_error;
+        self.level = next.level;
+        self.ended_by_user = next.ended_by_user;
+        true
+    }
+
+    fn open_successor(&self) -> Receiver<Self> {
+        let mut next = Self {
+            sender: self.sender.clone(),
+            receiver: self.receiver.clone(),
+            started: self.started,
+            open: self.open,
+            ..Self::new()
+        };
+        // There is no queue, so a capture that nobody takes any more comes back and is closed.
+        let (hand_over, successor) = flume::bounded(0);
+        thread::spawn(move || {
+            let (mut tries, mut refusals) = (0, 0);
+            while refusals < MAX_REFUSALS && !hand_over.is_disconnected() {
+                match (next.open)(&mut next) {
+                    Ok(()) => {
+                        if let Err(flume::SendError(mut unwanted)) = hand_over.send(next) {
+                            let _ = unwanted.stop();
+                        }
+                        return;
+                    }
+                    // The screen is dark, or macOS is still arranging its displays.
+                    Err(AudioError::DeviceUnavailable(_)) => {}
+                    Err(_) => refusals += 1,
+                }
+                tries += 1;
+                // A screen can stay dark for hours.
+                thread::sleep(REOPEN_EVERY * if tries > 10 { 10 } else { 1 });
+            }
+        });
+        successor
     }
 }
 
@@ -232,7 +313,7 @@ fn system_audio_level(
         .map_err(|_| AudioError::Capture("system audio error lock poisoned".into()))?;
     if let Some(error) = error.as_ref() {
         return Err(AudioError::Capture(format!(
-            "System audio capture stopped: {error}. Stop capture and start again to reconnect."
+            "System audio capture stopped: {error}. If it does not come back by itself, mute and unmute."
         )));
     }
     Ok(f32::from_bits(level.load(Ordering::Relaxed)))
@@ -865,7 +946,7 @@ impl AudioCapture for SystemAudioCapture {
         self.level = Arc::new(AtomicU32::new(0));
         let level = self.level.clone();
         let sender = self.sender.clone();
-        let started = Instant::now();
+        let started = *self.started.get_or_insert_with(Instant::now);
         let mut stream = SCStream::new_with_delegate(&filter, &configuration, self.error_handler());
         stream
             .add_output_handler(
@@ -931,6 +1012,9 @@ impl AudioCapture for SystemAudioCapture {
         self.display = None;
         self.last_error = Arc::new(Mutex::new(None));
         self.level = Arc::new(AtomicU32::new(0));
+        self.started = None;
+        self.ended_by_user = Arc::default();
+        self.successor = None;
         let Some(stream) = self.stream.take() else {
             return Ok(());
         };
@@ -1261,6 +1345,125 @@ mod tests {
         let lost = meeting_level(&microphone, Some(&system_audio)).unwrap_err();
         assert!(lost.to_string().contains("device unplugged"));
         assert!(meeting_level(&microphone, None).is_ok());
+    }
+
+    /// A capture that macOS ended while a meeting was listening, and what the next one meets.
+    #[cfg(target_os = "macos")]
+    fn ended_capture(
+        open: fn(&mut SystemAudioCapture) -> Result<(), AudioError>,
+    ) -> SystemAudioCapture {
+        let mut capture = SystemAudioCapture::new();
+        capture.started = Some(Instant::now());
+        capture.open = open;
+        *capture.last_error.lock().unwrap() = Some("monitor unplugged".into());
+        capture
+    }
+
+    /// Whether it becomes true while the meeting looks every ten milliseconds.
+    #[cfg(target_os = "macos")]
+    fn within(tries: u32, mut is_true: impl FnMut() -> bool) -> bool {
+        (0..tries).any(|_| {
+            thread::sleep(Duration::from_millis(10));
+            is_true()
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sound_that_macos_ended_comes_back_without_holding_up_the_meeting() {
+        static MACOS: Mutex<Option<Receiver<()>>> = Mutex::new(None);
+        let (answer, waiting) = flume::unbounded();
+        *MACOS.lock().unwrap() = Some(waiting);
+        let mut capture = ended_capture(|next| {
+            let waiting = MACOS.lock().unwrap().take().expect("one try is enough");
+            let _ = waiting.recv_timeout(Duration::from_secs(5));
+            next.level.store(0.5_f32.to_bits(), Ordering::Relaxed);
+            next.sender.send(second_of_sound(100)).unwrap();
+            assert!(next.started.is_some(), "times count on");
+            Ok(())
+        });
+        assert!(!capture.reopen_if_ended() && !capture.reopen_if_ended());
+        assert!(capture.level().is_err(), "macOS has not answered yet");
+        answer.send(()).unwrap();
+        assert!(within(500, || capture.reopen_if_ended()));
+        assert_eq!(capture.level().unwrap(), 0.5);
+        assert_eq!(capture.frames().len(), 1, "it feeds the same transcription");
+        assert!(!capture.reopen_if_ended(), "nothing ended since");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sound_that_comes_back_after_a_mute_is_closed_again() {
+        static MACOS: Mutex<Option<Receiver<()>>> = Mutex::new(None);
+        let (answer, waiting) = flume::unbounded();
+        *MACOS.lock().unwrap() = Some(waiting);
+        let mut capture = ended_capture(|_| {
+            let waiting = MACOS.lock().unwrap().take().expect("one try is enough");
+            let _ = waiting.recv_timeout(Duration::from_secs(5));
+            Ok(())
+        });
+        assert!(!capture.reopen_if_ended());
+        assert!(within(500, || MACOS.lock().unwrap().is_none()), "asked");
+        capture.stop().unwrap();
+        assert_eq!(capture.sender.sender_count(), 2, "one is being opened");
+        answer.send(()).unwrap();
+        assert!(within(500, || capture.sender.sender_count() == 1));
+        assert!(!capture.reopen_if_ended());
+        assert_eq!(capture.level().unwrap(), 0.0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_dark_screen_is_waited_out_but_a_refusal_is_not_asked_about_for_ever() {
+        static DARK: AtomicU32 = AtomicU32::new(0);
+        static REFUSED: AtomicU32 = AtomicU32::new(0);
+        let mut dark = ended_capture(|_| match DARK.fetch_add(1, Ordering::Relaxed) {
+            0..10 => Err(AudioError::DeviceUnavailable("no display".into())),
+            _ => Ok(()),
+        });
+        assert!(within(500, || dark.reopen_if_ended()));
+        let mut refused = ended_capture(|_| {
+            REFUSED.fetch_add(1, Ordering::Relaxed);
+            Err(AudioError::Capture("declined".into()))
+        });
+        assert!(!within(50, || refused.reopen_if_ended()));
+        assert_eq!(REFUSED.load(Ordering::Relaxed), MAX_REFUSALS);
+        assert!(refused.level().is_err(), "the user still sees why");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_meeting_that_is_muted_in_the_dark_does_not_go_on_trying() {
+        static TRIES: AtomicU32 = AtomicU32::new(0);
+        let mut capture = ended_capture(|_| {
+            TRIES.fetch_add(1, Ordering::Relaxed);
+            Err(AudioError::DeviceUnavailable("no display".into()))
+        });
+        assert!(!capture.reopen_if_ended());
+        assert!(within(500, || TRIES.load(Ordering::Relaxed) > 2));
+        capture.stop().unwrap();
+        let last = TRIES.load(Ordering::Relaxed) + 1;
+        assert!(!within(50, || TRIES.load(Ordering::Relaxed) > last));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sound_that_the_user_ended_in_the_menu_bar_stays_off() {
+        use screencapturekit::error::{SCError, SCStreamErrorCode::*};
+        static REOPENED: Mutex<Option<Box<dyn SCStreamDelegateTrait>>> = Mutex::new(None);
+
+        let mut capture = ended_capture(|next| {
+            *REOPENED.lock().unwrap() = Some(Box::new(next.error_handler()));
+            Ok(())
+        });
+        let macos = capture.error_handler();
+        macos.did_stop_with_error(SCError::from_stream_error_code(UserStopped));
+        assert!(!within(20, || capture.reopen_if_ended()));
+        macos.did_stop_with_error(SCError::from_stream_error_code(NoCaptureSource));
+        assert!(within(500, || capture.reopen_if_ended()));
+        let macos = REOPENED.lock().unwrap().take().unwrap();
+        macos.did_stop_with_error(SCError::from_stream_error_code(UserStopped));
+        assert!(!within(20, || capture.reopen_if_ended()), "nor later");
     }
 
     #[test]

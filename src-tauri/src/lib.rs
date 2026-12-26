@@ -5156,6 +5156,23 @@ impl TranscriptionStream {
     }
 }
 
+/// Brings the computer's sound back within the meeting after macOS ended its capture. Only while
+/// the meeting listens: it may have been muted since the caller looked.
+#[cfg(target_os = "macos")]
+fn reopen_system_audio(app: &AppHandle, session_id: Uuid) {
+    let state = app.state::<AppState>();
+    let Ok(mut meeting) = state.live_meeting.lock() else {
+        return;
+    };
+    let live = meeting
+        .as_mut()
+        .filter(|live| live.session.id == session_id && live.phase.is_recording());
+    let system_audio = live.and_then(|live| live.capture.system_audio.as_mut());
+    if system_audio.is_some_and(SystemAudioCapture::reopen_if_ended) {
+        log::info!("system audio capture reopened");
+    }
+}
+
 /// Assembles provider events into turns, reconciles the two sources, and
 /// dispatches opportunity scans. Shared by the BYOK and managed paths: the
 /// transport differs, the downstream meeting logic must not.
@@ -5180,6 +5197,8 @@ fn spawn_transcript_assembly(
             },
             || {
                 if is_recording(&app, session_id) {
+                    #[cfg(target_os = "macos")]
+                    reopen_system_audio(&app, session_id);
                     if let Err(error) = maybe_dispatch_scan(&app, session_id) {
                         log::warn!(
                             "opportunity scan could not start session={session_id}: {error}"
