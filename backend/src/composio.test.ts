@@ -962,6 +962,151 @@ for (const [name, secondIssuer] of [
   });
 }
 
+/** Records each session lookup and the session behind each record request. */
+function storedSessions(t: TestContext) {
+  const h = fixture(t);
+  const lookups: string[] = [];
+  const served: string[] = [];
+  let generation = 0;
+  h.setResponse({ properties: { name: "Acme" } });
+  const template = h.client.sessions.use;
+  h.client.sessions.use = async (id = "") => {
+    lookups.push(id);
+    const session = await template();
+    const born = generation;
+    const requireFresh = () => {
+      if (born !== generation) throw new Error("stale handle");
+    };
+    return {
+      ...session,
+      sessionId: id,
+      authorize: async () => {
+        requireFresh();
+        return session.authorize();
+      },
+      proxyExecute: async (args) => {
+        requireFresh();
+        served.push(id);
+        return session.proxyExecute(args);
+      },
+    };
+  };
+  const store = (account: bigint, id: string) =>
+    h.db
+      .prepare(
+        "INSERT OR REPLACE INTO composio_sessions(account_id,session_id,user_id) VALUES(?,?,?)",
+      )
+      .run(account, id, USER_ONE.replace(/1$/, String(account)));
+  const read = (account = 1n) =>
+    h.service.fetch(account, {
+      provider: "hubspot",
+      kind: "company",
+      accountId: account === 1n ? "account-one" : "account-two",
+      recordId: "company-1",
+    });
+  const disconnect = () => {
+    h.client.connectedAccounts.list = async () => ({
+      items: [],
+      nextCursor: null,
+    });
+  };
+  const expireHandles = () => generation++;
+  store(1n, "session-a");
+  return { ...h, lookups, served, store, read, disconnect, expireHandles };
+}
+
+test("reads make one session lookup but check the connected account every time", async (t) => {
+  const h = storedSessions(t);
+  await Promise.all([h.read(), h.read(), h.read()]);
+  await h.read();
+  assert.deepEqual(h.lookups, ["session-a"]);
+  assert.equal(h.served.length, 4);
+  h.disconnect();
+  await assert.rejects(
+    h.read(),
+    (error: unknown) =>
+      error instanceof ApiError && error.code === "sign_in_required",
+  );
+  assert.equal(h.served.length, 4);
+});
+
+test("a stale session handle is replaced", async (t) => {
+  const h = storedSessions(t);
+  const lookup = h.client.sessions.use;
+  await h.read();
+  h.expireHandles();
+  await assert.rejects(h.read(), /stale handle/);
+  await h.read();
+  assert.deepEqual(h.lookups, ["session-a", "session-a"]);
+
+  h.store(1n, "session-b");
+  h.client.sessions.use = async () => {
+    throw new Error("lookup failed");
+  };
+  await assert.rejects(Promise.all([h.read(), h.read()]), /lookup failed/);
+  h.client.sessions.use = lookup;
+  await h.read();
+  assert.equal(h.served.at(-1), "session-b");
+
+  h.disconnect();
+  h.expireHandles();
+  await assert.rejects(h.service.connect(1n, "hubspot"), /stale handle/);
+  await h.service.connect(1n, "hubspot");
+});
+
+test("a stuck session lookup does not hold up later reads", async (t) => {
+  const h = storedSessions(t);
+  const lookup = h.client.sessions.use;
+  Object.assign(h.client.sessions, {
+    use: (_id: string, _options: unknown, request: { signal: AbortSignal }) =>
+      new Promise((_resolve, reject) => {
+        const { signal } = request;
+        signal.addEventListener("abort", () => reject(signal.reason));
+      }),
+  });
+  const turn = () => new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stuck = h.read().catch((error: Error) => error.name);
+  await turn();
+  t.mock.timers.tick(10_000);
+  assert.equal(await Promise.race([stuck, turn()]), "TimeoutError");
+  h.client.sessions.use = lookup;
+  await h.read();
+});
+
+test("a kept session handle serves only the identity its row is stored for", async (t) => {
+  const h = storedSessions(t);
+  h.store(2n, "session-b");
+  for (const account of [1n, 2n, 1n, 2n]) await h.read(account);
+  const served = ["session-a", "session-b", "session-a", "session-b"];
+  assert.deepEqual(h.served, served);
+  assert.deepEqual(h.lookups, ["session-a", "session-b"]);
+  h.db
+    .prepare(
+      "UPDATE composio_sessions SET user_id='savvy:another-issuer:1' WHERE account_id=1",
+    )
+    .run();
+  await h.read();
+  assert.deepEqual(h.createdUsers, [USER_ONE]);
+  assert.deepEqual(h.served, served);
+});
+
+test("only the newest 1000 session handles are kept", async (t) => {
+  const h = storedSessions(t);
+  const add = h.db.prepare(
+    "INSERT OR IGNORE INTO accounts(id,issuer,subject,created_at_ms) VALUES(?,'test',?,0)",
+  );
+  for (let account = 1n; account <= 1001n; account++) {
+    add.run(account, `subject-${account}`);
+    h.store(account, `session-${account}`);
+    await h.read(account);
+  }
+  await h.read(1001n);
+  assert.equal(h.lookups.length, 1001);
+  await h.read(1n);
+  assert.equal(h.lookups.at(-1), "session-1");
+});
+
 test("Salesforce reads use the configured API base and retain record links", async (t) => {
   const h = fixture(t);
   const noteText = "<p>Security review on Friday</p>";

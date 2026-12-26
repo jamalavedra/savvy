@@ -89,6 +89,12 @@ For Google Drive, a grant containing only identity scope reports
 `PERMISSION_REQUIRED` and can be reconnected; listing files needs a Drive
 read scope.
 
+Every read checks the stored session row and asks Composio for the connected
+account, so a disconnected app stops working at once. The handle for the stored
+session is looked up once and kept in memory, for at most 1,000 sessions, until
+a lookup or call fails. A restart or a hibernated Durable Object looks it up
+again.
+
 Composio user IDs include a SHA-256 digest of the backend's exact stable issuer
 and the internal account ID. The session cache records that identity and never
 reuses a legacy or different-issuer session. Staging and production therefore
