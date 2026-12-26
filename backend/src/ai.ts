@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import type { ServiceState } from "./state.js";
 import { startDeadline, withDeadline } from "./deadline.js";
 import { ApiError, errorName, readLimited } from "./errors.js";
@@ -47,19 +48,20 @@ export function requestBody(
     },
   };
 }
+/** How the supplier turns a request away. Such an answer has no usage, so it is not billed. */
+const REFUSALS = [429, 503, 529];
 export async function post(
   state: ServiceState,
   path: string,
-  body: unknown,
+  body: object,
   signal?: AbortSignal,
   headers: Record<string, string> = {},
 ): Promise<Record<string, unknown>> {
   const { signal: timeout, end } = startDeadline(path ? 10_000 : 120_000);
   const deadline = AbortSignal.any([timeout, ...(signal ? [signal] : [])]);
   try {
-    const response = await fetch(
-      `${state.config.aiBaseUrl.replace(/\/$/, "")}/v1/messages${path}`,
-      {
+    const send = (sent: object) =>
+      fetch(`${state.config.aiBaseUrl.replace(/\/$/, "")}/v1/messages${path}`, {
         method: "POST",
         headers: {
           ...(state.config.aiProvider === "fireworks"
@@ -71,11 +73,24 @@ export async function post(
           "content-type": "application/json",
           ...headers,
         },
-        body: JSON.stringify(body),
+        body: JSON.stringify(sent),
         signal: deadline,
         redirect: "manual",
-      },
-    );
+      });
+    let response = await send(body);
+    // One refused scan would otherwise pause a whole meeting. An overloaded Fireworks
+    // turns Standard requests away first and Priority ones last, so the second try asks
+    // for Priority, at 1.25 times the price.
+    if (REFUSALS.includes(response.status)) {
+      console.warn(`reasoning provider returned ${response.status}; retrying`);
+      await response.body?.cancel().catch(() => {});
+      await sleep(500, undefined, { signal: deadline });
+      response = await send(
+        state.config.aiProvider === "fireworks"
+          ? { ...body, service_tier: "priority" }
+          : body,
+      );
+    }
     if (!response.ok) {
       // Supplier error bodies can echo customer context or credentials.
       console.error(`reasoning provider returned ${response.status}`);
@@ -135,7 +150,7 @@ export async function post(
 }
 export async function checkInput(
   state: ServiceState,
-  body: unknown,
+  body: object,
   limit: number,
   signal: AbortSignal,
 ) {

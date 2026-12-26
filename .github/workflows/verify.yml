@@ -63,7 +63,7 @@ jobs:
 
       - &setup-pnpm
         name: Setup pnpm
-        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           # Takes 10 s on the Windows D: drive, 20 s on C:.
           dest: ${{ runner.os == 'Windows' && 'D:\setup-pnpm' || '~/setup-pnpm' }}
@@ -73,7 +73,7 @@ jobs:
       # they would restore a cache.
       - &setup-node-for-backend
         name: Setup Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -84,7 +84,7 @@ jobs:
       # the 10 GB that all caches share.
       - &rust-cache
         name: Rust cache
-        uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -122,7 +122,7 @@ jobs:
 
       - &setup-node
         name: Setup Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -134,7 +134,7 @@ jobs:
         run: pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
       - name: Upload Windows preview installer
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: savvy-windows-x64-preview
           path: target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
@@ -195,7 +195,7 @@ jobs:
       # Licenses, advisories, and dependency sources. The policy and every
       # exemption live in deny.toml.
       - name: Install cargo-deny
-        uses: taiki-e/install-action@5b4d68e2e660441203ab128a23676f1e4faf1532 # v2.86.3
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-deny
 

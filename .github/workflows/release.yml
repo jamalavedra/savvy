@@ -57,8 +57,6 @@ jobs:
     needs: create-release
     strategy:
       fail-fast: false
-      # Serialize uploads so both platforms remain in the shared latest.json.
-      max-parallel: 1
       matrix:
         include:
           - platform: "macos-26"
@@ -81,36 +79,40 @@ jobs:
       # stale cached object can never be linked into a shipped artifact.
       no-cache: true
 
+  # One job writes latest.json after every platform has uploaded. Platforms that
+  # build at the same time would overwrite each other's entry in it.
   public-updater:
     needs: [create-release, publish-tauri]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
-      # The action emits API URLs, which consume anonymous GitHub rate limits.
-      - name: Use public release downloads in the updater manifest
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+      - name: Write the updater manifest
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           RELEASE_ID: ${{ needs.create-release.outputs.release-id }}
         with:
           script: |
-            const { publicUpdater } = await import(`${process.env.GITHUB_WORKSPACE}/scripts/public-updater.mjs`);
+            const { updaterManifest } = await import(`${process.env.GITHUB_WORKSPACE}/scripts/public-updater.mjs`);
             const release_id = Number(process.env.RELEASE_ID);
             const repo = context.repo;
             const { data: release } = await github.rest.repos.getRelease({ ...repo, release_id });
-            const asset = release.assets.find(item => item.name === 'latest.json');
-            if (!asset) throw new Error('Missing updater manifest');
-            const { data } = await github.rest.repos.getReleaseAsset({
-              ...repo, asset_id: asset.id, headers: { accept: 'application/octet-stream' },
-            });
-            const manifest = JSON.parse(Buffer.from(data).toString());
-            const updated = Buffer.from(JSON.stringify(publicUpdater(manifest, release.assets, release.tag_name), null, 2));
-            await github.rest.repos.deleteReleaseAsset({ ...repo, asset_id: asset.id });
+            const signatures = {};
+            for (const asset of release.assets.filter(item => item.name.endsWith('.sig'))) {
+              const { data } = await github.rest.repos.getReleaseAsset({
+                ...repo, asset_id: asset.id, headers: { accept: 'application/octet-stream' },
+              });
+              signatures[asset.name] = Buffer.from(data).toString();
+            }
+            const manifest = Buffer.from(JSON.stringify(updaterManifest(release, signatures, new Date()), null, 2));
+            // A re-run replaces the manifest its first attempt uploaded.
+            const previous = release.assets.find(item => item.name === 'latest.json');
+            if (previous) await github.rest.repos.deleteReleaseAsset({ ...repo, asset_id: previous.id });
             await github.rest.repos.uploadReleaseAsset({
-              ...repo, release_id, name: 'latest.json', data: updated,
-              headers: { 'content-type': 'application/json', 'content-length': updated.length },
+              ...repo, release_id, name: 'latest.json', data: manifest,
+              headers: { 'content-type': 'application/json', 'content-length': manifest.length },
             });

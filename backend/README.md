@@ -74,6 +74,11 @@ and advice to 120k/16k/24k. Usage includes cached input, and costs use the stand
 GLM-5.3 rates. Other Fireworks models require verification before configuration. An
 empty Fireworks key retains the Anthropic variables and Claude path.
 
+A request the AI supplier refuses with 429, 503 or 529 is sent once more after half a
+second, so one refused background scan does not pause a meeting. On Fireworks the second
+try uses the Priority tier, at 1.25 times the standard rates; its recorded cost still
+uses the standard ones. Every refusal is logged as `reasoning provider returned <status>`.
+
 Set `COMPOSIO_API_KEY` to enable connected sources for signed-in managed users.
 Savvy stores one toolkit-limited Composio session per internal account and allows
 Salesforce, HubSpot, Gmail, Outlook, Notion, and Google Drive. Gong connection and
