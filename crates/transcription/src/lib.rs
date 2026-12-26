@@ -133,9 +133,9 @@ pub enum TranscriptEventKind {
 const MICROPHONE_FINAL_HOLD: Duration = Duration::from_millis(3_500);
 const ECHO_MATCH_WINDOW_MS: u64 = 4_500;
 const SHORT_ECHO_MATCH_WINDOW_MS: u64 = 1_500;
-/// An echo of what they say after a question takes longer than this to arrive: a pause, the words,
-/// and the silence that ends the microphone's turn.
-const QUESTION_ALLOWANCE_MS: u64 = 400;
+/// How much later than a question a held turn may end. Its end counts the silence that completed it,
+/// and an echo of what they say after the question ends later still.
+const QUESTION_ALLOWANCE_MS: u64 = 300;
 const ECHO_HISTORY: Duration = Duration::from_millis(6_000);
 /// The silence after which a supplier ends a turn, `endpointing` in the address.
 const TURN_END_SILENCE_MS: u64 = 300;
@@ -146,14 +146,6 @@ const LIVE_TEXT_AGE: Duration = Duration::from_secs(4);
 struct TimedTranscript {
     transcript: LiveTranscript,
     received_at: Instant,
-}
-
-impl TimedTranscript {
-    /// Whether it was already here when the sound of another stream got to `end_ms`, which counts
-    /// from `STREAM_EPOCH` like all supplier times.
-    fn arrived_before(&self, end_ms: u64) -> bool {
-        self.received_at.duration_since(*STREAM_EPOCH).as_millis() <= u128::from(end_ms)
-    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -224,7 +216,7 @@ impl CrossStreamReconciler {
                         self.pending_microphone.remove(index);
                         output.push(ReconciledTranscript::Suppressed { score, delta_ms });
                     } else if question_end_ms.is_some_and(|end_ms| {
-                        self.question_releases(end_ms, &self.pending_microphone[index])
+                        self.question_releases(end_ms, &self.pending_microphone[index].transcript)
                     }) {
                         if let Some(pending) = self.pending_microphone.remove(index) {
                             released.push(ReconciledTranscript::Emit(pending.transcript));
@@ -239,12 +231,12 @@ impl CrossStreamReconciler {
         }
     }
 
-    /// Whether a question that ended at `end_ms` lets a held turn go ahead. The turn has to be too
+    /// Whether a question that ended at `end_ms` lets a held turn go ahead. The turn has to end too
     /// early to echo what they say next. It also can't be mostly what they just said, because
     /// `echo_match` misses echoes that were heard badly.
-    fn question_releases(&self, end_ms: u64, held: &TimedTranscript) -> bool {
-        held.arrived_before(end_ms.saturating_add(QUESTION_ALLOWANCE_MS))
-            && echo_coverage(&held.transcript, &self.recent_system) <= 0.5
+    fn question_releases(&self, end_ms: u64, held: &LiveTranscript) -> bool {
+        held.end_ms <= end_ms.saturating_add(QUESTION_ALLOWANCE_MS)
+            && echo_coverage(held, &self.recent_system) <= 0.5
     }
 
     pub fn flush_due(&mut self, now: Instant) -> Vec<ReconciledTranscript> {
@@ -2717,14 +2709,14 @@ mod tests {
     }
 
     #[test]
-    fn a_question_also_releases_what_arrives_just_after_it() {
+    fn a_question_releases_what_was_said_before_its_end_however_late_the_text_arrives() {
         let at = |ms| *STREAM_EPOCH + Duration::from_millis(ms);
-        for (arrived, released) in [(4_400, 2), (4_401, 1)] {
+        for (ends, released) in [(4_300, 2), (4_301, 1)] {
             let mut reconciler = CrossStreamReconciler::new(true);
-            let sentence = transcript(AudioSource::Microphone, "We could start in March", 0, 4_000);
-            assert!(reconciler.push(sentence, at(arrived)).is_empty());
+            let sentence = transcript(AudioSource::Microphone, "We could start in March", 0, ends);
+            assert!(reconciler.push(sentence, at(6_900)).is_empty());
             let question = transcript(AudioSource::System, "And what would it cost?", 500, 4_000);
-            assert_eq!(reconciler.push(question, at(4_700)).len(), released);
+            assert_eq!(reconciler.push(question, at(7_000)).len(), released);
         }
     }
 
