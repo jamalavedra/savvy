@@ -617,6 +617,12 @@ export class ComposioSources {
           value: `"${query.replaceAll('"', "")}"`,
         },
         { in: "query", name: "$top", value: 20 },
+        // Without this Graph returns whole emails, and 20 long ones exceed the 1 MiB limit.
+        {
+          in: "query",
+          name: "$select",
+          value: "id,conversationId,subject,webLink,lastModifiedDateTime",
+        },
         // Graph refuses $skip together with $search.
         ...(cursor
           ? [{ in: "query" as const, name: "$skiptoken", value: cursor }]
