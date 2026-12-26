@@ -80,6 +80,8 @@ If your preferred microphone is disconnected before a meeting starts, Savvy uses
 
 Using a Bluetooth headset's microphone can reduce the headset's playback quality while it records. Select your computer's built-in microphone or a USB microphone if you want to keep Bluetooth playback quality.
 
+macOS ties the recording of the computer's sound to a display. If that one is unplugged during a meeting, or the lid is closed beside a monitor, Savvy goes on with another display within a few seconds. If the screen stays dark for longer, a managed meeting pauses; unmute to go on.
+
 CI runs the Rust tests, Clippy and the desktop fixtures on macOS and Windows, builds an unsigned Windows preview installer, and runs the frontend, backend and browser checks and `cargo check` on Linux. Pull requests that cannot change the desktop app skip macOS. Linux's native meeting integrations remain disabled. Automated checks do not verify audio devices or desktop behavior.
 
 ## Windows release acceptance
