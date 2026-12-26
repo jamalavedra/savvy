@@ -4112,6 +4112,7 @@ dependencies = [
  "cpal",
  "flume",
  "hound",
+ "objc2-core-foundation",
  "screencapturekit",
  "serde",
  "thiserror 2.0.21",

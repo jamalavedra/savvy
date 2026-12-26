@@ -25,6 +25,10 @@ mod windows;
 pub use windows::SystemAudioCapture;
 
 #[cfg(target_os = "macos")]
+mod awake;
+#[cfg(target_os = "macos")]
+use awake::DisplayAwake;
+#[cfg(target_os = "macos")]
 use screencapturekit::prelude::*;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -128,6 +132,7 @@ type RecordingFailed = Arc<dyn Fn(String) + Send + Sync>;
 #[cfg(target_os = "macos")]
 pub struct SystemAudioCapture {
     stream: Option<SCStream>,
+    display: Option<DisplayAwake>,
     last_error: Arc<Mutex<Option<String>>>,
     level: Arc<AtomicU32>,
     sender: Sender<AudioFrame>,
@@ -153,6 +158,7 @@ impl SystemAudioCapture {
         let (sender, receiver) = flume::bounded(64);
         Self {
             stream: None,
+            display: None,
             last_error: Arc::new(Mutex::new(None)),
             level: Arc::new(AtomicU32::new(0)),
             sender,
@@ -162,6 +168,19 @@ impl SystemAudioCapture {
 
     pub fn level(&self) -> Result<f32, AudioError> {
         system_audio_level(&self.last_error, &self.level)
+    }
+
+    /// Keeps the display on for another half hour if this is capturing, because capture ends when
+    /// the display goes to sleep. Call it when a meeting starts to listen and for every sentence.
+    pub fn keep_display_on(&mut self) -> Result<(), AudioError> {
+        if !self.is_running() {
+            self.display = None;
+        } else if let Some(display) = &self.display {
+            display.extend()?;
+        } else {
+            self.display = Some(DisplayAwake::new()?);
+        }
+        Ok(())
     }
 
     fn error_handler(&self) -> impl SCStreamDelegateTrait {
@@ -899,6 +918,7 @@ impl AudioCapture for SystemAudioCapture {
     }
 
     fn stop(&mut self) -> Result<(), AudioError> {
+        self.display = None;
         self.last_error = Arc::new(Mutex::new(None));
         self.level = Arc::new(AtomicU32::new(0));
         let Some(stream) = self.stream.take() else {
@@ -1146,6 +1166,40 @@ mod tests {
         capture.stop().unwrap();
         old_level.store(1.0_f32.to_bits(), Ordering::Relaxed);
         assert_eq!(capture.level().unwrap(), 0.0);
+    }
+
+    /// The only test that keeps the display on, because it reads what macOS lists for the process.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_display_stays_on_for_half_an_hour_at_most_and_not_after_capture_ended() {
+        let listed = || {
+            let pmset = std::process::Command::new("/usr/bin/pmset")
+                .args(["-g", "assertions"])
+                .output()
+                .unwrap();
+            let text = String::from_utf8(pmset.stdout).unwrap();
+            let own = format!("pid {}(", std::process::id());
+            let mut lines = text.lines().skip_while(|line| !line.contains(&own));
+            let request = lines.next()?.to_owned();
+            let seconds = lines.next()?.split(' ').find_map(|word| word.parse().ok());
+            Some((request, seconds.expect("the request has a time limit")))
+        };
+        let mut capture = SystemAudioCapture::new();
+        let display = DisplayAwake::new().unwrap();
+        thread::sleep(Duration::from_secs(2));
+        let (request, left): (_, u32) = listed().expect("macOS lists the request");
+        assert!(request.contains("PreventUserIdleDisplaySleep"), "{request}");
+        assert!(request.contains("Savvy is listening"), "{request}");
+        display.extend().unwrap();
+        let (_, extended) = listed().expect("macOS lists the request");
+        assert!((1_700..1_800).contains(&left) && (left + 1..=1_800).contains(&extended));
+
+        capture.display = Some(display);
+        capture.keep_display_on().unwrap();
+        assert_eq!(listed(), None, "a capture that ended needs no display");
+        capture.display = Some(DisplayAwake::new().unwrap());
+        capture.stop().unwrap();
+        assert_eq!(listed(), None, "neither does a muted or stopped meeting");
     }
 
     #[cfg(target_os = "macos")]
