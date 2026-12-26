@@ -1444,6 +1444,114 @@ test("supplier failures pause sessions, shared cooldown probes contain no custom
   assert.equal(requireSession(h.db, 1n, SESSION).state, "paused");
 });
 
+test("a refused request is sent once more, on Priority at Fireworks, and the meeting goes on", async (t) => {
+  const warnings = t.mock.method(console, "warn", () => {});
+  const errors = t.mock.method(console, "error", () => {});
+  const h = await fixture(t, { env: { SAVVY_FIREWORKS_API_KEY: "synthetic" } });
+  h.live();
+  h.setOutput({ ...advice, action: "skip" });
+  const scan = (idempotencyKey: string) =>
+    h.post(`/v1/sessions/${SESSION}/recommendations`, {
+      idempotencyKey,
+      leaseVersion: 1,
+      request: { ...adviceRequest, trigger: "opportunity" },
+    });
+  const paged = recentErrors().reasoning_http_errors_5m;
+  for (const status of [429, 503, 529]) {
+    h.calls.length = 0;
+    h.generationGate(async () =>
+      h.setStatus(h.calls.length > 1 ? 200 : status),
+    );
+    assert.equal((await scan(`refused_${status}`)).status, 200);
+    const [first, second] = h.calls;
+    assert.equal(h.calls.length, 2);
+    assert.equal(first!.body.service_tier, undefined);
+    assert.deepEqual(second, {
+      ...first,
+      body: { ...first!.body, service_tier: "priority" },
+    });
+    assert.equal(
+      warnings.mock.calls.at(-1)!.arguments[0],
+      `reasoning provider returned ${status}; retrying`,
+    );
+    h.audio();
+  }
+  assert.equal(requireSession(h.db, 1n, SESSION).state, "active");
+  assert.equal(errors.mock.callCount(), 0);
+  assert.equal(recentErrors().reasoning_http_errors_5m, paged);
+
+  // Refused again: the supplier really is unavailable, so the meeting pauses.
+  h.calls.length = 0;
+  h.generationGate(async () => h.setStatus(529));
+  assert.equal((await scan("refused_twice")).status, 503);
+  assert.equal(h.calls.length, 2);
+  assert.equal(
+    requireSession(h.db, 1n, SESSION).pause_reason,
+    "provider_failure",
+  );
+});
+
+test("Claude is asked again without a tier, and a failure that is no refusal is final", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  t.mock.method(console, "error", () => {});
+  const h = await fixture(t);
+  const ask = (idempotencyKey: string) =>
+    h.post("/v1/briefs", { idempotencyKey, request });
+  const generations = () =>
+    h.calls.filter(({ path }) => path === "/v1/messages");
+  h.generationGate(async () =>
+    h.setStatus(generations().length > 1 ? 200 : 529),
+  );
+  assert.equal((await ask("overloaded")).status, 200);
+  const [first, second, ...more] = generations();
+  assert.deepEqual([second, more], [first, []]);
+
+  h.calls.length = 0;
+  h.generationGate(async () => h.setStatus(500));
+  assert.equal((await ask("failed")).status, 503);
+  assert.equal(generations().length, 1);
+});
+
+test("a question or a mute does not wait for a refused scan to be sent again", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const h = await fixture(t, { env: { SAVVY_FIREWORKS_API_KEY: "synthetic" } });
+  h.live();
+  h.setOutput(advice);
+  const path = `/v1/sessions/${SESSION}`;
+  const ask = (idempotencyKey: string, trigger: string) =>
+    h.post(`${path}/recommendations`, {
+      idempotencyKey,
+      leaseVersion: 1,
+      request: { ...adviceRequest, trigger },
+    });
+  /** Sends a scan that is refused, and returns while it waits for its second try. */
+  const refusedScan = async (key: string) => {
+    const refused = new Promise<void>((resolve) =>
+      warn.mock.mockImplementationOnce(() => resolve(), warn.mock.callCount()),
+    );
+    h.setStatus(503);
+    const answer = ask(key, "opportunity");
+    await Promise.race([refused, answer]);
+    h.setStatus(200);
+    return { answer };
+  };
+
+  // The desktop cancels a running scan when a question comes.
+  const replaced = await refusedScan("replaced");
+  await h.post("/v1/requests/replaced/cancel", {});
+  assert.equal((await ask("question", "question")).status, 200);
+  assert.equal((await replaced.answer).body.code, "result_unavailable");
+  assert.equal(h.calls.length, 2);
+
+  h.advance(5000n);
+  h.audio();
+  const muted = await refusedScan("muted");
+  await h.post(`${path}/pause`, { leaseVersion: 1, commandId: 1 });
+  assert.equal((await muted.answer).body.code, "result_unavailable");
+  assert.equal(h.calls.length, 3);
+  assert.equal(requireSession(h.db, 1n, SESSION).pause_reason, "user");
+});
+
 test("live advice requires healthy audio and enforces language, duplicate and pacing limits", async (t) => {
   const h = await fixture(t);
   h.setOutput(advice);
