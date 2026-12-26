@@ -120,6 +120,12 @@ impl LiveTranscript {
     pub fn heard_at(&self) -> Instant {
         *STREAM_EPOCH + Duration::from_millis(self.heard_ms)
     }
+
+    /// Whether the other side asks something. It is answered at once, so what it is about can't wait
+    /// any longer.
+    fn asks(&self) -> bool {
+        self.source == AudioSource::System && self.text.ends_with('?')
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,8 +208,7 @@ impl CrossStreamReconciler {
                 if self.recent_system.len() > MAX_RECONCILE_HISTORY {
                     self.recent_system.pop_front();
                 }
-                // A question is answered at once, so what it is about can't wait any longer.
-                let question_end_ms = transcript.text.ends_with('?').then_some(transcript.end_ms);
+                let question_end_ms = transcript.asks().then_some(transcript.end_ms);
                 let mut released = Vec::new();
                 let mut output = vec![ReconciledTranscript::Emit(transcript)];
                 let mut index = 0;
@@ -396,7 +401,7 @@ pub async fn assemble_transcripts(
             // Stop accepting late producer events, then drain the bounded queue.
             transcript_receiver.close();
         }
-        let (completed, flush_reconciler) = tokio::select! {
+        let (mut completed, flush_reconciler) = tokio::select! {
             event = transcript_receiver.recv() => {
                 let Some(mut event) = event else { break };
                 event.heard_ms = assembler.first_heard(&event);
@@ -420,6 +425,11 @@ pub async fn assemble_transcripts(
                 continue;
             }
         };
+        if completed.iter().any(LiveTranscript::asks) {
+            if let Some(sentence) = assembler.finish(AudioSource::Microphone) {
+                completed.insert(0, sentence);
+            }
+        }
         let now = std::time::Instant::now();
         let mut reconciled = completed
             .into_iter()
@@ -2604,6 +2614,39 @@ mod tests {
         };
         assemble_transcripts(receiver, stop, true, save, |_| {}, || {}).await;
         assert_eq!(saved, ["We agree", "Let us sign on Friday"]);
+    }
+
+    #[tokio::test]
+    async fn a_question_completes_the_sentence_it_is_about_and_a_statement_does_not() {
+        let sentence = "We could start in March";
+        for (reply, asks) in [
+            ("And what would it cost?", true),
+            ("We have no budget.", false),
+        ] {
+            let (sender, receiver) = tokio::sync::mpsc::channel(64);
+            let (_stop, stop) = watch::channel(false);
+            let unfinished = LiveTranscript {
+                kind: TranscriptEventKind::SegmentFinal,
+                ..transcript(AudioSource::Microphone, sentence, 0, 2_300)
+            };
+            sender.send(unfinished).await.unwrap();
+            let reply_turn = transcript(AudioSource::System, reply, 500, 4_000);
+            sender.send(reply_turn).await.unwrap();
+            drop(sender);
+            let mut saved = Vec::new();
+            let save = |event| {
+                if let ReconciledTranscript::Emit(turn) = event {
+                    saved.push(turn.text);
+                }
+            };
+            assemble_transcripts(receiver, stop, true, save, |_| {}, || {}).await;
+            let order = if asks {
+                [sentence, reply]
+            } else {
+                [reply, sentence]
+            };
+            assert_eq!(saved, order);
+        }
     }
 
     #[test]
