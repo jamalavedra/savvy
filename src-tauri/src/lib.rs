@@ -35,7 +35,7 @@ use savvy_providers::{cites_opportunity_focal_turn, RecommendationRequest};
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 use savvy_providers::{BriefWireEvidence, BriefWireRequest, GeneratedBrief};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-use savvy_providers::{ProviderAdvice, BRIEF_OUTPUT_SCHEMA, PROVIDER_OUTPUT_SCHEMA};
+use savvy_providers::{CliAdvice, ProviderAdvice, BRIEF_OUTPUT_SCHEMA, CLI_OUTPUT_SCHEMA};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use savvy_recommendations::validate_recommendation;
 use savvy_recommendations::{
@@ -3445,11 +3445,9 @@ fn map_generated_brief(
                 .source_ids
                 .into_iter()
                 .map(|id| {
-                    let id = Uuid::parse_str(&id)
-                        .map_err(|_| "brief contains an invalid source ID".to_owned())?;
-                    sources
-                        .get(&id)
-                        .cloned()
+                    // The service cites whole IDs, a customer's own provider the short ones it sees.
+                    savvy_providers::cited_id(&id, sources.keys())
+                        .and_then(|id| sources.get(&id).cloned())
                         .ok_or_else(|| "brief cites evidence that was not provided".to_owned())
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -6841,6 +6839,7 @@ fn generate_provider_recommendation(
     let recommendation_id = pending.recommendation_id;
     let request = pending.request;
     let prompt = build_recommendation_prompt(&request)?;
+    let wire = request.to_wire();
     let mut actual_model = Some(model.to_owned());
     let advice = if provider == "managed" {
         let current = app
@@ -6855,17 +6854,17 @@ fn generate_provider_recommendation(
         if !current {
             return Err("result_unavailable: generation canceled before dispatch".into());
         }
-        let (advice, managed_model) = managed::generate_advice(&request.to_wire())?;
+        let (advice, managed_model) = managed::generate_advice(&wire)?;
         actual_model = managed_model;
         advice
     } else if provider == "codex" {
         let server = codex_server(app)?;
-        match server.generate::<ProviderAdvice>(
+        match server.generate::<CliAdvice>(
             request.session_id,
             &prompt,
             model,
             option,
-            PROVIDER_OUTPUT_SCHEMA,
+            &CLI_OUTPUT_SCHEMA,
             || {
                 app.state::<AppState>()
                     .live_meeting
@@ -6878,7 +6877,7 @@ fn generate_provider_recommendation(
             },
             || emit_thinking_phase(app, token),
         ) {
-            Ok(advice) => advice,
+            Ok(advice) => advice.resolve(&wire)?,
             Err(failure) => {
                 if let CodexFailure::Fatal(_) = failure {
                     let _ = app
@@ -6891,15 +6890,16 @@ fn generate_provider_recommendation(
             }
         }
     } else {
-        run_claude_live_json::<ProviderAdvice>(
+        run_claude_live_json::<CliAdvice>(
             &prompt,
             model,
             option,
-            PROVIDER_OUTPUT_SCHEMA,
+            &CLI_OUTPUT_SCHEMA,
             30,
             app,
             token,
         )?
+        .resolve(&wire)?
     };
     resolve_provider_advice(recommendation_id, request, advice, provider, actual_model)
 }
@@ -8159,19 +8159,20 @@ mod tests {
                     .iter()
                     .any(|source| source.chunk_id == crm_id));
                 let prompt = build_recommendation_prompt(&request).unwrap();
-                let advice = run_provider_json::<ProviderAdvice>(
+                let advice = run_provider_json::<CliAdvice>(
                     "codex",
                     &prompt,
                     &settings.codex_model,
                     &settings.codex_service_tier,
                     ProviderRequest {
-                        schema: PROVIDER_OUTPUT_SCHEMA,
+                        schema: &CLI_OUTPUT_SCHEMA,
                         result_name: "advice",
                         timeout_seconds: 90,
                         reasoning_effort: "low",
                         cancellation: None,
                     },
                 )
+                .and_then(|advice| advice.resolve(&request.to_wire()))
                 .unwrap();
                 assert_eq!(advice.action, "show");
                 assert!(advice.evidence_ids.contains(&crm_id));
@@ -8911,11 +8912,11 @@ echo '{"structured_output": {"action": "skip", "say": "", "avoid": "", "rational
         let mut live = scan_meeting(&[2_000]);
         let token = live.coordinator.start_generation(Trigger::Question);
         *state.live_meeting.lock().unwrap() = Some(live);
-        run_claude_live_json::<ProviderAdvice>(
+        run_claude_live_json::<CliAdvice>(
             "",
             "claude-sonnet-5",
             "200k",
-            PROVIDER_OUTPUT_SCHEMA,
+            &CLI_OUTPUT_SCHEMA,
             30,
             app.handle(),
             token,
@@ -9297,19 +9298,20 @@ echo '{"structured_output": {"action": "skip", "say": "", "avoid": "", "rational
             ] {
                 let request = synthetic_opportunity_request(&turns);
                 let prompt = build_recommendation_prompt(&request).expect("build prompt");
-                let advice = run_provider_json::<ProviderAdvice>(
+                let advice = run_provider_json::<CliAdvice>(
                     provider,
                     &prompt,
                     model,
                     option,
                     ProviderRequest {
-                        schema: PROVIDER_OUTPUT_SCHEMA,
+                        schema: &CLI_OUTPUT_SCHEMA,
                         result_name: "advice",
                         timeout_seconds: 60,
                         reasoning_effort: "low",
                         cancellation: None,
                     },
                 )
+                .and_then(|advice| advice.resolve(&request.to_wire()))
                 .unwrap_or_else(|error| panic!("{provider} opportunity request failed: {error}"));
                 assert_eq!(advice.action, expected, "{provider} {expected} fixture");
                 if advice.action == "show" {
@@ -9960,6 +9962,15 @@ echo '{"structured_output": {"action": "skip", "say": "", "avoid": "", "rational
             &evidence,
         )
         .is_err());
+
+        // A customer's own provider cites the short ID of its prompt.
+        let mut from_cli = generated_brief(source.chunk_id);
+        from_cli.facts_to_use[0].source_ids = vec![savvy_providers::short_id(&source.chunk_id)];
+        for generated in [from_cli, generated_brief(source.chunk_id)] {
+            let brief =
+                map_generated_brief(generated, None, 1, "prompt".into(), &evidence).unwrap();
+            assert_eq!(brief.facts_to_use[0].sources, std::slice::from_ref(&source));
+        }
 
         let brief = map_generated_brief(
             generated_brief(source.chunk_id),
