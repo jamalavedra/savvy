@@ -7400,6 +7400,10 @@ fn run_claude_live_json<T: DeserializeOwned>(
             // high, and a live answer comes late. `--effort` would set it too, but before 2.1.257
             // that flag also changed the level of the customer's own later sessions.
             .env("CLAUDE_CODE_EFFORT_LEVEL", "medium")
+            // Savvy reads the answer when the process ends. Left alone, Claude Code fetches feature
+            // flags before it asks and sends usage reports before it ends, and waits for both.
+            // This skips them, for this process only. Any value turns it on, even "0".
+            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
             .current_dir(&directory)
             .stdin(Stdio::piped())
             .stdout(Stdio::from(output))
@@ -8843,14 +8847,16 @@ mod tests {
     }
 
     /// The app finds Claude Code through the home folder, so this test runs itself again in a home
-    /// with a stand-in for it. The stand-in notes every call and the level that came with it.
+    /// with a stand-in for it. The stand-in notes every call, the level that came with it, and
+    /// whether Claude Code may also contact Anthropic for anything but the answer.
     #[cfg(target_os = "macos")]
     #[test]
-    fn only_live_claude_answers_ask_for_medium_effort() {
+    fn only_live_claude_answers_ask_for_medium_effort_and_no_side_traffic() {
         use std::os::unix::fs::PermissionsExt;
         const STAND_IN: &str = r#"#!/bin/sh
 cat > /dev/null
-echo "${0##*/} $1 $CLAUDE_CODE_EFFORT_LEVEL" >> "$HOME/calls"
+side=${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:+no side traffic}
+echo "${0##*/} $1 $CLAUDE_CODE_EFFORT_LEVEL${side:+, $side}" >> "$HOME/calls"
 echo '{"structured_output": {"action": "skip", "say": "", "avoid": "", "rationale": "",
   "language": "English", "evidenceIds": [], "turnIds": [], "memoryUpdates": [], "validForMs": 1000}}'
 "#;
@@ -8865,10 +8871,11 @@ echo '{"structured_output": {"action": "skip", "say": "", "avoid": "", "rational
             fs::set_permissions(programs.join(name), fs::Permissions::from_mode(0o700)).unwrap();
         }
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("tests::only_live_claude_answers_ask_for_medium_effort")
+            .arg("tests::only_live_claude_answers_ask_for_medium_effort_and_no_side_traffic")
             .env("SAVVY_TEST_STAND_IN", "1")
             .env("HOME", &home)
             .env("CLAUDE_CODE_EFFORT_LEVEL", "inherited")
+            .env_remove("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -8876,7 +8883,7 @@ echo '{"structured_output": {"action": "skip", "say": "", "avoid": "", "rational
             fs::read_to_string(home.join("calls")).unwrap(),
             "codex --version inherited\ncodex login inherited\n\
              claude --version inherited\nclaude auth inherited\n\
-             claude -p inherited\nclaude -p medium\n",
+             claude -p inherited\nclaude -p medium, no side traffic\n",
             "status checks, then a brief, then a live answer"
         );
         fs::remove_dir_all(home).unwrap();
