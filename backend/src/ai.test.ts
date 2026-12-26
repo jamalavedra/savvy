@@ -184,6 +184,7 @@ import {
   validateAdvice,
   validateBrief,
   adviceOutputSchema,
+  advicePrompt,
   adviceRequest as adviceRequestSchema,
 } from "./context.js";
 
@@ -1240,6 +1241,33 @@ test("consecutive advice requests share their prompt up to what the meeting chan
     h.calls.map(({ affinity }) => affinity),
     [SESSION, SESSION],
   );
+});
+
+test("the advice prompt leaves out constant turn fields and empty locator fields", () => {
+  const [source] = adviceRequest.evidence;
+  const prompt = advicePrompt(
+    adviceRequestSchema.parse({
+      ...adviceRequest,
+      evidence: [
+        { ...source, locator: { label: "Notes", page: 3, heading: null } },
+      ],
+    }),
+  );
+  const context = JSON.parse(prompt.split("CONTEXT_JSON:\n")[1]);
+  assert.deepEqual(context.evidence, [
+    { ...source, locator: { label: "Notes", page: 3 } },
+  ]);
+  assert.deepEqual(context.recentTranscript, [
+    {
+      id: TURN,
+      channel: "other",
+      text: "Can we launch in June?",
+      language: "English",
+      startMs: 0,
+      endMs: 1000,
+      confidence: 0.99,
+    },
+  ]);
 });
 
 test("tiny keepalives cannot authorize paid advice but sustained audio can", async (t) => {
