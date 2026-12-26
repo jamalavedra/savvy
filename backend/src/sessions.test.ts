@@ -10,6 +10,7 @@ import { insertGrant, balance, reserveBrief } from "./billing.js";
 import { recover } from "./app.js";
 import {
   createSession,
+  reopenSession,
   requireSession,
   sessionView,
   lifecycle,
@@ -240,6 +241,58 @@ test("abnormal audio disconnect releases the reservation and allows a same-lease
     generation: second,
   });
   assert.equal(h.view().state, "active");
+});
+
+test("audio that ran ahead of the clock is charged once when another source carries on", (t) => {
+  for (const dropped of [false, true]) {
+    const h = fixture(t);
+    h.create();
+    // A stalled connection catches up: its last second arrives all at once.
+    const speak = (source: Source) => {
+      const row = requireSession(h.db, 1n, ID);
+      const generation = attachSource(h.state, row, source, h.state.clock());
+      onAudio(h.state, 1n, ID, source, 32_000, h.state.clock());
+      return generation;
+    };
+    const first = speak("microphone");
+    settleDisconnectedSource(h.state, 1n, ID, "microphone", first, dropped);
+    assert.equal(h.view().state, dropped ? "active" : "paused");
+    h.advance(300n);
+    expireStaleSessions(h.state);
+    reopenSession(h.state, requireSession(h.db, 1n, ID));
+    const second = speak("system");
+    settleDisconnectedSource(h.state, 1n, ID, "system", second);
+    assert.equal(h.view().settledMs, 1300n);
+    h.advance(1000n);
+    expireStaleSessions(h.state);
+    assert.equal(h.state.sessions.size, 0);
+  }
+});
+
+test("a mute or stop counts even if its own closing connections paused the meeting first", (t) => {
+  for (const [action, state] of [
+    ["pause", "paused"],
+    ["stop", "stopped"],
+  ] as const) {
+    const h = fixture(t);
+    const { id, lease_version: sent } = h.create();
+    h.feed(5000n);
+    const refuses = (command: typeof action | "resume", version: bigint) =>
+      assert.throws(() => lifecycle(h.state, 1n, ID, command, version, 1n), {
+        code: "session_conflict",
+      });
+    refuses(action, sent - 1n);
+    const generation = sourceGeneration(h.state, id, "microphone");
+    settleDisconnectedSource(h.state, 1n, ID, "microphone", generation);
+    assert.equal(h.view().leaseVersion, sent + 1n);
+    refuses(action, sent - 1n);
+    refuses("resume", sent);
+    const view = lifecycle(h.state, 1n, ID, action, sent, 1n);
+    assert.equal(view.settledMs, 5000n);
+    const row = requireSession(h.db, 1n, ID);
+    assert.equal(row.state, state);
+    assert.deepEqual(reopenSession(h.state, row), row);
+  }
 });
 
 test("supplier write latency cannot shift pacing or bill the pre-delivery gap", (t) => {
