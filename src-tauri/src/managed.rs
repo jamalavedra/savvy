@@ -525,6 +525,12 @@ fn revoke_refresh(config: ManagedConfig, token: String) -> Result<(), String> {
 }
 
 static AUTH_GENERATION: AtomicU64 = AtomicU64::new(0);
+static SOURCE_DISCONNECTS: AtomicU64 = AtomicU64::new(0);
+/// Changes with the account and when an app is disconnected. A record that was fetched before
+/// that must not be saved any more.
+pub(crate) fn source_access_generation() -> u64 {
+    AUTH_GENERATION.load(Ordering::SeqCst) + SOURCE_DISCONNECTS.load(Ordering::SeqCst)
+}
 static REFRESH_LOCK: Mutex<()> = Mutex::new(());
 static ACCESS_TOKEN: Mutex<Option<CachedToken>> = Mutex::new(None);
 
@@ -1236,11 +1242,16 @@ fn access_token() -> Result<String, String> {
 /// Sends one authenticated JSON request to the managed service and maps typed
 /// service errors to the `code: message` string shape.
 fn service_post(path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let _operation = ServiceOperation::begin()?;
+    post_unregistered(path, body)
+}
+
+/// Does what `service_post` does, but holds up no change of account or payer.
+fn post_unregistered(path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
     let serialized = serde_json::to_vec(body).map_err(|error| error.to_string())?;
     if serialized.len() > savvy_providers::MAX_MANAGED_REQUEST_BYTES {
         return Err(typed_error("context_too_large", "Shorten the brief or reduce selected context before starting. Required context was not removed."));
     }
-    let _operation = ServiceOperation::begin()?;
     let generation = AUTH_GENERATION.load(Ordering::SeqCst);
     let config = config()?;
     let token = access_token()?;
@@ -1306,6 +1317,7 @@ pub fn source_disconnect(provider: &str) -> Result<(), String> {
         "/v1/sources/disconnect",
         &serde_json::json!({"provider": provider}),
     )?;
+    SOURCE_DISCONNECTS.fetch_add(1, Ordering::SeqCst);
     Ok(())
 }
 
@@ -1313,8 +1325,10 @@ pub fn source_search(body: &serde_json::Value) -> Result<serde_json::Value, Stri
     service_post("/v1/sources/search", body)
 }
 
+/// Registers no operation, because it may run ahead of a meeting that never starts. An attach
+/// and a start register their own.
 pub fn source_fetch(body: &serde_json::Value) -> Result<serde_json::Value, String> {
-    service_post("/v1/sources/fetch", body)
+    post_unregistered("/v1/sources/fetch", body)
 }
 
 fn read_service_response(
@@ -1917,7 +1931,7 @@ pub fn billing_url(product: &str, key: &str) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod issuer_tests {
+pub(crate) mod issuer_tests {
     use super::*;
     use std::{
         io::{BufRead, Read, Write},
@@ -2038,6 +2052,7 @@ mod issuer_tests {
                 settings_path: directory.join("settings.json"),
                 provider_health: Mutex::new(Vec::new()),
                 granted_paths: Mutex::default(),
+                early_records: Mutex::default(),
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 codex_server: Mutex::new(None),
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -3063,7 +3078,7 @@ mod issuer_tests {
     }
 
     /// Account state is process-wide, so tests that sign in take turns and start signed out.
-    fn account_turn() -> MutexGuard<'static, ()> {
+    pub(crate) fn account_turn() -> MutexGuard<'static, ()> {
         static TURN: Mutex<()> = Mutex::new(());
         let turn = TURN.lock().unwrap_or_else(|error| error.into_inner());
         clear_account_state();
@@ -3159,6 +3174,32 @@ mod issuer_tests {
         assert!(!crate::is_terminal_managed_failure(&error), "{error}");
         assert_eq!(create_session("meeting").unwrap().lease_version, 3);
         assert!(!requests().iter().any(|line| line.ends_with("/stop")));
+    }
+
+    #[test]
+    fn a_record_on_its_way_does_not_hold_up_a_change_of_payer() {
+        let (_turn, _) = scripted_service([(200, serde_json::json!({}))]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut context = test_context().unwrap();
+        context.config.service_url = format!("http://{}", listener.local_addr().unwrap());
+        let fetching = std::thread::spawn(move || {
+            TEST_CONTEXT.with(|current| *current.borrow_mut() = Some(context));
+            source_fetch(&serde_json::json!({}))
+        });
+        // The record is on its way until this connection is dropped.
+        let connection = listener.accept().unwrap();
+        set_funding(FundingChoice::Personal {}, |_, _| Ok(())).unwrap();
+        drop(connection);
+        assert!(fetching.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn disconnecting_an_app_ends_the_use_of_fetched_records() {
+        let disconnected = serde_json::json!({"connected": false});
+        let (_turn, _) = scripted_service([(200, disconnected)]);
+        let connected = source_access_generation();
+        source_disconnect("hubspot").unwrap();
+        assert_ne!(source_access_generation(), connected);
     }
 
     #[test]

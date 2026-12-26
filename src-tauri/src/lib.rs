@@ -132,6 +132,8 @@ struct AppState {
     provider_health: Mutex<Vec<ProviderHealth>>,
     // Canonical paths the user chose in a native picker; each grant is used once.
     granted_paths: Mutex<HashSet<PathBuf>>,
+    // What checklists fetched for a start that may follow.
+    early_records: Mutex<Vec<std::sync::Arc<EarlyRecords>>>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     codex_server: Mutex<Option<std::sync::Arc<CodexAppServer>>>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -2346,20 +2348,20 @@ fn set_client_document_selection(
     Ok(client)
 }
 
+fn list_clients(state: &AppState) -> Result<Vec<ClientWorkspace>, String> {
+    let storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
+    storage.list_clients().map_err(|error| error.to_string())
+}
+
 fn find_client(state: &AppState, client_id: &str) -> Result<ClientWorkspace, String> {
     let client_id = Uuid::parse_str(client_id).map_err(|error| error.to_string())?;
-    state
-        .storage
-        .lock()
-        .map_err(|_| "storage lock poisoned")?
-        .list_clients()
-        .map_err(|error| error.to_string())?
+    list_clients(state)?
         .into_iter()
         .find(|client| client.id == client_id)
         .ok_or_else(|| "client does not exist".to_owned())
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SourceRecord {
     provider: String,
@@ -2379,6 +2381,8 @@ struct FetchedSource {
     url: String,
     modified_at: Option<String>,
     content: String,
+    #[serde(skip, default = "Utc::now")]
+    read_at: DateTime<Utc>,
 }
 
 #[derive(Serialize)]
@@ -2569,6 +2573,7 @@ async fn attach_connected_source(
     app: AppHandle,
 ) -> Result<ClientWorkspace, String> {
     run_app_command(app, move |_, state| {
+        let _operation = managed::ServiceOperation::begin()?;
         attach_connected_source_inner(state, &client_id, source)
     })
     .await
@@ -2701,25 +2706,157 @@ async fn remove_connected_source(
     .await
 }
 
+/// How long a start may use what the checklist before it fetched.
+const EARLY_RECORDS_LAST: std::time::Duration = std::time::Duration::from_secs(120);
+/// The service refuses more fetches of one account within a minute.
+const FETCH_LIMIT: usize = 30;
+
+/// Locked while the record is fetched, so that a start waits for it instead of asking twice.
+type EarlyResult = Mutex<Option<Result<FetchedSource, String>>>;
+
+/// A client's records, fetched into memory while the checklist before a meeting was open.
+struct EarlyRecords {
+    client_id: Uuid,
+    access: u64,
+    since: DateTime<Utc>,
+    results: Vec<(SourceRecord, EarlyResult)>,
+}
+
+impl EarlyRecords {
+    fn usable(&self) -> bool {
+        // An `Instant` would stand still while a Mac sleeps.
+        let age = (Utc::now() - self.since).to_std();
+        age.is_ok_and(|age| age < EARLY_RECORDS_LAST)
+            && self.access == managed::source_access_generation()
+    }
+
+    /// What was fetched for this record, after waiting for a fetch that is still running.
+    fn take(&self, item: &ConnectedSource) -> Option<Result<FetchedSource, String>> {
+        // The customer has attached it again since, so the saved copy is newer.
+        if item.refreshed_at > Some(self.since) {
+            return None;
+        }
+        let record = source_record(item);
+        let (_, result) = self.results.iter().find(|(known, _)| *known == record)?;
+        result.lock().ok()?.take()
+    }
+}
+
+/// Fetches a client's records while the checklist before a meeting is open, so that the start
+/// need not wait for them. Nothing is saved and no gate is held, so everything else keeps
+/// working. The records leave the memory when a start takes them, or after two minutes.
+#[tauri::command]
+async fn fetch_records_early<R: tauri::Runtime>(
+    client_id: String,
+    app: AppHandle<R>,
+) -> Result<(), String> {
+    let end = tokio::time::Instant::now() + EARLY_RECORDS_LAST;
+    let Some(early) = plan_early_fetch(&app.state(), &client_id)? else {
+        return Ok(());
+    };
+    let (since, fetching) = (early.since, app.clone());
+    let done = tauri::async_runtime::spawn_blocking(move || {
+        run_early_fetch(&fetching.state(), &early, fetched);
+    })
+    .await;
+    // Nobody waits for this command, so it can also drop the records in time.
+    tokio::time::sleep_until(end).await;
+    let state = app.state::<AppState>();
+    let mut kept = state.early_records.lock().map_err(|_| "records lock")?;
+    kept.retain(|early| early.since != since);
+    done.map_err(|error| error.to_string())
+}
+
+/// `None` if this client's records are there already, or if the service could then refuse what a
+/// start needs within the same minute.
+fn plan_early_fetch(
+    state: &AppState,
+    client_id: &str,
+) -> Result<Option<std::sync::Arc<EarlyRecords>>, String> {
+    let client = find_client(state, client_id)?;
+    let clients = list_clients(state)?;
+    let largest_start = clients.iter().map(|client| client.connected_sources.len());
+    let largest_start = largest_start.max().unwrap_or(0);
+    let mut kept = state.early_records.lock().map_err(|_| "records lock")?;
+    kept.retain(|early| early.usable());
+    let asked: usize = kept.iter().map(|early| early.results.len()).sum();
+    if kept.iter().any(|early| early.client_id == client.id)
+        || asked + client.connected_sources.len() + largest_start > FETCH_LIMIT
+    {
+        return Ok(None);
+    }
+    let sources = client.connected_sources.iter();
+    let early = std::sync::Arc::new(EarlyRecords {
+        client_id: client.id,
+        access: managed::source_access_generation(),
+        since: Utc::now(),
+        results: sources
+            .map(|item| (source_record(item), Mutex::default()))
+            .collect(),
+    });
+    kept.push(early.clone());
+    Ok(Some(early))
+}
+
+fn run_early_fetch(
+    state: &AppState,
+    early: &EarlyRecords,
+    fetch: impl Fn(&SourceRecord) -> Result<FetchedSource, String> + Sync,
+) {
+    let no_start_yet = || {
+        let kept = state.early_records.lock();
+        kept.is_ok_and(|kept| kept.iter().any(|other| other.since == early.since))
+    };
+    fetch_records(&early.results, |(record, result)| {
+        // Locked first, so that a start waits for this fetch or finds that it never began.
+        let mut result = result.lock().expect("early record lock poisoned");
+        if !no_start_yet() || !early.usable() {
+            return;
+        }
+        let found = fetch(record);
+        if let Err(error) = &found {
+            log::warn!("a connected record could not be fetched before the start: {error}");
+        }
+        // An older failure may be over, so it counts only for a start that waits for it.
+        if found.is_ok() || !no_start_yet() {
+            *result = Some(found);
+        }
+    });
+}
+
+/// Ends every early fetch and returns what was fetched for this client.
+fn take_early_records(state: &AppState, client_id: Uuid) -> Option<std::sync::Arc<EarlyRecords>> {
+    let kept = std::mem::take(&mut *state.early_records.lock().ok()?);
+    kept.into_iter()
+        .find(|early| early.client_id == client_id && early.usable())
+}
+
 #[tauri::command]
 async fn refresh_connected_sources(
     client_id: String,
     app: AppHandle,
 ) -> Result<Vec<SourceRefresh>, String> {
     run_app_command(app, move |_, state| {
+        let _operation = managed::ServiceOperation::begin()?;
         refresh_connected_sources_inner(state, &client_id, fetched)
     })
     .await
 }
 
+fn source_record(item: &ConnectedSource) -> SourceRecord {
+    SourceRecord {
+        provider: item.provider.clone(),
+        kind: item.kind.clone(),
+        account_id: item.account_id.clone(),
+        record_id: item.record_id.clone(),
+    }
+}
+
 /// Fetches the records, up to three at once, and returns the results in the records' order.
-fn fetch_records(
-    records: &[SourceRecord],
-    fetch: impl Fn(&SourceRecord) -> Result<FetchedSource, String> + Sync,
-) -> Vec<Result<FetchedSource, String>> {
+fn fetch_records<T: Sync, R: Send>(records: &[T], fetch: impl Fn(&T) -> R + Sync) -> Vec<R> {
     // Outlook allows four requests at once per mailbox, and a search may be running. The service
     // allows 30 fetches a minute, which three at once would use up before a longer list ends.
-    let at_once = if records.len() > 30 { 1 } else { 3 };
+    let at_once = if records.len() > FETCH_LIMIT { 1 } else { 3 };
     let mut results = records.iter().map(|_| None).collect::<Vec<_>>();
     let queue = Mutex::new(records.iter().zip(&mut results));
     // Returns only after every fetch has ended, so the caller's gate covers all of them.
@@ -2744,17 +2881,11 @@ fn refresh_connected_sources_inner(
     fetch: impl Fn(&SourceRecord) -> Result<FetchedSource, String> + Sync,
 ) -> Result<Vec<SourceRefresh>, String> {
     let mut client = find_client(state, client_id)?;
-    let requests = client
-        .connected_sources
-        .iter()
-        .map(|item| SourceRecord {
-            provider: item.provider.clone(),
-            kind: item.kind.clone(),
-            account_id: item.account_id.clone(),
-            record_id: item.record_id.clone(),
-        })
-        .collect::<Vec<_>>();
-    let records = fetch_records(&requests, fetch);
+    let early = take_early_records(state, client.id);
+    let records = fetch_records(&client.connected_sources, |item| {
+        let known = early.as_ref().and_then(|early| early.take(item));
+        known.unwrap_or_else(|| fetch(&source_record(item)))
+    });
     let mut results = Vec::new();
     for (item, record) in client.connected_sources.iter_mut().zip(records) {
         let outcome = record.and_then(|record| {
@@ -2768,7 +2899,7 @@ fn refresh_connected_sources_inner(
             item.url = record.url;
             item.modified_at = record.modified_at;
             item.content_hash = Some(hash);
-            item.refreshed_at = Some(Utc::now());
+            item.refreshed_at = Some(record.read_at);
             Ok(())
         });
         let status = match &outcome {
@@ -7746,6 +7877,7 @@ pub fn run() {
                 meeting_control: Mutex::new(()),
                 settings_path,
                 granted_paths: Mutex::default(),
+                early_records: Mutex::default(),
                 // Filled by the checklist in front of every meeting.
                 provider_health: Mutex::default(),
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -7821,6 +7953,7 @@ pub fn run() {
             source_search,
             attach_connected_source,
             remove_connected_source,
+            fetch_records_early,
             refresh_connected_sources,
             remove_client_context,
             list_client_documents,
@@ -7933,6 +8066,7 @@ mod tests {
                 meeting_control: Mutex::new(()),
                 settings_path: fixture.directory.join("settings.json"),
                 granted_paths: Mutex::default(),
+                early_records: Mutex::default(),
                 provider_health: Mutex::new(Vec::new()),
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 codex_server: Mutex::new(None),
@@ -8220,6 +8354,7 @@ mod tests {
                 url: "https://example.com/acme".into(),
                 modified_at: None,
                 content: "# Acme\n\nTwo-week pilot".into(),
+                read_at: Utc::now(),
             };
             if preexisting_copy {
                 fs::write(folder.join(&relative), &record().content).unwrap();
@@ -9979,6 +10114,7 @@ mod tests {
             settings_path: directory.join("settings.json"),
             provider_health: Mutex::new(Vec::new()),
             granted_paths: Mutex::default(),
+            early_records: Mutex::default(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             codex_server: Mutex::new(None),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -10207,6 +10343,27 @@ mod tests {
             url: "https://example.com/page".into(),
             modified_at: None,
             content: content.into(),
+            read_at: Utc::now(),
+        }
+    }
+
+    /// Fetches a client's records the way an open checklist does.
+    fn open_checklist(
+        state: &AppState,
+        client_id: Uuid,
+        fetch: impl Fn(&SourceRecord) -> Result<FetchedSource, String> + Sync,
+    ) {
+        if let Some(early) = plan_early_fetch(state, &client_id.to_string()).unwrap() {
+            run_early_fetch(state, &early, fetch);
+        }
+    }
+
+    /// Waits until `done`, but not forever.
+    fn wait_until(done: impl Fn() -> bool, what: &str) {
+        let started = std::time::Instant::now();
+        while !done() {
+            assert!(started.elapsed().as_secs() < 10, "still waiting: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 
@@ -10256,6 +10413,251 @@ mod tests {
         assert_eq!(fs::read_to_string(file(0)).unwrap(), "Changed");
         assert_eq!(fs::read_to_string(file(2)).unwrap(), "My edits");
         scanned.assert_rows_match_a_full_scan();
+        scanned.remove();
+    }
+
+    #[test]
+    fn early_records_change_nothing_until_a_start_saves_them() {
+        let _turn = managed::issuer_tests::account_turn();
+        let scanned = ScannedClient::new();
+        scanned.connect(2);
+        assert_eq!(scanned.scan().index_status, IndexStatus::Ready);
+        let id = scanned.client.id;
+        let file = scanned.client.folder_path.join("savvy-source-0.md");
+        let saved = || scanned.storage().list_clients().unwrap().remove(0);
+        let rows = || scanned.rows(&scanned.storage());
+        let before = (saved(), rows());
+        let read_at = DateTime::UNIX_EPOCH + chrono::Duration::days(1);
+        let app = scanned.app.handle().clone();
+        let state = app.state::<AppState>();
+        open_checklist(&state, id, |record| {
+            if record.record_id == "0" {
+                // Quitting, signing out and most commands need the gate.
+                drop(state.app_gate.try_begin().unwrap());
+                let switched_off = vec!["notes.md".to_owned()];
+                set_client_document_selection(id.to_string(), switched_off, app.state())?;
+            }
+            Ok(FetchedSource {
+                read_at,
+                ..page(record, "Changed")
+            })
+        });
+        let expected = ClientWorkspace {
+            excluded_paths: vec!["notes.md".into()],
+            ..before.0
+        };
+        assert_eq!((saved(), rows()), (expected, before.1));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "Saved");
+
+        let results = scanned.refresh(|_| panic!("asked twice")).unwrap();
+        assert!(results.iter().all(|result| result.status == "fresh"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "Changed");
+        let saved = saved();
+        assert_eq!(saved.excluded_paths, [PathBuf::from("notes.md")]);
+        for source in saved.connected_sources {
+            assert_eq!(source.refreshed_at, Some(read_at));
+        }
+        scanned.remove();
+    }
+
+    #[test]
+    fn a_start_fetches_what_failed_or_was_attached_since() {
+        let _turn = managed::issuer_tests::account_turn();
+        let scanned = ScannedClient::new();
+        scanned.connect(4);
+        let state = scanned.app.state::<AppState>();
+        open_checklist(&state, scanned.client.id, |record| {
+            match record.record_id.as_str() {
+                "1" => Err("offline for a moment".into()),
+                _ => Ok(page(record, "Changed")),
+            }
+        });
+        // Back on the page before, the customer attaches record 3 again, adds 4 and removes 2.
+        scanned.connect(5);
+        let mut client = scanned.storage().list_clients().unwrap().remove(0);
+        client.connected_sources[3].refreshed_at = Some(Utc::now());
+        client.connected_sources.remove(2);
+        scanned.storage().save_client(&client).unwrap();
+        open_checklist(&state, scanned.client.id, |_| panic!("asked twice"));
+
+        let start = || {
+            let asked = Mutex::new(Vec::new());
+            let results = scanned.refresh(|record| {
+                asked.lock().unwrap().push(record.record_id.clone());
+                Ok(page(record, "Changed"))
+            });
+            assert!(results.unwrap().iter().all(|item| item.status == "fresh"));
+            let mut asked = asked.into_inner().unwrap();
+            asked.sort();
+            asked
+        };
+        assert_eq!(start(), ["1", "3", "4"]);
+        let removed = scanned.client.folder_path.join("savvy-source-2.md");
+        assert_eq!(fs::read_to_string(removed).unwrap(), "Saved");
+        assert_eq!(start(), ["0", "1", "3", "4"], "they serve one start");
+        scanned.remove();
+    }
+
+    #[test]
+    fn a_start_waits_only_for_fetches_under_way_that_it_needs() {
+        let _turn = managed::issuer_tests::account_turn();
+        let scanned = ScannedClient::new();
+        scanned.connect(5);
+        let (id, state) = (scanned.client.id, scanned.app.state::<AppState>());
+        let (early, late) = <(Mutex<Vec<String>>, Mutex<Vec<String>>)>::default();
+        let over = std::sync::atomic::AtomicBool::new(false);
+        let results = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                open_checklist(&state, id, |record| {
+                    early.lock().unwrap().push(record.record_id.clone());
+                    let start_waits = || state.early_records.lock().unwrap().is_empty();
+                    wait_until(start_waits, "a start that takes over");
+                    match record.record_id.as_str() {
+                        "1" => Err("offline".into()),
+                        "2" => {
+                            let over = || over.load(std::sync::atomic::Ordering::SeqCst);
+                            wait_until(over, "a start without the removed record");
+                            Ok(page(record, "Changed"))
+                        }
+                        _ => Ok(page(record, "Changed")),
+                    }
+                });
+            });
+            wait_until(|| early.lock().unwrap().len() == 3, "three early fetches");
+            let mut client = scanned.storage().list_clients().unwrap().remove(0);
+            client.connected_sources.remove(2);
+            scanned.storage().save_client(&client).unwrap();
+            let results = scanned.refresh(|record| {
+                late.lock().unwrap().push(record.record_id.clone());
+                Ok(page(record, "Changed"))
+            });
+            over.store(true, std::sync::atomic::Ordering::SeqCst);
+            results.unwrap()
+        });
+        let errors = results.iter().map(|result| result.error.as_deref());
+        assert_eq!(
+            errors.collect::<Vec<_>>(),
+            [None, Some("offline"), None, None]
+        );
+        for (asked, expected) in [(early, &["0", "1", "2"][..]), (late, &["3", "4"])] {
+            let mut asked = asked.into_inner().unwrap();
+            asked.sort();
+            assert_eq!(asked, expected);
+        }
+        scanned.remove();
+    }
+
+    #[test]
+    fn early_records_of_another_client_account_or_time_are_not_used() {
+        let _turn = managed::issuer_tests::account_turn();
+        let scanned = ScannedClient::new();
+        let state = scanned.app.state::<AppState>();
+        let (id, access) = (scanned.client.id, managed::source_access_generation());
+        let copy = scanned.client.folder_path.join("savvy-source-0.md");
+        for (client_id, access, age, used) in [
+            (id, access, 0, true),
+            (id, access, 110, true),
+            (Uuid::new_v4(), access, 0, false),
+            (id, access + 1, 0, false),
+            (id, access, 120, false),
+            // Somebody has set the computer's clock back.
+            (id, access, -3600, false),
+        ] {
+            scanned.connect(1);
+            let client = scanned.storage().list_clients().unwrap().remove(0);
+            let record = source_record(&client.connected_sources[0]);
+            let early = page(&record, "Early");
+            let early = EarlyRecords {
+                client_id,
+                access,
+                since: Utc::now() - chrono::Duration::seconds(age),
+                results: vec![(record, Mutex::new(Some(Ok(early))))],
+            };
+            *state.early_records.lock().unwrap() = vec![std::sync::Arc::new(early)];
+            let results = scanned.refresh(|record| Ok(page(record, "At the start")));
+            assert!(results.is_ok());
+            let expected = if used { "Early" } else { "At the start" };
+            assert_eq!(fs::read_to_string(&copy).unwrap(), expected, "{age} s old");
+        }
+        scanned.remove();
+    }
+
+    #[test]
+    fn signing_out_ends_an_early_fetch_and_the_use_of_its_records() {
+        let _turn = managed::issuer_tests::account_turn();
+        let scanned = ScannedClient::new();
+        scanned.connect(4);
+        let state = scanned.app.state::<AppState>();
+        let signed_in = managed::source_access_generation();
+        let asked = Mutex::new(Vec::new());
+        let ask = |record: &SourceRecord| {
+            asked.lock().unwrap().push(record.record_id.clone());
+            Ok(page(record, "Changed"))
+        };
+        open_checklist(&state, scanned.client.id, |record| {
+            let found = ask(record);
+            wait_until(|| asked.lock().unwrap().len() >= 3, "three fetches");
+            if record.record_id == "0" {
+                managed::sign_out()?;
+            }
+            let signed_out = || managed::source_access_generation() != signed_in;
+            wait_until(signed_out, "the sign-out");
+            found
+        });
+        assert_eq!(asked.lock().unwrap().len(), 3, "the fourth came later");
+        scanned.refresh(ask).unwrap();
+        assert_eq!(asked.lock().unwrap().len(), 3 + 4);
+        scanned.remove();
+    }
+
+    #[test]
+    fn early_fetches_leave_room_for_a_start_under_the_services_limit() {
+        let _turn = managed::issuer_tests::account_turn();
+        for (first, second, expected) in [
+            (3, 6, [3, 9]),
+            (10, 10, [10, 20]),
+            (11, 10, [11, 11]),
+            (15, 1, [15, 15]),
+            (16, 1, [0, 1]),
+        ] {
+            let scanned = ScannedClient::new();
+            scanned.connect(first);
+            let client = scanned.storage().list_clients().unwrap().remove(0);
+            let mut other = ClientWorkspace::new("Other", scanned.root.join("other"));
+            let source = client.connected_sources[0].clone();
+            other.connected_sources = vec![source; second];
+            scanned.storage().save_client(&other).unwrap();
+            let state = scanned.app.state::<AppState>();
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let total = [client.id, other.id].map(|id| {
+                // Opening it again asks for nothing.
+                for _ in 0..2 {
+                    open_checklist(&state, id, |record| {
+                        asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(page(record, "Changed"))
+                    });
+                }
+                asked.load(std::sync::atomic::Ordering::SeqCst)
+            });
+            assert_eq!(total, expected, "{first} and {second} records");
+            assert!(total[1] + first.max(second) <= FETCH_LIMIT);
+            scanned.remove();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_records_are_gone_after_two_minutes() {
+        // Without records, so that nothing asks the service.
+        let scanned = ScannedClient::new();
+        let state = scanned.app.state::<AppState>();
+        let kept = || state.early_records.lock().unwrap().len();
+        let (id, app) = (scanned.client.id.to_string(), scanned.app.handle().clone());
+        let mut fetching = std::pin::pin!(fetch_records_early(id, app));
+        let almost = std::time::Duration::from_secs(119);
+        let early = tokio::time::timeout(almost, &mut fetching).await;
+        assert_eq!((early.is_err(), kept()), (true, 1));
+        fetching.await.unwrap();
+        assert_eq!(kept(), 0);
         scanned.remove();
     }
 
@@ -10744,6 +11146,7 @@ mod tests {
                 url: "https://example.com/pilot".into(),
                 modified_at: None,
                 content: "Two-week pilot".into(),
+                read_at: Utc::now(),
             };
             save_connected_source(&mut storage, client, "savvy-source.md".into(), record).unwrap();
         };
