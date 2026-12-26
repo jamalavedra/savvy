@@ -236,15 +236,8 @@ pub fn open_verified(path: &Path) -> io::Result<File> {
 }
 #[cfg(windows)]
 pub fn open_verified(path: &Path) -> io::Result<File> {
-    use std::os::windows::{
-        ffi::OsStringExt,
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-    };
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFinalPathNameByHandleW, GetLongPathNameW, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_OPEN_REPARSE_POINT,
-    };
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, GetLongPathNameW};
 
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -257,18 +250,20 @@ pub fn open_verified(path: &Path) -> io::Result<File> {
             return Err(io::Error::other("invalid document path"));
         }
         component_path.push(component);
+        // A reparse point is not always a link: Data Deduplication and cloud drives mark their
+        // files too. `is_symlink` is true only for marks that stand for another path, such as
+        // symbolic links, junctions and mount points.
         if matches!(component, Component::Normal(_))
-            && std::fs::symlink_metadata(&component_path)?.file_attributes()
-                & FILE_ATTRIBUTE_REPARSE_POINT
-                != 0
+            && std::fs::symlink_metadata(&component_path)?
+                .file_type()
+                .is_symlink()
         {
-            return Err(io::Error::other("document path contains a reparse point"));
+            return Err(io::Error::other("document path contains a link"));
         }
     }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&absolute)?;
+    // FILE_FLAG_OPEN_REPARSE_POINT would read the stub of a deduplicated file, not its text. If a
+    // link replaces a part of the path after the check, the final path below differs.
+    let file = File::open(&absolute)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("document must be a regular file"));
     }
@@ -615,5 +610,120 @@ mod windows_security_tests {
         if std::os::windows::fs::symlink_file(&source, &alias).is_ok() {
             assert!(open_verified(&alias).is_err());
         }
+    }
+
+    #[test]
+    fn a_junction_does_not_lead_out_of_the_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("private.md"), "private").unwrap();
+        let junction = root.path().join("linked");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(outside.path())
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(open_verified(&junction.join("private.md")).is_err());
+        let report = scan_folder(Uuid::nil(), root.path(), |_| false).unwrap();
+        assert!(report.documents.is_empty());
+    }
+
+    /// Turns a folder and its document into cloud files, as OneDrive does. Windows hides their
+    /// marks from most programs, so this thread asks to see them.
+    #[test]
+    fn a_marked_document_that_is_not_a_link_is_read() {
+        use std::{
+            fs::OpenOptions,
+            os::windows::{
+                ffi::OsStrExt,
+                fs::{MetadataExt, OpenOptionsExt},
+                io::AsRawHandle,
+            },
+            ptr::{null, null_mut},
+        };
+        use windows_sys::{
+            core::w,
+            Wdk::Storage::FileSystem::RtlSetThreadPlaceholderCompatibilityMode,
+            Win32::Storage::{
+                CloudFilters::{
+                    CfConvertToPlaceholder, CfRegisterSyncRoot, CfUnregisterSyncRoot,
+                    CF_CONVERT_FLAG_MARK_IN_SYNC, CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_FULL,
+                    CF_POPULATION_POLICY, CF_POPULATION_POLICY_ALWAYS_FULL, CF_REGISTER_FLAG_NONE,
+                    CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
+                },
+                FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS},
+            },
+        };
+
+        const PHCM_EXPOSE_PLACEHOLDERS: i8 = 2;
+        let drive = tempfile::tempdir().unwrap();
+        let folder = drive.path().join("Client");
+        let document = folder.join("notes.md");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&document, "source").unwrap();
+        let path = drive.path().as_os_str().encode_wide();
+        let path: Vec<u16> = path.chain(Some(0)).collect();
+        let registration = CF_SYNC_REGISTRATION {
+            StructSize: size_of::<CF_SYNC_REGISTRATION>() as u32,
+            ProviderName: w!("Savvy test"),
+            ProviderVersion: w!("1"),
+            ..Default::default()
+        };
+        let policies = CF_SYNC_POLICIES {
+            StructSize: size_of::<CF_SYNC_POLICIES>() as u32,
+            Hydration: CF_HYDRATION_POLICY {
+                Primary: CF_HYDRATION_POLICY_FULL,
+                ..Default::default()
+            },
+            Population: CF_POPULATION_POLICY {
+                Primary: CF_POPULATION_POLICY_ALWAYS_FULL,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let registered = unsafe {
+            CfRegisterSyncRoot(
+                path.as_ptr(),
+                &registration,
+                &policies,
+                CF_REGISTER_FLAG_NONE,
+            )
+        };
+        assert_eq!(registered, 0, "{registered:#x}");
+        for path in [&folder, &document] {
+            let file = OpenOptions::new()
+                .write(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .unwrap();
+            let converted = unsafe {
+                CfConvertToPlaceholder(
+                    file.as_raw_handle(),
+                    null(),
+                    0,
+                    CF_CONVERT_FLAG_MARK_IN_SYNC,
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            assert_eq!(converted, 0, "{converted:#x}");
+        }
+
+        let mode = unsafe { RtlSetThreadPlaceholderCompatibilityMode(PHCM_EXPOSE_PLACEHOLDERS) };
+        let marked = [&folder, &document].map(|path| {
+            let attributes = std::fs::symlink_metadata(path).unwrap().file_attributes();
+            attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        });
+        let text = open_verified(&document).and_then(io::read_to_string);
+        let report = scan_folder(Uuid::nil(), &folder, |_| false);
+        unsafe {
+            RtlSetThreadPlaceholderCompatibilityMode(mode);
+            CfUnregisterSyncRoot(path.as_ptr());
+        }
+        assert_eq!(marked, [true, true]);
+        assert_eq!(text.unwrap(), "source");
+        assert_eq!(report.unwrap().documents.len(), 1);
     }
 }
