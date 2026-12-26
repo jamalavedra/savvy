@@ -205,9 +205,10 @@ describe("App", () => {
         expect.objectContaining({ startListeningShortcut: "Control+Shift+M" }),
       ),
     );
-    fireEvent.click(
-      screen.getByRole("button", { name: "System Audio Output" }),
-    );
+    // The dropdown ignores clicks until the shortcut is saved.
+    const output = screen.getByRole("button", { name: "System Audio Output" });
+    await waitFor(() => expect(output).toBeEnabled());
+    fireEvent.click(output);
     fireEvent.click(
       await screen.findByRole("option", { name: "Meeting headphones" }),
     );
@@ -2731,9 +2732,11 @@ describe("App", () => {
       screen.getByRole("button", { name: "Transcription Provider" }),
     );
     fireEvent.click(screen.getByRole("option", { name: "AssemblyAI" }));
-    expect(
-      await screen.findByRole("button", { name: "Transcription Model" }),
-    ).toHaveTextContent("Universal-3 Pro Streaming");
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Transcription Model" }),
+      ).toHaveTextContent("Universal-3 Pro Streaming"),
+    );
     expect(
       screen.getByRole("button", { name: "Conversation Language" }),
     ).toHaveTextContent("Auto Detect");
@@ -2833,6 +2836,8 @@ describe("App", () => {
     expect(
       (await screen.findAllByText(/savvy-brief-v4.md/)).length,
     ).toBeGreaterThan(0);
+    // The app opens the finished brief, so wait for it before leaving the page.
+    await screen.findByRole("heading", { name: "Your meeting brief" });
 
     fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
     expect(await screen.findByText("Start Hidden")).toBeVisible();

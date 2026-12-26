@@ -286,6 +286,7 @@ async function fixture(
   let rawText: string | undefined;
   const provider = createServer(async (req, res) => {
     let raw = "";
+    req.setEncoding("utf8"); // A chunk can end in the middle of a character.
     for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw) as Record<string, unknown>;
     calls.push({
@@ -2385,11 +2386,140 @@ test("Fireworks admits a full generated brief and still rejects oversized contex
   assert.equal(
     (
       await h.post(path, {
-        request: { ...request, briefMarkdown: "x".repeat(40_000) },
+        request: { ...request, briefMarkdown: "x".repeat(60_000) },
       })
     ).body.code,
     "context_too_large",
   );
   assert.deepEqual(balance(h.db, 1n, h.state.clock()), before);
   assert.equal(h.calls.length, 0);
+});
+
+test("Fireworks accepts the longest documents the desktop collects for a brief", async (t) => {
+  const h = await fixture(t, { env: { SAVVY_FIREWORKS_API_KEY: "synthetic" } });
+  const excerpts = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      ...request.clientEvidence[0],
+      sourceId: `00000000-0000-0000-0000-${String(i).padStart(12, "0")}`,
+      text: "д".repeat(2500),
+    }));
+  // 320,000 characters of client documents and 120,000 of guidance.
+  const response = await h.post("/v1/briefs", {
+    idempotencyKey: "longest",
+    request: {
+      ...request,
+      clientEvidence: excerpts(128),
+      guidance: excerpts(48),
+    },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(JSON.stringify(h.calls[0].body).match(/д/g)?.length, 440_000);
+  assert.equal(balance(h.db, 1n, h.state.clock()).briefsAvailable, 19n);
+});
+
+test("Fireworks refuses a brief that could overflow the model before paying for it", async (t) => {
+  const h = await fixture(t, { env: { SAVVY_FIREWORKS_API_KEY: "synthetic" } });
+  const empty = briefRequest.parse({ ...request, instructions: "" });
+  const body = requestBody(
+    h.state,
+    briefPrompt(empty),
+    briefOutputSchema(empty),
+  );
+  // Every byte could be a token, beside 4,096 for the template and as many for output.
+  const room =
+    1_040_000 - 2 * 4096 - Buffer.byteLength(JSON.stringify(body), "utf8");
+  const send = (key: string, length: number) =>
+    h.post("/v1/briefs", {
+      idempotencyKey: key,
+      request: { ...request, instructions: "x".repeat(length) },
+    });
+  const before = balance(h.db, 1n, h.state.clock());
+  const refused = await send("over", room + 1);
+  assert.equal(refused.status, 413);
+  assert.match(refused.body.message, /exceeds the managed limit/);
+  assert.equal(h.calls.length, 0);
+  assert.deepEqual(balance(h.db, 1n, h.state.clock()), before);
+  assert.equal((await send("fits", room)).status, 200);
+});
+
+test("Claude briefs keep their limit of 120,000 counted tokens", async (t) => {
+  const h = await fixture(t);
+  h.setCount(120_001);
+  const refused = await h.post("/v1/briefs", {
+    idempotencyKey: "over",
+    request,
+  });
+  assert.equal(refused.body.code, "context_too_large");
+  h.setCount(120_000);
+  const accepted = await h.post("/v1/briefs", {
+    idempotencyKey: "at",
+    request,
+  });
+  assert.equal(accepted.status, 200);
+  assert.equal(h.calls.filter((c) => c.path === "/v1/messages").length, 1);
+});
+
+test("Fireworks advises a long Cyrillic meeting with full notes and refuses more before paying for it", async (t) => {
+  const h = await fixture(t, { env: { SAVVY_FIREWORKS_API_KEY: "synthetic" } });
+  h.setOutput(advice);
+  h.db
+    .transaction(() => createSession(h.db, 1n, SESSION, h.state.clock()))
+    .immediate();
+  const id = (n: number) =>
+    `00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
+  // The desktop sends up to six excerpts of 300 words and keeps twelve notes of each kind.
+  const start = {
+    ...adviceRequest,
+    briefMarkdown: "Условия ".repeat(800),
+    evidence: Array.from({ length: 6 }, (_, i) => ({
+      ...adviceRequest.evidence[0],
+      id: i ? id(10 + i) : SOURCE,
+      excerpt: "сделка ".repeat(300).trim(),
+    })),
+    recentTurns: [],
+    focalTurnIds: [],
+  };
+  const ready = await h.post(`/v1/sessions/${SESSION}/context`, {
+    request: start,
+  });
+  assert.deepEqual(ready.body, { ready: true, reservedInputTokens: 28_000 });
+  h.audio();
+  const kinds = [
+    "decision",
+    "objection",
+    "question",
+    "commitment",
+    "constraint",
+    "concession",
+  ];
+  const notes = Array.from({ length: 72 }, (_, i) => ({
+    kind: kinds[i % 6],
+    text: `${i} ${"сделка ".repeat(8).trim()}`,
+    sourceTurnIds: [id(100 + i)],
+  }));
+  const send = (idempotencyKey: string, padding: number) =>
+    h.post(`/v1/sessions/${SESSION}/recommendations`, {
+      idempotencyKey,
+      leaseVersion: 1,
+      request: {
+        ...start,
+        briefMarkdown: start.briefMarkdown + "x".repeat(padding),
+        meetingLedger: { items: notes },
+        recentTurns: Array.from({ length: 26 }, (_, i) => ({
+          ...adviceRequest.recentTurns[0],
+          id: i ? id(200 + i) : TURN,
+          text: "сделка ".repeat(13).trim(),
+        })),
+        focalTurnIds: [TURN],
+      },
+    });
+  assert.equal((await send("full", 0)).status, 200);
+  const sent = JSON.stringify({ ...h.calls[0].body, max_tokens: undefined });
+  for (const note of notes) assert.ok(sent.includes(note.text));
+  // The count is what was sent, in bytes, plus 4,096 for the supplier's template.
+  const room = 76_000 - 4096 - Buffer.byteLength(sent, "utf8");
+  assert.equal((await send("fits", room)).status, 200);
+  const refused = await send("over", room + 1);
+  assert.equal(refused.body.code, "context_too_large");
+  assert.equal(h.calls.length, 2);
 });

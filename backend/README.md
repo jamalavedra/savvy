@@ -66,11 +66,13 @@ For managed GLM-5.3, set `SAVVY_FIREWORKS_API_KEY`,
 serverless Messages with schema output and the model's required thinking enabled.
 Its byte-level BPE lets the shared input check conservatively bound tokens using
 serialized UTF-8 bytes plus 4096 tokens of template overhead. Some inputs below
-the real token limit will be rejected; required context is never trimmed. Briefs,
-meeting readiness and advice retain their respective 120k/16k/24k limits. Usage
-includes cached input, and costs use the standard GLM-5.3 rates. Other Fireworks
-models require verification before configuration. An empty Fireworks key retains
-the Anthropic variables and Claude path.
+the real token limit will be rejected; required context is never trimmed. By this
+count, meeting readiness and advice are limited to 48k/76k. A brief may fill the
+model's 1,040,000-token window less its 4,096 output tokens, because the desktop
+sends up to 1 MiB. Claude counts real tokens and limits briefs, meeting readiness
+and advice to 120k/16k/24k. Usage includes cached input, and costs use the standard
+GLM-5.3 rates. Other Fireworks models require verification before configuration. An
+empty Fireworks key retains the Anthropic variables and Claude path.
 
 Set `COMPOSIO_API_KEY` to enable connected sources for signed-in managed users.
 Savvy stores one toolkit-limited Composio session per internal account and allows
