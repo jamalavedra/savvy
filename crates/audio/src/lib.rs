@@ -208,6 +208,20 @@ fn shareable_displays() -> Result<Vec<SCDisplay>, AudioError> {
         .map_err(|error| AudioError::Capture(error.to_string()))
 }
 
+/// macOS always captures the screen along with the sound, by default up to 60 times a second at
+/// 1920 x 1080. Nothing reads those pictures, so this asks for a tiny one once a second.
+#[cfg(target_os = "macos")]
+fn system_audio_configuration() -> SCStreamConfiguration {
+    SCStreamConfiguration::new()
+        .with_captures_audio(true)
+        .with_excludes_current_process_audio(true)
+        .with_sample_rate(48_000)
+        .with_channel_count(1)
+        .with_width(2)
+        .with_height(2)
+        .with_fps(1)
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn system_audio_level(
     last_error: &Mutex<Option<String>>,
@@ -847,11 +861,7 @@ impl AudioCapture for SystemAudioCapture {
             .with_display(&display)
             .with_excluding_windows(&[])
             .build();
-        let configuration = SCStreamConfiguration::new()
-            .with_captures_audio(true)
-            .with_excludes_current_process_audio(true)
-            .with_sample_rate(48_000)
-            .with_channel_count(1);
+        let configuration = system_audio_configuration();
         self.level = Arc::new(AtomicU32::new(0));
         let level = self.level.clone();
         let sender = self.sender.clone();
@@ -1137,6 +1147,19 @@ mod tests {
         );
         assert!(system_stop_result(Err(SCError::CaptureStartFailed(terminal.into()))).is_err());
         assert!(system_stop_result(Err(SCError::stream_error(terminal))).is_err());
+    }
+
+    /// macOS keeps the settings, so this reads back what it accepted.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_audio_asks_macos_for_sound_and_hardly_any_pictures() {
+        let settings = system_audio_configuration();
+        assert_eq!((settings.width(), settings.height()), (2, 2));
+        assert_eq!(settings.minimum_frame_interval().as_seconds(), Some(1.0));
+        assert!(settings.captures_audio());
+        assert!(settings.excludes_current_process_audio());
+        assert_eq!(settings.sample_rate(), 48_000);
+        assert_eq!(settings.channel_count(), 1);
     }
 
     #[cfg(target_os = "macos")]
