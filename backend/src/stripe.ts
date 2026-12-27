@@ -32,6 +32,9 @@ const EVENT_RETENTION_MS = 30n * DAY_MS;
 // These re-reads only catch what all three missed.
 export const RECHECK_MS = 3_600_000n;
 export const LAPSED_RECHECK_MS = 300_000n;
+// Stripe drafts a renewal invoice when the period ends and charges it about an
+// hour later. Unused monthly hours last this much longer to cover the wait.
+const RENEWAL_LEEWAY_MS = 10_800_000n;
 
 export const billingDeadline = new AsyncLocalStorage<AbortSignal>();
 export function checkDeadline() {
@@ -865,7 +868,15 @@ async function processEventInner(
           .prepare("INSERT OR IGNORE INTO subscription_periods VALUES(?,?,?,?)")
           .run(subscription, start, end, objectId).changes;
         if (fresh === 1)
-          grantPurchase(state, account, objectId, "monthly", offer, start, end);
+          grantPurchase(
+            state,
+            account,
+            objectId,
+            "monthly",
+            offer,
+            start,
+            end + RENEWAL_LEEWAY_MS,
+          );
         db.prepare(
           "INSERT INTO subscriptions(account_id,stripe_subscription_id,price_id,status,paid_through_ms,updated_at_ms) VALUES(?,?,?,'active',?,?) ON CONFLICT(stripe_subscription_id) DO UPDATE SET paid_through_ms=max(COALESCE(paid_through_ms,0),excluded.paid_through_ms)",
         ).run(

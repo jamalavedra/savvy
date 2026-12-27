@@ -128,7 +128,7 @@ Observed: pending. Status: NOT RUN. Evidence: pending.
 
 ### TEST-007
 
-Complete a monthly test purchase and verify ten hours and twenty briefs with the paid-period expiry. Billing Portal cancellation changes renewal state without removing already-paid access. Exercise delayed payment/reconciliation and refund/dispute handling with actual test events; require the existing Stripe event tests to pass. For renewal, use a Stripe test clock and verify ledger period timestamps; keep backend wall-clock expiry assertions in deterministic tests rather than changing the host clock.
+Complete a monthly test purchase and verify ten hours and twenty briefs that expire three hours after the paid period ends. Billing Portal cancellation changes renewal state without removing already-paid access. Exercise delayed payment/reconciliation and refund/dispute handling with actual test events; require the existing Stripe event tests to pass. For renewal, use a Stripe test clock and verify ledger period timestamps; keep backend wall-clock expiry assertions in deterministic tests rather than changing the host clock.
 
 Observed: pending. Status: NOT RUN. Evidence: pending.
 

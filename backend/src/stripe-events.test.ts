@@ -17,6 +17,7 @@ import { ServiceState } from "./state.js";
 import { managedRequest } from "./api.js";
 import { CATALOG, recoverPrice, historical } from "./catalog.js";
 import { balance, accountSummary, insertGrant } from "./billing.js";
+import { onAudio } from "./sessions.js";
 import {
   acquireBilling,
   bindCustomer,
@@ -1316,12 +1317,118 @@ test("invoice replay grants once, a pack refund preserves monthly time, and a wo
     balance(h.db, 1n, h.state.clock()).meetingMsAvailable,
     36_000_000n,
   );
-  h.advance(2_592_000_000n);
+  h.advance(2_592_000_000n + 10_800_000n);
   assert.equal(
     (await h.deliver(event("evt_month", "invoice.paid", "in_one"))).status,
     200,
   );
   assert.equal(balance(h.db, 1n, h.state.clock()).meetingMsAvailable, 0n);
+});
+
+/** A subscriber whose renewal invoice Stripe still holds in draft at the period's end. */
+async function renewingSubscriber(t: TestContext) {
+  const h = await fixture(t);
+  const month = 2_592_000;
+  const start = Number(h.state.clock() / 1000n);
+  const renewal = invoice("sub_one", start + month, start + 2 * month);
+  h.objects.set(
+    "/v1/invoices/in_one",
+    invoice("sub_one", start, start + month),
+  );
+  h.objects.set("/v1/invoices/in_two", { ...renewal, status: "draft" });
+  h.objects.set("/v1/subscriptions/sub_one", {
+    customer: "cus_test",
+    status: "active",
+    latest_invoice: "in_two",
+    items: { data: [{ price: "price_monthly" }] },
+  });
+  await h.deliver(event("evt_first", "invoice.paid", "in_one"));
+  const periodEnd = BigInt(start + month) * 1000n;
+  return {
+    ...h,
+    periodEnd,
+    goTo: (ms: bigint) => h.advance(ms - h.state.clock()),
+    async payRenewal() {
+      h.objects.set("/v1/invoices/in_two", renewal);
+      await h.deliver(event("evt_second", "invoice.paid", "in_two"));
+    },
+  };
+}
+
+test("a subscriber can start a meeting while the renewal invoice is a draft, for three hours", async (t) => {
+  const h = await renewingSubscriber(t);
+  h.goTo(h.periodEnd + 60_000n);
+  const started = await h.post("/v1/sessions", {
+    sessionId: "00000000-0000-4000-8000-000000000001",
+  });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  assert.ok(
+    h.calls.includes("/v1/invoices/in_two"),
+    "the renewal is still looked up as soon as the period ends",
+  );
+  const summary = () => accountSummary(h.db, 1n, h.state.clock());
+  assert.equal(summary().subscription?.paidThroughMs, h.periodEnd);
+  h.goTo(h.periodEnd + 10_800_000n - 1n);
+  assert.equal(summary().briefsAvailable, 20n);
+  h.advance(1n);
+  assert.equal(summary().briefsAvailable, 0n);
+  assert.equal(summary().meetingMsAvailable, 0n);
+});
+
+test("meetings across a renewal spend the old month, then the new one, and leave a pack alone", async (t) => {
+  const h = await renewingSubscriber(t);
+  h.db
+    .transaction(() =>
+      insertGrant(
+        h.db,
+        1n,
+        "pack",
+        "pack",
+        10_800_000n,
+        6n,
+        h.state.clock(),
+        null,
+      ),
+    )
+    .immediate();
+  const meet = async (sessionId: string, seconds: number) => {
+    assert.equal((await h.post("/v1/sessions", { sessionId })).status, 200);
+    for (let i = 0; i < seconds; i++) {
+      const now = h.state.clock();
+      assert.equal(
+        onAudio(h.state, 1n, sessionId, "microphone", 32_000, now),
+        "continue",
+      );
+      h.advance(1000n);
+    }
+    const stop = { leaseVersion: 1, commandId: 1 };
+    const stopped = await h.post(`/v1/sessions/${sessionId}/stop`, stop);
+    assert.equal(stopped.body.settledMs, seconds * 1000);
+  };
+  const used = () =>
+    h.db
+      .prepare("SELECT origin,meeting_ms_used AS ms FROM allowance_grants")
+      .all();
+  h.goTo(h.periodEnd - 7000n);
+  await meet("00000000-0000-4000-8000-000000000001", 20);
+  assert.deepEqual(used(), [
+    { origin: "in_one", ms: 20_000n },
+    { origin: "pack", ms: 0n },
+  ]);
+  await h.payRenewal();
+  h.goTo(h.periodEnd + 10_800_000n - 7000n);
+  await meet("00000000-0000-4000-8000-000000000002", 20);
+  assert.deepEqual(used(), [
+    { origin: "in_one", ms: 27_000n },
+    { origin: "pack", ms: 0n },
+    { origin: "in_two", ms: 13_000n },
+  ]);
+  assert.equal(
+    accountSummary(h.db, 1n, h.state.clock()).allowances.monthly
+      .meetingMsAvailable,
+    36_000_000n - 13_000n,
+    "none of the old month's time carries over",
+  );
 });
 
 test("missed renewal and initial subscription checkout recover without synthetic event growth, and cancellation leaves packs", async (t) => {
