@@ -358,6 +358,15 @@ pub struct TextChunk {
     pub locator: SourceLocator,
 }
 
+/// How many bytes the words of a chunk may take on average, each with its space. English needs 7
+/// and Korean 12. Tamil would need 30, and in Chinese, which has no spaces, a paragraph is one
+/// word, so a limit on words alone lets a chunk hold a whole contract.
+const WORD_BYTES: usize = 13;
+/// Text that goes on for longer than this without a space counts as several words.
+const LONG_WORD_BYTES: usize = 120;
+
+/// Cuts text into chunks of up to `size` words, which take up to `size * WORD_BYTES` bytes. Each
+/// chunk repeats the end of the one before: up to `overlap` words, limited in the same way.
 pub fn chunk_text(
     document_id: EntityId,
     text: &str,
@@ -367,28 +376,54 @@ pub fn chunk_text(
 ) -> Vec<TextChunk> {
     assert!(size > 0, "chunk size must be non-zero");
     assert!(overlap < size, "overlap must be smaller than chunk size");
-    let words: Vec<&str> = text.split_whitespace().collect();
-    if words.is_empty() {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
         return Vec::new();
     }
+    let locator_json = serde_json::to_vec(&locator).expect("source locator serializes");
+    let bounds = word_bounds(&text);
+    let fits = |from: usize, to: usize, words: usize| {
+        to - from <= words && bounds[to] - bounds[from] <= words * WORD_BYTES
+    };
 
+    let last = bounds.len() - 1;
     let mut chunks = Vec::new();
     let mut start = 0;
-    while start < words.len() {
-        let end = (start + size).min(words.len());
-        let chunk = words[start..end].join(" ");
-        let locator_json = serde_json::to_vec(&locator).expect("source locator serializes");
+    loop {
+        let mut end = start + 1;
+        while end < last && fits(start, end + 1, size) {
+            end += 1;
+        }
+        let chunk = text[bounds[start]..bounds[end]].trim_end();
         chunks.push(TextChunk {
             id: stable_id(&[document_id.as_bytes(), &locator_json, chunk.as_bytes()]),
-            text: chunk,
+            text: chunk.to_owned(),
             locator: locator.clone(),
         });
-        if end == words.len() {
-            break;
+        if end == last {
+            return chunks;
         }
-        start = end - overlap;
+        let earliest = start + 1;
+        start = end;
+        while start > earliest && fits(start - 1, end, overlap) {
+            start -= 1;
+        }
     }
-    chunks
+}
+
+/// Where each word of `text` starts, and where the last one ends. A space belongs to the word
+/// before it.
+fn word_bounds(text: &str) -> Vec<usize> {
+    let mut bounds = vec![0];
+    let mut start = 0;
+    for (index, _) in text.char_indices().skip(1) {
+        if text[..index].ends_with(' ') || index - start >= LONG_WORD_BYTES {
+            bounds.push(index);
+            start = index;
+        }
+    }
+    bounds.push(text.len());
+    bounds
 }
 
 fn stable_id(parts: &[&[u8]]) -> Uuid {
@@ -501,6 +536,61 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].text, "one two three four");
         assert_eq!(chunks[1].text, "four five six seven");
+    }
+
+    #[test]
+    fn chunks_count_words_where_words_are_short() {
+        let words = (0..700)
+            .map(|number| format!("word{number}"))
+            .collect::<Vec<_>>();
+        let locator = SourceLocator::document("notes");
+        let chunks = chunk_text(Uuid::nil(), &words.join("\n"), locator, 300, 40);
+        let expected = [0..300, 260..560, 520..700].map(|range| words[range].join(" "));
+        assert_eq!(chunks.len(), expected.len());
+        for (chunk, expected) in chunks.iter().zip(expected) {
+            assert_eq!(chunk.text, expected);
+        }
+    }
+
+    #[test]
+    fn chunks_stay_small_where_words_are_long_or_have_no_spaces() {
+        let japanese = |number: usize| format!("第{number}項の検収期間は、納品後十日間とする。");
+        let tamil = |number: usize| format!("ஒப்பந்தத்தின்படி{number}");
+        for (sentence, separator) in [
+            (&japanese as &dyn Fn(usize) -> String, ""),
+            (&japanese, "\n"),
+            (&tamil, " "),
+        ] {
+            let sentences = (0..700).map(sentence).collect::<Vec<_>>();
+            let locator = SourceLocator::document("notes");
+            let chunks = chunk_text(Uuid::nil(), &sentences.join(separator), locator, 300, 40);
+            let largest = chunks.iter().map(|chunk| chunk.text.len()).max();
+            assert!(largest <= Some(300 * WORD_BYTES), "{largest:?}");
+            // A sentence that a cut goes through is whole in the next chunk.
+            for sentence in sentences {
+                assert!(
+                    chunks.iter().any(|chunk| chunk.text.contains(&sentence)),
+                    "{sentence}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_chunk_never_starts_where_the_one_before_did() {
+        // The long word does not fit beside the short one, and the short one fits the overlap.
+        let text = format!("one {}", "x".repeat(60));
+        let chunks = chunk_text(Uuid::nil(), &text, SourceLocator::document("notes"), 4, 1);
+        let texts = chunks.iter().map(|chunk| chunk.text.as_str());
+        assert_eq!(texts.collect::<Vec<_>>(), ["one", &"x".repeat(60)]);
+    }
+
+    #[test]
+    fn text_without_words_has_no_chunks() {
+        for text in ["", " \n\t"] {
+            let locator = SourceLocator::document("notes");
+            assert_eq!(chunk_text(Uuid::nil(), text, locator, 300, 40), []);
+        }
     }
 
     #[test]

@@ -4822,26 +4822,61 @@ fn prepare_generation(state: &AppState, seed: GenerationSeed) -> Result<PendingG
     })
 }
 
+/// How many characters make a search term in a script that has no spaces between words, or `None`
+/// in every other script. Only languages that a meeting can be held in matter here.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn unspaced_term_length(character: char) -> Option<usize> {
+    match character {
+        // Thai
+        '\u{e00}'..='\u{e7f}' => Some(4),
+        // Japanese and Chinese
+        '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' => Some(2),
+        _ => None,
+    }
+}
+
+/// What to look for in the documents: each word of `query`, and in a language without spaces
+/// between words every few characters in a row. Some transcripts have spaces there anyway, unlike
+/// the documents, so they are left out.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn search_terms(query: &str) -> HashSet<String> {
+    let query = query.to_lowercase();
+    let is_unspaced = |character: char| unspaced_term_length(character).is_some();
+    let mut terms = query
+        .split(|character: char| !character.is_alphanumeric() || is_unspaced(character))
+        .filter(|word| word.len() > 1)
+        .map(str::to_owned)
+        .collect::<HashSet<_>>();
+    for run in query.split(|character: char| !character.is_whitespace() && !is_unspaced(character))
+    {
+        let run = run
+            .split_whitespace()
+            .flat_map(str::chars)
+            .collect::<Vec<_>>();
+        let Some(length) = run.first().and_then(|first| unspaced_term_length(*first)) else {
+            continue;
+        };
+        terms.extend(run.windows(length.min(run.len())).map(String::from_iter));
+    }
+    terms
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn retrieve_snapshot_evidence(
     context_pack: &ContextPack,
     query: &str,
     limit: usize,
 ) -> Vec<SourceReference> {
-    let query = query.to_lowercase();
-    let tokens = query
-        .split(|character: char| !character.is_alphanumeric())
-        .filter(|token| token.len() > 1)
-        .collect::<HashSet<_>>();
+    let terms = search_terms(query);
     let mut ranked = context_pack
         .guideline_sources
         .iter()
         .chain(&context_pack.client_sources)
         .filter_map(|source| {
             let excerpt = source.excerpt.to_lowercase();
-            let score = tokens
+            let score = terms
                 .iter()
-                .filter(|token| excerpt.contains(**token))
+                .filter(|term| excerpt.contains(term.as_str()))
                 .count();
             (score > 0).then_some((score, source))
         })
@@ -11540,6 +11575,111 @@ mod tests {
 
         let results = retrieve_snapshot_evidence(&context, "What is the renewal price?", 6);
         assert_eq!(results, vec![expected]);
+    }
+
+    #[test]
+    fn speech_finds_its_passage_in_a_language_without_spaces() {
+        let document_id = Uuid::new_v4();
+        for (passages, spoken) in [
+            (
+                [
+                    "第六条 押金 租赁期满后七日内，甲方退还押金。",
+                    "第十条 房屋维修 空调等设备损坏的，由甲方负责维修。",
+                ],
+                "如果空调坏了,谁负责维修?",
+            ),
+            (
+                [
+                    "第21条（損害賠償）累計総額は、委託料を限度とする。",
+                    "第22条（解除）相手方は、本契約を解除することができる。",
+                ],
+                "途中で契約を解除できますか。",
+            ),
+            (
+                [
+                    "ข้อ 7. การจ้างช่วง ผู้รับจ้างจะต้องไม่เอางานไปให้ผู้อื่นรับจ้างช่วง",
+                    "ข้อ 15. ค่าปรับ ผู้รับจ้างจะต้องชำระค่าปรับเป็นรายวัน",
+                ],
+                "ถ้าส่งงานช้าโดนค่าปรับวันละเท่าไหร่",
+            ),
+        ] {
+            let context = ContextPack {
+                hash: "snapshot".into(),
+                language_policy: LanguagePolicy::Auto {
+                    preferred: "en".into(),
+                },
+                hard_constraints: Vec::new(),
+                guideline_sources: Vec::new(),
+                client_sources: passages
+                    .iter()
+                    .map(|passage| SourceReference {
+                        kind: ContextSourceKind::Client,
+                        document_id,
+                        chunk_id: Uuid::new_v4(),
+                        relative_path: "contract.docx".into(),
+                        locator: savvy_domain::SourceLocator::document("Document body"),
+                        excerpt: (*passage).into(),
+                    })
+                    .collect(),
+                brief: None,
+                client_id: None,
+                source_revision: "revision".into(),
+                excluded_paths: Vec::new(),
+            };
+            // Transcripts may have a space after every word or character.
+            let spaced = spoken.chars().map(|letter| format!("{letter} "));
+            for query in [spoken.to_owned(), spaced.collect()] {
+                let found = retrieve_snapshot_evidence(&context, &query, 6);
+                assert_eq!(found.len(), 1, "{query}");
+                assert_eq!(found[0].excerpt, passages[1], "{query}");
+            }
+        }
+    }
+
+    #[test]
+    fn search_terms_are_words_where_a_language_has_spaces() {
+        let terms = |query| {
+            let mut terms = search_terms(query).into_iter().collect::<Vec<_>>();
+            terms.sort();
+            terms
+        };
+        assert_eq!(terms("What's the price?"), ["price", "the", "what"]);
+        assert_eq!(terms("Ціна зросте на 5%"), ["зросте", "на", "ціна"]);
+        assert_eq!(terms("GitHub的费用"), ["github", "的费", "费用"]);
+        assert_eq!(terms("iPhone版"), ["iphone", "版"]);
+        assert_eq!(terms(" … "), [""; 0]);
+    }
+
+    #[test]
+    fn a_folder_without_spaces_leaves_room_for_a_brief_in_the_hosted_start_check() {
+        let folder = std::env::temp_dir().join(format!("savvy-unspaced-{}", Uuid::new_v4()));
+        fs::create_dir(&folder).unwrap();
+        for number in 0..6 {
+            let text = format!("契約書{number}の検収期間は、納品後十日間とする。").repeat(200);
+            fs::write(folder.join(format!("contract-{number}.md")), text).unwrap();
+        }
+        let (readiness, chunks) =
+            scan_source_scope(&folder, ContextSourceKind::Client, Uuid::nil(), &[]);
+        fs::remove_dir_all(folder).unwrap();
+        assert_eq!(readiness.document_count, 6);
+        let context = ContextPack {
+            hash: "snapshot".into(),
+            language_policy: LanguagePolicy::Fixed {
+                language: "ja".into(),
+            },
+            hard_constraints: Vec::new(),
+            guideline_sources: Vec::new(),
+            client_sources: chunks.into_iter().map(|chunk| chunk.source).collect(),
+            brief: None,
+            client_id: None,
+            source_revision: "revision".into(),
+            excluded_paths: Vec::new(),
+        };
+        let brief = imported_brief(None, 1, "brief.md".into(), String::new(), "ja".into());
+        let request = managed::meeting_context_request(Uuid::nil(), &brief, &context).unwrap();
+        // The service allows 48,000 bytes, and its own instructions take 8,300 of them.
+        let size = serde_json::to_vec(&request).unwrap().len();
+        assert!(size < 48_000 - 8_300 - 12_000, "{size}");
     }
 
     #[test]
