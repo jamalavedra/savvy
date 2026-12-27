@@ -94,6 +94,12 @@ For Google Drive, a grant containing only identity scope reports
 `PERMISSION_REQUIRED` and can be reconnected; listing files needs a Drive
 read scope.
 
+Every read checks the stored session row and asks Composio for the connected
+account, so a disconnected app stops working at once. The handle for the stored
+session is looked up once and kept in memory, for at most 1,000 sessions, until
+a lookup or call fails. A restart or a hibernated Durable Object looks it up
+again.
+
 Composio user IDs include a SHA-256 digest of the backend's exact stable issuer
 and the internal account ID. The session cache records that identity and never
 reuses a legacy or different-issuer session. Staging and production therefore
@@ -193,9 +199,11 @@ hosted audio transport, not installed Mac microphone or system capture. Set
 `SAVVY_E2E_NATIVE_FILE` to the private JSON output of the
 `connected_source_e2e_bridge` Rust test to require the real local source copy and
 scanner evidence in the hosted recommendation.
-Set `SAVVY_E2E_ALLOW_RECONNECT=1` to exercise the managed stream's 15-second
-reconnect path after a public transport interruption; the result reports the
-number of reconnects. Leave it unset when checking uninterrupted transport.
+Set `SAVVY_E2E_ALLOW_RECONNECT=1` to exercise the managed stream's reconnect path
+after a public transport interruption. Each audio source waits 1, 4, 9 and then
+15 seconds between tries, as the desktop does, and starts over once a connection
+has streamed for a minute. The result reports the number of reconnects. Leave it
+unset when checking uninterrupted transport.
 
 For live adapter acceptance, connect all six released providers to a dedicated Savvy test
 account through Settings. Copy `e2e/connected-live.example.json` outside the repo,

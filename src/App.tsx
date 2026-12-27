@@ -96,6 +96,7 @@ import {
   setTranscriptionApiKey,
   setShortcutRecording,
   startMeeting,
+  fetchRecordsEarly,
   refreshConnectedSources,
   stopMeeting,
   updateAppSettings,
@@ -878,6 +879,12 @@ function App() {
       setReadinessBrief(selected ? { ...selected } : null);
       setReadinessOpen(true);
       if (preparation.client) void readClientFolder();
+      if (
+        appSettings?.serviceMode === "managed" &&
+        activeClient?.connectedSources?.length
+      )
+        // No message for a failure: the start fetches that record again and reports it.
+        fetchRecordsEarly(activeClient.id).catch(() => undefined);
     }
   }
 

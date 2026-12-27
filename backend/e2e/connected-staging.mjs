@@ -20,6 +20,10 @@ const pcmPaths = [
 ];
 const durationMs = Number(process.env.SAVVY_E2E_DURATION_MS ?? 725_000);
 const allowReconnect = process.env.SAVVY_E2E_ALLOW_RECONNECT === "1";
+// The desktop's waits between tries, per audio source (ManagedReconnects in src-tauri/src/lib.rs).
+// They start over once a connection has streamed for a minute.
+const RECONNECT_WAITS_MS = [1000, 4000, 9000, 15_000];
+const STEADY_STREAM_MS = 60_000;
 assert(
   tokenPath && metadataPath && pcmPaths.every(Boolean),
   "Set token, OAuth metadata, and both PCM file paths",
@@ -34,6 +38,8 @@ const metadata = JSON.parse(readFileSync(metadataPath, "utf8")).metadata;
 let tokens = JSON.parse(readFileSync(tokenPath, "utf8"));
 let leaseVersion;
 let sockets = [];
+const openedAt = [0, 0];
+const failures = [0, 0];
 let timer;
 let session;
 let commandId = 0;
@@ -140,7 +146,38 @@ async function openChannel(channel) {
     }),
   );
   await once(socket, "open");
+  openedAt[channel === "microphone" ? 0 : 1] = Date.now();
   return socket;
+}
+
+async function reopenChannel(index) {
+  const channel = index === 0 ? "microphone" : "system";
+  if (Date.now() - openedAt[index] >= STEADY_STREAM_MS) failures[index] = 0;
+  let tried = Date.now();
+  let view;
+  while (sockets[index].readyState !== WebSocket.OPEN) {
+    const wait = RECONNECT_WAITS_MS[failures[index]++];
+    assert(wait, "Too many audio reconnect attempts");
+    await new Promise((resolve) =>
+      setTimeout(resolve, tried + wait - Date.now()),
+    );
+    tried = Date.now();
+    try {
+      view = await api("/v1/sessions", { sessionId: session });
+      leaseVersion = view.leaseVersion;
+      if (view.state === "active") sockets[index] = await openChannel(channel);
+    } catch (error) {
+      console.log(`Could not reconnect the ${channel} stream:`, error.message);
+    }
+    assert(
+      !view || view.state === "active",
+      "Meeting paused after transport interruption",
+    );
+  }
+  reconnects++;
+  console.log(
+    `Recovered ${channel} stream after public transport interruption`,
+  );
 }
 
 function streamAudio() {
@@ -318,29 +355,15 @@ try {
       console.log(
         `Meeting elapsed ${Math.round(elapsed / 1000)}s, max tick gap ${maxTickGapMs}ms`,
       );
-    if (allowReconnect) {
-      let attempts = 0;
-      while (sockets.some((socket) => socket.readyState !== WebSocket.OPEN)) {
-        assert(++attempts <= 4, "Too many audio reconnect attempts");
-        const index = sockets.findIndex(
-          (socket) => socket.readyState !== WebSocket.OPEN,
-        );
-        await new Promise((resolve) => setTimeout(resolve, 15_000));
-        const view = await api("/v1/sessions", { sessionId: session });
-        assert.equal(
-          view.state,
-          "active",
-          "Meeting paused after transport interruption",
-        );
-        leaseVersion = view.leaseVersion;
-        const channel = index === 0 ? "microphone" : "system";
-        sockets[index] = await openChannel(channel);
-        reconnects++;
-        console.log(
-          `Recovered ${channel} stream after public transport interruption`,
-        );
-      }
-    }
+    while (
+      allowReconnect &&
+      sockets.some((socket) => socket.readyState !== WebSocket.OPEN)
+    )
+      await Promise.all(
+        sockets.map((socket, index) =>
+          socket.readyState === WebSocket.OPEN ? null : reopenChannel(index),
+        ),
+      );
     assert(
       sockets.every((socket) => socket.readyState === WebSocket.OPEN),
       `Audio socket closed during meeting: ${JSON.stringify({ closed, sentFrames, maxTickGapMs })}`,

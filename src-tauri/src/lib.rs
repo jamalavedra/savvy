@@ -59,6 +59,14 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, OnceLock,
+    },
+    time::{Duration, Instant},
+};
 use tauri::{AppHandle, Emitter, Manager, State};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use tauri_plugin_autostart::ManagerExt;
@@ -132,6 +140,8 @@ struct AppState {
     provider_health: Mutex<Vec<ProviderHealth>>,
     // Canonical paths the user chose in a native picker; each grant is used once.
     granted_paths: Mutex<HashSet<PathBuf>>,
+    // What checklists fetched for a start that may follow.
+    early_records: Mutex<Vec<std::sync::Arc<EarlyRecords>>>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     codex_server: Mutex<Option<std::sync::Arc<CodexAppServer>>>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -210,6 +220,7 @@ struct CodexAppServer {
     active_turn: Mutex<Option<(String, String)>>,
     /// Held by whoever reads `lines`. What Codex writes in between is dropped.
     run_lock: Mutex<()>,
+    answer_limit: std::time::Duration,
     temp_dir: PathBuf,
 }
 
@@ -233,6 +244,8 @@ struct LiveMeeting {
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     capture: Capture,
     phase: LivePhase,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    reconnects: Arc<ManagedReconnects>,
 }
 
 /// Capture devices of one meeting. They open when the meeting starts and drop with the
@@ -2346,20 +2359,20 @@ fn set_client_document_selection(
     Ok(client)
 }
 
+fn list_clients(state: &AppState) -> Result<Vec<ClientWorkspace>, String> {
+    let storage = state.storage.lock().map_err(|_| "storage lock poisoned")?;
+    storage.list_clients().map_err(|error| error.to_string())
+}
+
 fn find_client(state: &AppState, client_id: &str) -> Result<ClientWorkspace, String> {
     let client_id = Uuid::parse_str(client_id).map_err(|error| error.to_string())?;
-    state
-        .storage
-        .lock()
-        .map_err(|_| "storage lock poisoned")?
-        .list_clients()
-        .map_err(|error| error.to_string())?
+    list_clients(state)?
         .into_iter()
         .find(|client| client.id == client_id)
         .ok_or_else(|| "client does not exist".to_owned())
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SourceRecord {
     provider: String,
@@ -2379,6 +2392,8 @@ struct FetchedSource {
     url: String,
     modified_at: Option<String>,
     content: String,
+    #[serde(skip, default = "Utc::now")]
+    read_at: DateTime<Utc>,
 }
 
 #[derive(Serialize)]
@@ -2569,6 +2584,7 @@ async fn attach_connected_source(
     app: AppHandle,
 ) -> Result<ClientWorkspace, String> {
     run_app_command(app, move |_, state| {
+        let _operation = managed::ServiceOperation::begin()?;
         attach_connected_source_inner(state, &client_id, source)
     })
     .await
@@ -2701,25 +2717,157 @@ async fn remove_connected_source(
     .await
 }
 
+/// How long a start may use what the checklist before it fetched.
+const EARLY_RECORDS_LAST: std::time::Duration = std::time::Duration::from_secs(120);
+/// The service refuses more fetches of one account within a minute.
+const FETCH_LIMIT: usize = 30;
+
+/// Locked while the record is fetched, so that a start waits for it instead of asking twice.
+type EarlyResult = Mutex<Option<Result<FetchedSource, String>>>;
+
+/// A client's records, fetched into memory while the checklist before a meeting was open.
+struct EarlyRecords {
+    client_id: Uuid,
+    access: u64,
+    since: DateTime<Utc>,
+    results: Vec<(SourceRecord, EarlyResult)>,
+}
+
+impl EarlyRecords {
+    fn usable(&self) -> bool {
+        // An `Instant` would stand still while a Mac sleeps.
+        let age = (Utc::now() - self.since).to_std();
+        age.is_ok_and(|age| age < EARLY_RECORDS_LAST)
+            && self.access == managed::source_access_generation()
+    }
+
+    /// What was fetched for this record, after waiting for a fetch that is still running.
+    fn take(&self, item: &ConnectedSource) -> Option<Result<FetchedSource, String>> {
+        // The customer has attached it again since, so the saved copy is newer.
+        if item.refreshed_at > Some(self.since) {
+            return None;
+        }
+        let record = source_record(item);
+        let (_, result) = self.results.iter().find(|(known, _)| *known == record)?;
+        result.lock().ok()?.take()
+    }
+}
+
+/// Fetches a client's records while the checklist before a meeting is open, so that the start
+/// need not wait for them. Nothing is saved and no gate is held, so everything else keeps
+/// working. The records leave the memory when a start takes them, or after two minutes.
+#[tauri::command]
+async fn fetch_records_early<R: tauri::Runtime>(
+    client_id: String,
+    app: AppHandle<R>,
+) -> Result<(), String> {
+    let end = tokio::time::Instant::now() + EARLY_RECORDS_LAST;
+    let Some(early) = plan_early_fetch(&app.state(), &client_id)? else {
+        return Ok(());
+    };
+    let (since, fetching) = (early.since, app.clone());
+    let done = tauri::async_runtime::spawn_blocking(move || {
+        run_early_fetch(&fetching.state(), &early, fetched);
+    })
+    .await;
+    // Nobody waits for this command, so it can also drop the records in time.
+    tokio::time::sleep_until(end).await;
+    let state = app.state::<AppState>();
+    let mut kept = state.early_records.lock().map_err(|_| "records lock")?;
+    kept.retain(|early| early.since != since);
+    done.map_err(|error| error.to_string())
+}
+
+/// `None` if this client's records are there already, or if the service could then refuse what a
+/// start needs within the same minute.
+fn plan_early_fetch(
+    state: &AppState,
+    client_id: &str,
+) -> Result<Option<std::sync::Arc<EarlyRecords>>, String> {
+    let client = find_client(state, client_id)?;
+    let clients = list_clients(state)?;
+    let largest_start = clients.iter().map(|client| client.connected_sources.len());
+    let largest_start = largest_start.max().unwrap_or(0);
+    let mut kept = state.early_records.lock().map_err(|_| "records lock")?;
+    kept.retain(|early| early.usable());
+    let asked: usize = kept.iter().map(|early| early.results.len()).sum();
+    if kept.iter().any(|early| early.client_id == client.id)
+        || asked + client.connected_sources.len() + largest_start > FETCH_LIMIT
+    {
+        return Ok(None);
+    }
+    let sources = client.connected_sources.iter();
+    let early = std::sync::Arc::new(EarlyRecords {
+        client_id: client.id,
+        access: managed::source_access_generation(),
+        since: Utc::now(),
+        results: sources
+            .map(|item| (source_record(item), Mutex::default()))
+            .collect(),
+    });
+    kept.push(early.clone());
+    Ok(Some(early))
+}
+
+fn run_early_fetch(
+    state: &AppState,
+    early: &EarlyRecords,
+    fetch: impl Fn(&SourceRecord) -> Result<FetchedSource, String> + Sync,
+) {
+    let no_start_yet = || {
+        let kept = state.early_records.lock();
+        kept.is_ok_and(|kept| kept.iter().any(|other| other.since == early.since))
+    };
+    fetch_records(&early.results, |(record, result)| {
+        // Locked first, so that a start waits for this fetch or finds that it never began.
+        let mut result = result.lock().expect("early record lock poisoned");
+        if !no_start_yet() || !early.usable() {
+            return;
+        }
+        let found = fetch(record);
+        if let Err(error) = &found {
+            log::warn!("a connected record could not be fetched before the start: {error}");
+        }
+        // An older failure may be over, so it counts only for a start that waits for it.
+        if found.is_ok() || !no_start_yet() {
+            *result = Some(found);
+        }
+    });
+}
+
+/// Ends every early fetch and returns what was fetched for this client.
+fn take_early_records(state: &AppState, client_id: Uuid) -> Option<std::sync::Arc<EarlyRecords>> {
+    let kept = std::mem::take(&mut *state.early_records.lock().ok()?);
+    kept.into_iter()
+        .find(|early| early.client_id == client_id && early.usable())
+}
+
 #[tauri::command]
 async fn refresh_connected_sources(
     client_id: String,
     app: AppHandle,
 ) -> Result<Vec<SourceRefresh>, String> {
     run_app_command(app, move |_, state| {
+        let _operation = managed::ServiceOperation::begin()?;
         refresh_connected_sources_inner(state, &client_id, fetched)
     })
     .await
 }
 
+fn source_record(item: &ConnectedSource) -> SourceRecord {
+    SourceRecord {
+        provider: item.provider.clone(),
+        kind: item.kind.clone(),
+        account_id: item.account_id.clone(),
+        record_id: item.record_id.clone(),
+    }
+}
+
 /// Fetches the records, up to three at once, and returns the results in the records' order.
-fn fetch_records(
-    records: &[SourceRecord],
-    fetch: impl Fn(&SourceRecord) -> Result<FetchedSource, String> + Sync,
-) -> Vec<Result<FetchedSource, String>> {
+fn fetch_records<T: Sync, R: Send>(records: &[T], fetch: impl Fn(&T) -> R + Sync) -> Vec<R> {
     // Outlook allows four requests at once per mailbox, and a search may be running. The service
     // allows 30 fetches a minute, which three at once would use up before a longer list ends.
-    let at_once = if records.len() > 30 { 1 } else { 3 };
+    let at_once = if records.len() > FETCH_LIMIT { 1 } else { 3 };
     let mut results = records.iter().map(|_| None).collect::<Vec<_>>();
     let queue = Mutex::new(records.iter().zip(&mut results));
     // Returns only after every fetch has ended, so the caller's gate covers all of them.
@@ -2744,17 +2892,11 @@ fn refresh_connected_sources_inner(
     fetch: impl Fn(&SourceRecord) -> Result<FetchedSource, String> + Sync,
 ) -> Result<Vec<SourceRefresh>, String> {
     let mut client = find_client(state, client_id)?;
-    let requests = client
-        .connected_sources
-        .iter()
-        .map(|item| SourceRecord {
-            provider: item.provider.clone(),
-            kind: item.kind.clone(),
-            account_id: item.account_id.clone(),
-            record_id: item.record_id.clone(),
-        })
-        .collect::<Vec<_>>();
-    let records = fetch_records(&requests, fetch);
+    let early = take_early_records(state, client.id);
+    let records = fetch_records(&client.connected_sources, |item| {
+        let known = early.as_ref().and_then(|early| early.take(item));
+        known.unwrap_or_else(|| fetch(&source_record(item)))
+    });
     let mut results = Vec::new();
     for (item, record) in client.connected_sources.iter_mut().zip(records) {
         let outcome = record.and_then(|record| {
@@ -2768,7 +2910,7 @@ fn refresh_connected_sources_inner(
             item.url = record.url;
             item.modified_at = record.modified_at;
             item.content_hash = Some(hash);
-            item.refreshed_at = Some(Utc::now());
+            item.refreshed_at = Some(record.read_at);
             Ok(())
         });
         let status = match &outcome {
@@ -4060,6 +4202,7 @@ fn start_meeting_inner(
             mode: service_mode,
             capture,
             phase: LivePhase::Paused,
+            reconnects: Arc::default(),
         };
         let claim = claim_managed_session(service_mode, session_id);
         // Hold the meeting lock from install to Recording, so transcript callbacks never
@@ -4088,7 +4231,12 @@ fn start_meeting_inner(
                 |sources| {
                     claim?;
                     warning = sources.warning();
-                    TranscriptionStream::start(app, &settings, service_mode, sources, session_id)
+                    let meeting = StreamMeeting {
+                        session_id,
+                        mode: service_mode,
+                        reconnects: &live.reconnects,
+                    };
+                    TranscriptionStream::start(app, &settings, sources, meeting)
                 },
             )
         };
@@ -4674,26 +4822,61 @@ fn prepare_generation(state: &AppState, seed: GenerationSeed) -> Result<PendingG
     })
 }
 
+/// How many characters make a search term in a script that has no spaces between words, or `None`
+/// in every other script. Only languages that a meeting can be held in matter here.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn unspaced_term_length(character: char) -> Option<usize> {
+    match character {
+        // Thai
+        '\u{e00}'..='\u{e7f}' => Some(4),
+        // Japanese and Chinese
+        '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' => Some(2),
+        _ => None,
+    }
+}
+
+/// What to look for in the documents: each word of `query`, and in a language without spaces
+/// between words every few characters in a row. Some transcripts have spaces there anyway, unlike
+/// the documents, so they are left out.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn search_terms(query: &str) -> HashSet<String> {
+    let query = query.to_lowercase();
+    let is_unspaced = |character: char| unspaced_term_length(character).is_some();
+    let mut terms = query
+        .split(|character: char| !character.is_alphanumeric() || is_unspaced(character))
+        .filter(|word| word.len() > 1)
+        .map(str::to_owned)
+        .collect::<HashSet<_>>();
+    for run in query.split(|character: char| !character.is_whitespace() && !is_unspaced(character))
+    {
+        let run = run
+            .split_whitespace()
+            .flat_map(str::chars)
+            .collect::<Vec<_>>();
+        let Some(length) = run.first().and_then(|first| unspaced_term_length(*first)) else {
+            continue;
+        };
+        terms.extend(run.windows(length.min(run.len())).map(String::from_iter));
+    }
+    terms
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn retrieve_snapshot_evidence(
     context_pack: &ContextPack,
     query: &str,
     limit: usize,
 ) -> Vec<SourceReference> {
-    let query = query.to_lowercase();
-    let tokens = query
-        .split(|character: char| !character.is_alphanumeric())
-        .filter(|token| token.len() > 1)
-        .collect::<HashSet<_>>();
+    let terms = search_terms(query);
     let mut ranked = context_pack
         .guideline_sources
         .iter()
         .chain(&context_pack.client_sources)
         .filter_map(|source| {
             let excerpt = source.excerpt.to_lowercase();
-            let score = tokens
+            let score = terms
                 .iter()
-                .filter(|token| excerpt.contains(**token))
+                .filter(|term| excerpt.contains(term.as_str()))
                 .count();
             (score > 0).then_some((score, source))
         })
@@ -5046,17 +5229,25 @@ fn claim_managed_session(mode: ServiceMode, session_id: Uuid) -> Result<(), Stri
     }
 }
 
+/// The meeting a `TranscriptionStream` belongs to.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+struct StreamMeeting<'a> {
+    session_id: Uuid,
+    mode: ServiceMode,
+    reconnects: &'a Arc<ManagedReconnects>,
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 impl TranscriptionStream {
-    /// Opens one stream per audio source and the assembler for `session_id`. Managed mode
+    /// Opens one stream per audio source and the assembler for the meeting. Managed mode
     /// streams through the Savvy relay under the session prepared before capture started.
     fn start(
         app: &AppHandle,
         settings: &AppSettings,
-        mode: ServiceMode,
         sources: AudioSources,
-        session_id: Uuid,
+        meeting: StreamMeeting<'_>,
     ) -> Result<Self, String> {
+        let session_id = meeting.session_id;
         let mut frames = vec![(AudioSource::Microphone, sources.microphone)];
         match sources.system {
             SystemSource::Frames(system) => frames.push((AudioSource::System, system)),
@@ -5065,7 +5256,7 @@ impl TranscriptionStream {
         let system_available = frames.len() > 1;
         let (stop, stop_receiver) = tokio::sync::watch::channel(false);
         let (transcript_sender, transcript_receiver) = tokio::sync::mpsc::channel(64);
-        let tasks = match mode {
+        let tasks = match meeting.mode {
             ServiceMode::Managed => frames
                 .into_iter()
                 .map(|(source, frames)| {
@@ -5074,6 +5265,7 @@ impl TranscriptionStream {
                         ManagedStream {
                             session_id,
                             language: settings.transcription_language.clone(),
+                            reconnects: Arc::clone(meeting.reconnects),
                         },
                         frames,
                         stop_receiver.clone(),
@@ -5167,14 +5359,99 @@ fn spawn_transcript_assembly(
     })
 }
 
+/// Paces each audio source's connects to the hosted relay. The meeting keeps it across a pause,
+/// because waits that start over on every resume run into the service's connect limit.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Debug, Default)]
+struct ManagedReconnects {
+    microphone_failures: AtomicUsize,
+    system_failures: AtomicUsize,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl ManagedReconnects {
+    /// Seconds between tries; the last one repeats. The fourth try starts 29 seconds after a
+    /// drop, while the service still holds the meeting's 30-second lease. Two audio sources
+    /// stay within the 12 connects a minute the service admits per account.
+    const WAITS: [u64; 4] = [1, 4, 9, 15];
+    /// A connection that streamed this long starts the waits over.
+    const STEADY: Duration = Duration::from_secs(60);
+    /// The relay takes audio before its supplier answers and gives up after a second of it, so
+    /// only a stream that lasts longer has recovered.
+    const RECOVERED: Duration = Duration::from_secs(2);
+
+    fn failures(&self, source: AudioSource) -> &AtomicUsize {
+        match source {
+            AudioSource::Microphone => &self.microphone_failures,
+            AudioSource::System => &self.system_failures,
+        }
+    }
+
+    /// Records how long a connection streamed, however it ended.
+    fn stream_ended(&self, source: AudioSource, streamed: Duration) {
+        if streamed >= Self::STEADY {
+            self.failures(source).store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// The next wait, from now. The time a failed try took counts toward it, so slow failures
+    /// do not push the fourth try past the lease.
+    fn next_wait(&self, source: AudioSource, tried: Duration, streamed: Duration) -> Duration {
+        let failures = self.failures(source).fetch_add(1, Ordering::Relaxed);
+        let wait = Duration::from_secs(Self::WAITS[failures.min(Self::WAITS.len() - 1)]);
+        if streamed >= Self::RECOVERED {
+            wait
+        } else {
+            wait.saturating_sub(tried)
+        }
+    }
+}
+
+/// Returns `false` as soon as the meeting stops, or `true` once `wait` is over.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+async fn wait_unless_stopped(
+    wait: Duration,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(wait) => true,
+        _ = stop.changed() => false,
+    }
+}
+
+/// The notice an audio source has on screen during an outage.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Default)]
+struct OutageNotice(Option<(Instant, String)>);
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl OutageNotice {
+    /// Quick retries do not repeat the notice; a long outage does, in case it was dismissed.
+    const REPEAT: Duration = Duration::from_secs(15);
+
+    fn show<R: tauri::Runtime>(&mut self, app: &AppHandle<R>, message: String) {
+        let recent = |(shown, _): &(Instant, String)| shown.elapsed() < Self::REPEAT;
+        if self.0.as_ref().is_some_and(recent) {
+            return;
+        }
+        let _ = app.emit("meeting://provider-error", &message);
+        self.0 = Some((Instant::now(), message));
+    }
+
+    fn message(&self) -> Option<String> {
+        self.0.as_ref().map(|(_, message)| message.clone())
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 struct ManagedStream {
     session_id: Uuid,
     language: String,
+    reconnects: Arc<ManagedReconnects>,
 }
 
-/// Reconnects on failure like the BYOK path, but always under the same hosted
-/// session, so a dropped connection never opens a second billable stream.
+/// Reconnects on failure at the pace of `ManagedReconnects`, always under the same
+/// hosted session, so a dropped connection never opens a second billable stream.
 /// A quota or authorization refusal stops retrying and surfaces once.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn spawn_managed_stream(
@@ -5186,10 +5463,16 @@ fn spawn_managed_stream(
     source: AudioSource,
 ) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
+        let label = match source {
+            AudioSource::Microphone => "microphone",
+            AudioSource::System => "system audio",
+        };
+        let mut notice = OutageNotice::default();
         loop {
             if *stop.borrow() {
                 break;
             }
+            let try_started = Instant::now();
             let id = stream.session_id.to_string();
             let authorization = tauri::async_runtime::spawn_blocking(move || {
                 let session = managed::create_session(&id)?;
@@ -5203,20 +5486,25 @@ fn spawn_managed_stream(
             let (session, url, token) = match credentials {
                 Ok(value) => value,
                 Err(error) => {
-                    let terminal = is_terminal_managed_failure(&error);
-                    if terminal {
+                    if is_terminal_managed_failure(&error) {
                         finish_managed_failure(app.clone(), stream.session_id, &error);
-                    }
-                    let _ = app.emit(
-                        "meeting://provider-error",
-                        managed_stream_message(&error, "meeting"),
-                    );
-                    if terminal {
+                        let _ = app.emit(
+                            "meeting://provider-error",
+                            managed_stream_message(&error, "meeting"),
+                        );
                         break;
                     }
-                    tokio::select! {
-                        _=tokio::time::sleep(std::time::Duration::from_secs(15))=>{},
-                        _=stop.changed()=>break,
+                    log::warn!("{label} managed transcription could not connect: {error}");
+                    notice.show(
+                        &app,
+                        format!("Live {label} transcription interrupted; reconnecting: {error}"),
+                    );
+                    let wait =
+                        stream
+                            .reconnects
+                            .next_wait(source, try_started.elapsed(), Duration::ZERO);
+                    if !wait_unless_stopped(wait, &mut stop).await {
+                        break;
                     }
                     continue;
                 }
@@ -5248,18 +5536,22 @@ fn spawn_managed_stream(
                 }
             });
             let (connected, connection_ready) = tokio::sync::oneshot::channel();
+            let streaming_since = Arc::new(OnceLock::new());
+            let recovery_since = Arc::clone(&streaming_since);
             let recovery_app = app.clone();
             let recovery_session = stream.session_id;
+            let shown = notice.message();
             refresh_tasks.spawn(async move {
-                if connection_ready.await.is_ok() {
-                    let label = match source {
-                        AudioSource::Microphone => "microphone",
-                        AudioSource::System => "system audio",
-                    };
-                    let _ = recovery_app.emit("meeting://stream-recovered", serde_json::json!({
-                        "sessionId": recovery_session,
-                        "message": format!("Live {label} transcription interrupted; reconnecting."),
-                    }));
+                if connection_ready.await.is_err() {
+                    return;
+                }
+                let _ = recovery_since.set(Instant::now());
+                tokio::time::sleep(ManagedReconnects::RECOVERED).await;
+                if let Some(message) = shown {
+                    let _ = recovery_app.emit(
+                        "meeting://stream-recovered",
+                        serde_json::json!({"sessionId": recovery_session, "message": message}),
+                    );
                 }
             });
             let result = savvy_transcription::stream_managed_transcription(
@@ -5277,6 +5569,13 @@ fn spawn_managed_stream(
             )
             .await;
             drop(refresh_tasks);
+            let streamed = streaming_since
+                .get()
+                .map_or(Duration::ZERO, Instant::elapsed);
+            stream.reconnects.stream_ended(source, streamed);
+            if streamed >= ManagedReconnects::RECOVERED {
+                notice = OutageNotice::default();
+            }
             let Err(error) = result else {
                 break;
             };
@@ -5284,10 +5583,6 @@ fn spawn_managed_stream(
                 break;
             }
             let message = error.to_string();
-            let label = match source {
-                AudioSource::Microphone => "microphone",
-                AudioSource::System => "system audio",
-            };
             if is_terminal_managed_failure(&message) {
                 finish_managed_failure(app.clone(), stream.session_id, &message);
                 log::warn!("{label} managed transcription stopped: {message}");
@@ -5298,18 +5593,15 @@ fn spawn_managed_stream(
                 break;
             }
             log::warn!("{label} managed transcription disconnected: {message}");
-            let _ = app.emit(
-                "meeting://provider-error",
+            notice.show(
+                &app,
                 format!("Live {label} transcription interrupted; reconnecting."),
             );
-            let mut retry_stop = stop.clone();
-            tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
-                changed = retry_stop.changed() => {
-                    if changed.is_err() || *retry_stop.borrow() {
-                        break;
-                    }
-                }
+            let wait = stream
+                .reconnects
+                .next_wait(source, try_started.elapsed(), streamed);
+            if !wait_unless_stopped(wait, &mut stop).await {
+                break;
             }
         }
     })
@@ -5714,7 +6006,12 @@ fn resume_live_meeting(
             |sources| {
                 claim?;
                 warning = sources.warning();
-                TranscriptionStream::start(app, &settings, mode, sources, session_id)
+                let meeting = StreamMeeting {
+                    session_id,
+                    mode,
+                    reconnects: &live.reconnects,
+                };
+                TranscriptionStream::start(app, &settings, sources, meeting)
             },
         )
     };
@@ -6072,10 +6369,14 @@ fn get_audio_level(state: State<'_, AppState>) -> Result<f32, String> {
 impl CodexAppServer {
     fn start() -> Result<std::sync::Arc<Self>, String> {
         // On Windows, `command` also starts the script of an npm installation.
-        Self::start_with(provider_process::command(provider_process::find("codex")?)?)
+        let command = provider_process::command(provider_process::find("codex")?)?;
+        Self::start_with(command, std::time::Duration::from_secs(30))
     }
 
-    fn start_with(mut command: std::process::Command) -> Result<std::sync::Arc<Self>, String> {
+    fn start_with(
+        mut command: std::process::Command,
+        answer_limit: std::time::Duration,
+    ) -> Result<std::sync::Arc<Self>, String> {
         use std::process::Stdio;
 
         let temp_dir =
@@ -6125,6 +6426,7 @@ impl CodexAppServer {
             threads: Mutex::new(HashMap::new()),
             active_turn: Mutex::new(None),
             run_lock: Mutex::new(()),
+            answer_limit,
             temp_dir,
         });
         let weak = std::sync::Arc::downgrade(&server);
@@ -6168,7 +6470,7 @@ impl CodexAppServer {
 
     #[allow(clippy::too_many_arguments)]
     fn generate<T: DeserializeOwned>(
-        &self,
+        self: &std::sync::Arc<Self>,
         session_id: Uuid,
         prompt: &str,
         model: &str,
@@ -6197,8 +6499,9 @@ impl CodexAppServer {
                     .map_err(|error| error.to_string())?
             }
         }))?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + self.answer_limit;
         let mut turn_id = None;
+        let mut half_full = false;
         let mut output = String::new();
         let mut response_bytes = 0;
         loop {
@@ -6209,12 +6512,14 @@ impl CodexAppServer {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 let _ = self.interrupt_active();
+                self.replace_thread(session_id, model, service_tier);
                 return Err(CodexFailure::TimedOut);
             }
             let line = match self.lines.recv_timeout(remaining) {
                 Ok(line) => line,
                 Err(flume::RecvTimeoutError::Timeout) => {
                     let _ = self.interrupt_active();
+                    self.replace_thread(session_id, model, service_tier);
                     return Err(CodexFailure::TimedOut);
                 }
                 Err(flume::RecvTimeoutError::Disconnected) => {
@@ -6270,11 +6575,16 @@ impl CodexAppServer {
                     }
                     output.push_str(delta);
                 }
+            } else if method == "thread/tokenUsage/updated" {
+                half_full = is_half_full(&message);
             } else if method == "turn/completed" {
                 *self
                     .active_turn
                     .lock()
                     .map_err(|_| "Codex active-turn lock poisoned")? = None;
+                if half_full {
+                    self.replace_thread(session_id, model, service_tier);
+                }
                 return serde_json::from_str(&output).map_err(|error| {
                     turn_failure(&message).unwrap_or_else(|| {
                         CodexFailure::Fatal(format!(
@@ -6386,6 +6696,38 @@ impl CodexAppServer {
         Ok(thread_id)
     }
 
+    /// Moves the meeting to a new thread. Codex summarises a nearly full one before it answers,
+    /// which can outlast the time an answer may take, and then starts over at the next request.
+    fn replace_thread(
+        self: &std::sync::Arc<Self>,
+        session_id: Uuid,
+        model: &str,
+        service_tier: &str,
+    ) {
+        let old = self
+            .threads
+            .lock()
+            .ok()
+            .and_then(|mut threads| threads.remove(&(session_id, model.to_owned())));
+        if let Some(thread_id) = old {
+            // Codex keeps a thread and its connection for as long as its client is subscribed.
+            let _ = self.send(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": self.next_id(),
+                "method": "thread/unsubscribe",
+                "params": { "threadId": thread_id }
+            }));
+        }
+        // Started now, because a request on a brand-new thread waits for its connection.
+        let server = self.clone();
+        let (model, service_tier) = (model.to_owned(), service_tier.to_owned());
+        std::thread::spawn(move || {
+            if let Err(error) = server.prepare_session(session_id, &model, &service_tier) {
+                log::warn!("Codex prewarm failed: {error}");
+            }
+        });
+    }
+
     fn interrupt_active(&self) -> Result<(), String> {
         // Taken, because Codex answers every further interrupt of a turn with an error.
         let active = self
@@ -6448,6 +6790,20 @@ impl CodexAppServer {
     fn next_id(&self) -> u64 {
         self.next_request_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// False for a Codex that doesn't report its token use: the meeting then keeps its thread.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn is_half_full(message: &serde_json::Value) -> bool {
+    let tokens = |field: &str| {
+        message
+            .pointer(&format!("/params/tokenUsage/{field}"))
+            .and_then(serde_json::Value::as_u64)
+    };
+    match (tokens("last/totalTokens"), tokens("modelContextWindow")) {
+        (Some(used), Some(window)) => used > window / 2,
+        _ => false,
     }
 }
 
@@ -7746,6 +8102,7 @@ pub fn run() {
                 meeting_control: Mutex::new(()),
                 settings_path,
                 granted_paths: Mutex::default(),
+                early_records: Mutex::default(),
                 // Filled by the checklist in front of every meeting.
                 provider_health: Mutex::default(),
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -7821,6 +8178,7 @@ pub fn run() {
             source_search,
             attach_connected_source,
             remove_connected_source,
+            fetch_records_early,
             refresh_connected_sources,
             remove_client_context,
             list_client_documents,
@@ -7933,6 +8291,7 @@ mod tests {
                 meeting_control: Mutex::new(()),
                 settings_path: fixture.directory.join("settings.json"),
                 granted_paths: Mutex::default(),
+                early_records: Mutex::default(),
                 provider_health: Mutex::new(Vec::new()),
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 codex_server: Mutex::new(None),
@@ -8098,6 +8457,7 @@ mod tests {
                     mode: ServiceMode::Byok,
                     capture: idle_capture(),
                     phase: LivePhase::Recording(idle_stream()),
+                    reconnects: Arc::default(),
                 });
             }
             for answer in [expected, alternative] {
@@ -8220,6 +8580,7 @@ mod tests {
                 url: "https://example.com/acme".into(),
                 modified_at: None,
                 content: "# Acme\n\nTwo-week pilot".into(),
+                read_at: Utc::now(),
             };
             if preexisting_copy {
                 fs::write(folder.join(&relative), &record().content).unwrap();
@@ -8458,6 +8819,87 @@ mod tests {
     }
     use super::*;
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn managed_reconnect_waits_grow_per_audio_source() {
+        let reconnects = ManagedReconnects::default();
+        let next = |source| reconnects.next_wait(source, Duration::ZERO, Duration::ZERO);
+        for wait in [1, 4, 9, 15, 15] {
+            assert_eq!(next(AudioSource::Microphone), Duration::from_secs(wait));
+        }
+        assert_eq!(next(AudioSource::System), Duration::from_secs(1));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn managed_reconnect_waits_start_over_after_a_minute_of_streaming() {
+        let reconnects = ManagedReconnects::default();
+        let next = |streamed| {
+            let streamed = Duration::from_secs(streamed);
+            reconnects.stream_ended(AudioSource::Microphone, streamed);
+            reconnects.next_wait(AudioSource::Microphone, streamed, streamed)
+        };
+        for (streamed, wait) in [(59, 1), (59, 4), (59, 9), (60, 1), (59, 4)] {
+            assert_eq!(next(streamed), Duration::from_secs(wait));
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn only_a_failed_try_counts_toward_the_next_managed_wait() {
+        let reconnects = ManagedReconnects::default();
+        let next = |tried, streamed| {
+            let [tried, streamed] = [tried, streamed].map(Duration::from_secs);
+            reconnects.next_wait(AudioSource::System, tried, streamed)
+        };
+        // A dropped stream, a relay whose supplier never answered, a refused connect and a
+        // connect that outlasted its wait.
+        for (tried, streamed, wait) in [(30, 29, 1), (3, 1, 1), (3, 0, 6), (20, 0, 0)] {
+            assert_eq!(next(tried, streamed), Duration::from_secs(wait));
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn stopping_a_meeting_ends_a_reconnect_wait_at_once() {
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        tauri::async_runtime::block_on(async {
+            assert!(wait_unless_stopped(Duration::from_millis(1), &mut stopped).await);
+            let started = Instant::now();
+            let (waited, ()) = tokio::join!(
+                wait_unless_stopped(Duration::from_secs(15), &mut stopped),
+                async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    stop.send(true).unwrap();
+                }
+            );
+            assert!(!waited);
+            assert!(started.elapsed() < Duration::from_secs(5));
+        });
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn quick_managed_retries_show_one_notice() {
+        use tauri::Listener;
+        let app = tauri::test::mock_app();
+        let (sender, shown) = std::sync::mpsc::channel();
+        app.listen_any("meeting://provider-error", move |event| {
+            sender.send(event.payload().to_owned()).unwrap();
+        });
+        let mut notice = OutageNotice::default();
+        notice.show(app.handle(), "dropped".into());
+        notice.show(app.handle(), "refused".into());
+        assert_eq!(notice.message().as_deref(), Some("dropped"));
+        let earlier = Instant::now().checked_sub(OutageNotice::REPEAT).unwrap();
+        notice.0 = Some((earlier, "dropped".into()));
+        notice.show(app.handle(), "refused".into());
+        assert_eq!(
+            shown.try_iter().collect::<Vec<_>>(),
+            [r#""dropped""#, r#""refused""#]
+        );
+    }
+
     #[test]
     fn context_removal_rejects_active_work_and_holds_both_lifecycle_guards() {
         let operation = AppGate::new();
@@ -8565,6 +9007,8 @@ mod tests {
             mode: ServiceMode::Byok,
             capture: idle_capture(),
             phase: LivePhase::Recording(idle_stream()),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            reconnects: Arc::default(),
         }
     }
 
@@ -9979,6 +10423,7 @@ mod tests {
             settings_path: directory.join("settings.json"),
             provider_health: Mutex::new(Vec::new()),
             granted_paths: Mutex::default(),
+            early_records: Mutex::default(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             codex_server: Mutex::new(None),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -10207,6 +10652,27 @@ mod tests {
             url: "https://example.com/page".into(),
             modified_at: None,
             content: content.into(),
+            read_at: Utc::now(),
+        }
+    }
+
+    /// Fetches a client's records the way an open checklist does.
+    fn open_checklist(
+        state: &AppState,
+        client_id: Uuid,
+        fetch: impl Fn(&SourceRecord) -> Result<FetchedSource, String> + Sync,
+    ) {
+        if let Some(early) = plan_early_fetch(state, &client_id.to_string()).unwrap() {
+            run_early_fetch(state, &early, fetch);
+        }
+    }
+
+    /// Waits until `done`, but not forever.
+    fn wait_until(done: impl Fn() -> bool, what: &str) {
+        let started = std::time::Instant::now();
+        while !done() {
+            assert!(started.elapsed().as_secs() < 10, "still waiting: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 
@@ -10256,6 +10722,251 @@ mod tests {
         assert_eq!(fs::read_to_string(file(0)).unwrap(), "Changed");
         assert_eq!(fs::read_to_string(file(2)).unwrap(), "My edits");
         scanned.assert_rows_match_a_full_scan();
+        scanned.remove();
+    }
+
+    #[test]
+    fn early_records_change_nothing_until_a_start_saves_them() {
+        let _turn = managed::issuer_tests::account_turn();
+        let scanned = ScannedClient::new();
+        scanned.connect(2);
+        assert_eq!(scanned.scan().index_status, IndexStatus::Ready);
+        let id = scanned.client.id;
+        let file = scanned.client.folder_path.join("savvy-source-0.md");
+        let saved = || scanned.storage().list_clients().unwrap().remove(0);
+        let rows = || scanned.rows(&scanned.storage());
+        let before = (saved(), rows());
+        let read_at = DateTime::UNIX_EPOCH + chrono::Duration::days(1);
+        let app = scanned.app.handle().clone();
+        let state = app.state::<AppState>();
+        open_checklist(&state, id, |record| {
+            if record.record_id == "0" {
+                // Quitting, signing out and most commands need the gate.
+                drop(state.app_gate.try_begin().unwrap());
+                let switched_off = vec!["notes.md".to_owned()];
+                set_client_document_selection(id.to_string(), switched_off, app.state())?;
+            }
+            Ok(FetchedSource {
+                read_at,
+                ..page(record, "Changed")
+            })
+        });
+        let expected = ClientWorkspace {
+            excluded_paths: vec!["notes.md".into()],
+            ..before.0
+        };
+        assert_eq!((saved(), rows()), (expected, before.1));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "Saved");
+
+        let results = scanned.refresh(|_| panic!("asked twice")).unwrap();
+        assert!(results.iter().all(|result| result.status == "fresh"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "Changed");
+        let saved = saved();
+        assert_eq!(saved.excluded_paths, [PathBuf::from("notes.md")]);
+        for source in saved.connected_sources {
+            assert_eq!(source.refreshed_at, Some(read_at));
+        }
+        scanned.remove();
+    }
+
+    #[test]
+    fn a_start_fetches_what_failed_or_was_attached_since() {
+        let _turn = managed::issuer_tests::account_turn();
+        let scanned = ScannedClient::new();
+        scanned.connect(4);
+        let state = scanned.app.state::<AppState>();
+        open_checklist(&state, scanned.client.id, |record| {
+            match record.record_id.as_str() {
+                "1" => Err("offline for a moment".into()),
+                _ => Ok(page(record, "Changed")),
+            }
+        });
+        // Back on the page before, the customer attaches record 3 again, adds 4 and removes 2.
+        scanned.connect(5);
+        let mut client = scanned.storage().list_clients().unwrap().remove(0);
+        client.connected_sources[3].refreshed_at = Some(Utc::now());
+        client.connected_sources.remove(2);
+        scanned.storage().save_client(&client).unwrap();
+        open_checklist(&state, scanned.client.id, |_| panic!("asked twice"));
+
+        let start = || {
+            let asked = Mutex::new(Vec::new());
+            let results = scanned.refresh(|record| {
+                asked.lock().unwrap().push(record.record_id.clone());
+                Ok(page(record, "Changed"))
+            });
+            assert!(results.unwrap().iter().all(|item| item.status == "fresh"));
+            let mut asked = asked.into_inner().unwrap();
+            asked.sort();
+            asked
+        };
+        assert_eq!(start(), ["1", "3", "4"]);
+        let removed = scanned.client.folder_path.join("savvy-source-2.md");
+        assert_eq!(fs::read_to_string(removed).unwrap(), "Saved");
+        assert_eq!(start(), ["0", "1", "3", "4"], "they serve one start");
+        scanned.remove();
+    }
+
+    #[test]
+    fn a_start_waits_only_for_fetches_under_way_that_it_needs() {
+        let _turn = managed::issuer_tests::account_turn();
+        let scanned = ScannedClient::new();
+        scanned.connect(5);
+        let (id, state) = (scanned.client.id, scanned.app.state::<AppState>());
+        let (early, late) = <(Mutex<Vec<String>>, Mutex<Vec<String>>)>::default();
+        let over = std::sync::atomic::AtomicBool::new(false);
+        let results = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                open_checklist(&state, id, |record| {
+                    early.lock().unwrap().push(record.record_id.clone());
+                    let start_waits = || state.early_records.lock().unwrap().is_empty();
+                    wait_until(start_waits, "a start that takes over");
+                    match record.record_id.as_str() {
+                        "1" => Err("offline".into()),
+                        "2" => {
+                            let over = || over.load(std::sync::atomic::Ordering::SeqCst);
+                            wait_until(over, "a start without the removed record");
+                            Ok(page(record, "Changed"))
+                        }
+                        _ => Ok(page(record, "Changed")),
+                    }
+                });
+            });
+            wait_until(|| early.lock().unwrap().len() == 3, "three early fetches");
+            let mut client = scanned.storage().list_clients().unwrap().remove(0);
+            client.connected_sources.remove(2);
+            scanned.storage().save_client(&client).unwrap();
+            let results = scanned.refresh(|record| {
+                late.lock().unwrap().push(record.record_id.clone());
+                Ok(page(record, "Changed"))
+            });
+            over.store(true, std::sync::atomic::Ordering::SeqCst);
+            results.unwrap()
+        });
+        let errors = results.iter().map(|result| result.error.as_deref());
+        assert_eq!(
+            errors.collect::<Vec<_>>(),
+            [None, Some("offline"), None, None]
+        );
+        for (asked, expected) in [(early, &["0", "1", "2"][..]), (late, &["3", "4"])] {
+            let mut asked = asked.into_inner().unwrap();
+            asked.sort();
+            assert_eq!(asked, expected);
+        }
+        scanned.remove();
+    }
+
+    #[test]
+    fn early_records_of_another_client_account_or_time_are_not_used() {
+        let _turn = managed::issuer_tests::account_turn();
+        let scanned = ScannedClient::new();
+        let state = scanned.app.state::<AppState>();
+        let (id, access) = (scanned.client.id, managed::source_access_generation());
+        let copy = scanned.client.folder_path.join("savvy-source-0.md");
+        for (client_id, access, age, used) in [
+            (id, access, 0, true),
+            (id, access, 110, true),
+            (Uuid::new_v4(), access, 0, false),
+            (id, access + 1, 0, false),
+            (id, access, 120, false),
+            // Somebody has set the computer's clock back.
+            (id, access, -3600, false),
+        ] {
+            scanned.connect(1);
+            let client = scanned.storage().list_clients().unwrap().remove(0);
+            let record = source_record(&client.connected_sources[0]);
+            let early = page(&record, "Early");
+            let early = EarlyRecords {
+                client_id,
+                access,
+                since: Utc::now() - chrono::Duration::seconds(age),
+                results: vec![(record, Mutex::new(Some(Ok(early))))],
+            };
+            *state.early_records.lock().unwrap() = vec![std::sync::Arc::new(early)];
+            let results = scanned.refresh(|record| Ok(page(record, "At the start")));
+            assert!(results.is_ok());
+            let expected = if used { "Early" } else { "At the start" };
+            assert_eq!(fs::read_to_string(&copy).unwrap(), expected, "{age} s old");
+        }
+        scanned.remove();
+    }
+
+    #[test]
+    fn signing_out_ends_an_early_fetch_and_the_use_of_its_records() {
+        let _turn = managed::issuer_tests::account_turn();
+        let scanned = ScannedClient::new();
+        scanned.connect(4);
+        let state = scanned.app.state::<AppState>();
+        let signed_in = managed::source_access_generation();
+        let asked = Mutex::new(Vec::new());
+        let ask = |record: &SourceRecord| {
+            asked.lock().unwrap().push(record.record_id.clone());
+            Ok(page(record, "Changed"))
+        };
+        open_checklist(&state, scanned.client.id, |record| {
+            let found = ask(record);
+            wait_until(|| asked.lock().unwrap().len() >= 3, "three fetches");
+            if record.record_id == "0" {
+                managed::sign_out()?;
+            }
+            let signed_out = || managed::source_access_generation() != signed_in;
+            wait_until(signed_out, "the sign-out");
+            found
+        });
+        assert_eq!(asked.lock().unwrap().len(), 3, "the fourth came later");
+        scanned.refresh(ask).unwrap();
+        assert_eq!(asked.lock().unwrap().len(), 3 + 4);
+        scanned.remove();
+    }
+
+    #[test]
+    fn early_fetches_leave_room_for_a_start_under_the_services_limit() {
+        let _turn = managed::issuer_tests::account_turn();
+        for (first, second, expected) in [
+            (3, 6, [3, 9]),
+            (10, 10, [10, 20]),
+            (11, 10, [11, 11]),
+            (15, 1, [15, 15]),
+            (16, 1, [0, 1]),
+        ] {
+            let scanned = ScannedClient::new();
+            scanned.connect(first);
+            let client = scanned.storage().list_clients().unwrap().remove(0);
+            let mut other = ClientWorkspace::new("Other", scanned.root.join("other"));
+            let source = client.connected_sources[0].clone();
+            other.connected_sources = vec![source; second];
+            scanned.storage().save_client(&other).unwrap();
+            let state = scanned.app.state::<AppState>();
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let total = [client.id, other.id].map(|id| {
+                // Opening it again asks for nothing.
+                for _ in 0..2 {
+                    open_checklist(&state, id, |record| {
+                        asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(page(record, "Changed"))
+                    });
+                }
+                asked.load(std::sync::atomic::Ordering::SeqCst)
+            });
+            assert_eq!(total, expected, "{first} and {second} records");
+            assert!(total[1] + first.max(second) <= FETCH_LIMIT);
+            scanned.remove();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_records_are_gone_after_two_minutes() {
+        // Without records, so that nothing asks the service.
+        let scanned = ScannedClient::new();
+        let state = scanned.app.state::<AppState>();
+        let kept = || state.early_records.lock().unwrap().len();
+        let (id, app) = (scanned.client.id.to_string(), scanned.app.handle().clone());
+        let mut fetching = std::pin::pin!(fetch_records_early(id, app));
+        let almost = std::time::Duration::from_secs(119);
+        let early = tokio::time::timeout(almost, &mut fetching).await;
+        assert_eq!((early.is_err(), kept()), (true, 1));
+        fetching.await.unwrap();
+        assert_eq!(kept(), 0);
         scanned.remove();
     }
 
@@ -10744,6 +11455,7 @@ mod tests {
                 url: "https://example.com/pilot".into(),
                 modified_at: None,
                 content: "Two-week pilot".into(),
+                read_at: Utc::now(),
             };
             save_connected_source(&mut storage, client, "savvy-source.md".into(), record).unwrap();
         };
@@ -10863,6 +11575,111 @@ mod tests {
 
         let results = retrieve_snapshot_evidence(&context, "What is the renewal price?", 6);
         assert_eq!(results, vec![expected]);
+    }
+
+    #[test]
+    fn speech_finds_its_passage_in_a_language_without_spaces() {
+        let document_id = Uuid::new_v4();
+        for (passages, spoken) in [
+            (
+                [
+                    "第六条 押金 租赁期满后七日内，甲方退还押金。",
+                    "第十条 房屋维修 空调等设备损坏的，由甲方负责维修。",
+                ],
+                "如果空调坏了,谁负责维修?",
+            ),
+            (
+                [
+                    "第21条（損害賠償）累計総額は、委託料を限度とする。",
+                    "第22条（解除）相手方は、本契約を解除することができる。",
+                ],
+                "途中で契約を解除できますか。",
+            ),
+            (
+                [
+                    "ข้อ 7. การจ้างช่วง ผู้รับจ้างจะต้องไม่เอางานไปให้ผู้อื่นรับจ้างช่วง",
+                    "ข้อ 15. ค่าปรับ ผู้รับจ้างจะต้องชำระค่าปรับเป็นรายวัน",
+                ],
+                "ถ้าส่งงานช้าโดนค่าปรับวันละเท่าไหร่",
+            ),
+        ] {
+            let context = ContextPack {
+                hash: "snapshot".into(),
+                language_policy: LanguagePolicy::Auto {
+                    preferred: "en".into(),
+                },
+                hard_constraints: Vec::new(),
+                guideline_sources: Vec::new(),
+                client_sources: passages
+                    .iter()
+                    .map(|passage| SourceReference {
+                        kind: ContextSourceKind::Client,
+                        document_id,
+                        chunk_id: Uuid::new_v4(),
+                        relative_path: "contract.docx".into(),
+                        locator: savvy_domain::SourceLocator::document("Document body"),
+                        excerpt: (*passage).into(),
+                    })
+                    .collect(),
+                brief: None,
+                client_id: None,
+                source_revision: "revision".into(),
+                excluded_paths: Vec::new(),
+            };
+            // Transcripts may have a space after every word or character.
+            let spaced = spoken.chars().map(|letter| format!("{letter} "));
+            for query in [spoken.to_owned(), spaced.collect()] {
+                let found = retrieve_snapshot_evidence(&context, &query, 6);
+                assert_eq!(found.len(), 1, "{query}");
+                assert_eq!(found[0].excerpt, passages[1], "{query}");
+            }
+        }
+    }
+
+    #[test]
+    fn search_terms_are_words_where_a_language_has_spaces() {
+        let terms = |query| {
+            let mut terms = search_terms(query).into_iter().collect::<Vec<_>>();
+            terms.sort();
+            terms
+        };
+        assert_eq!(terms("What's the price?"), ["price", "the", "what"]);
+        assert_eq!(terms("Ціна зросте на 5%"), ["зросте", "на", "ціна"]);
+        assert_eq!(terms("GitHub的费用"), ["github", "的费", "费用"]);
+        assert_eq!(terms("iPhone版"), ["iphone", "版"]);
+        assert_eq!(terms(" … "), [""; 0]);
+    }
+
+    #[test]
+    fn a_folder_without_spaces_leaves_room_for_a_brief_in_the_hosted_start_check() {
+        let folder = std::env::temp_dir().join(format!("savvy-unspaced-{}", Uuid::new_v4()));
+        fs::create_dir(&folder).unwrap();
+        for number in 0..6 {
+            let text = format!("契約書{number}の検収期間は、納品後十日間とする。").repeat(200);
+            fs::write(folder.join(format!("contract-{number}.md")), text).unwrap();
+        }
+        let (readiness, chunks) =
+            scan_source_scope(&folder, ContextSourceKind::Client, Uuid::nil(), &[]);
+        fs::remove_dir_all(folder).unwrap();
+        assert_eq!(readiness.document_count, 6);
+        let context = ContextPack {
+            hash: "snapshot".into(),
+            language_policy: LanguagePolicy::Fixed {
+                language: "ja".into(),
+            },
+            hard_constraints: Vec::new(),
+            guideline_sources: Vec::new(),
+            client_sources: chunks.into_iter().map(|chunk| chunk.source).collect(),
+            brief: None,
+            client_id: None,
+            source_revision: "revision".into(),
+            excluded_paths: Vec::new(),
+        };
+        let brief = imported_brief(None, 1, "brief.md".into(), String::new(), "ja".into());
+        let request = managed::meeting_context_request(Uuid::nil(), &brief, &context).unwrap();
+        // The service allows 48,000 bytes, and its own instructions take 8,300 of them.
+        let size = serde_json::to_vec(&request).unwrap().len();
+        assert!(size < 48_000 - 8_300 - 12_000, "{size}");
     }
 
     #[test]
@@ -11312,7 +12129,7 @@ for line in sys.stdin:
     fn fake_codex() -> Result<Arc<CodexAppServer>, String> {
         let mut command = Command::new("/usr/bin/python3");
         command.args(["-c", FAKE_CODEX]);
-        CodexAppServer::start_with(command)
+        CodexAppServer::start_with(command, std::time::Duration::from_secs(30))
     }
 
     fn ask(
@@ -11357,7 +12174,7 @@ for line in sys.stdin:
             );
             let script = format!("import os; signed_in = os.path.exists({login:?})\n{refuse}");
             command.args(["-c", &script]);
-            CodexAppServer::start_with(command)
+            CodexAppServer::start_with(command, std::time::Duration::from_secs(30))
         };
         let slot = Mutex::new(None);
         // As `generate_provider_recommendation` does: a fatal failure drops this Codex.
@@ -11679,5 +12496,127 @@ mod one_shot_provider_tests {
         .unwrap();
         assert_eq!(fs::read_to_string(&marker).unwrap(), "next request");
         fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod codex_thread_tests {
+    use super::*;
+    use std::{
+        process::Command,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    // Answers with the thread it ran on. The prompt says how many of 100 tokens to report.
+    const FAKE_CODEX: &str = r#"
+import json, sys
+threads = turns = 0
+released = []
+def send(**message): print(json.dumps(message), flush=True)
+for line in sys.stdin:
+    call = json.loads(line)
+    method, params = call["method"], call["params"]
+    if method == "thread/start":
+        threads += 1
+        send(id=call["id"], result={"thread": {"id": f"thread-{threads}"}})
+        # The real one closes old threads later, while Savvy reads nothing.
+        if released:
+            for _ in range(20): send(method="thread/closed", params={})
+    elif method == "turn/start":
+        turns += 1
+        turn, thread, prompt = f"turn-{turns}", params["threadId"], params["input"][0]["text"]
+        send(id=call["id"], result={"turn": {"id": turn}})
+        if prompt == "never answer": continue
+        answer = json.dumps({"thread": thread, "released": released})
+        send(method="item/agentMessage/delta", params={"turnId": turn, "delta": answer})
+        if prompt != "report nothing":
+            usage = {"last": {"totalTokens": int(prompt)}, "modelContextWindow": 100}
+            send(method="thread/tokenUsage/updated", params={"turnId": turn, "tokenUsage": usage})
+        send(method="turn/completed", params={"turn": {"id": turn}})
+    elif "id" in call:
+        if method == "thread/unsubscribe": released.append(params["threadId"])
+        send(id=call["id"], result={})
+"#;
+
+    struct Meeting {
+        server: Arc<CodexAppServer>,
+        session_id: Uuid,
+    }
+
+    impl Meeting {
+        fn start(answer_limit: Duration) -> Self {
+            let mut command = Command::new("/usr/bin/python3");
+            command.args(["-c", FAKE_CODEX]);
+            Self {
+                server: CodexAppServer::start_with(command, answer_limit).unwrap(),
+                session_id: Uuid::new_v4(),
+            }
+        }
+
+        fn ask(
+            &self,
+            prompt: &str,
+            is_current: impl Fn() -> bool,
+        ) -> Result<serde_json::Value, CodexFailure> {
+            self.server.generate(
+                self.session_id,
+                prompt,
+                "default",
+                "default",
+                "{}",
+                is_current,
+                || {},
+            )
+        }
+
+        fn answering_thread(&self, prompt: &str) -> String {
+            let answer = self.ask(prompt, || true).unwrap();
+            answer["thread"].as_str().unwrap().to_owned()
+        }
+
+        fn wait_for_prepared_thread(&self, id: &str) {
+            let key = (self.session_id, "default".to_owned());
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while self.server.threads.lock().unwrap().get(&key) != Some(&id.to_owned()) {
+                assert!(Instant::now() < deadline, "{id} was not prepared");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[test]
+    fn a_codex_thread_more_than_half_full_is_replaced_before_the_next_request() {
+        let meeting = Meeting::start(Duration::from_secs(30));
+        for prompt in ["10", "report nothing", "50", "60"] {
+            assert_eq!(meeting.answering_thread(prompt), "thread-1", "{prompt}");
+        }
+        // Prepared without a request, so the next one does not wait for it.
+        meeting.wait_for_prepared_thread("thread-2");
+        // Longer than the reader waits on a full queue before it gives up on Codex.
+        std::thread::sleep(Duration::from_millis(1500));
+        let next = meeting.ask("10", || true).unwrap();
+        assert_eq!(next["thread"], "thread-2");
+        assert_eq!(next["released"], serde_json::json!(["thread-1"]));
+        assert_eq!(meeting.answering_thread("10"), "thread-2");
+    }
+
+    #[test]
+    fn a_codex_thread_is_replaced_after_a_timeout() {
+        let meeting = Meeting::start(Duration::from_secs(2));
+        let late = meeting.ask("never answer", || true);
+        assert!(matches!(late, Err(CodexFailure::TimedOut)));
+        let next = meeting.ask("10", || true).unwrap();
+        assert_eq!(next["thread"], "thread-2");
+        assert_eq!(next["released"], serde_json::json!(["thread-1"]));
+    }
+
+    #[test]
+    fn a_superseded_request_keeps_its_codex_thread_for_the_waiting_one() {
+        let meeting = Meeting::start(Duration::from_secs(30));
+        let turn_started = || meeting.server.active_turn.lock().unwrap().is_some();
+        let superseded = meeting.ask("never answer", || !turn_started());
+        assert!(matches!(superseded, Err(CodexFailure::Superseded)));
+        assert_eq!(meeting.answering_thread("10"), "thread-1");
     }
 }

@@ -601,6 +601,11 @@ export async function removeConnectedSource(
     recordId: source.recordId,
   });
 }
+/** Fetches a client's records ahead of a start, which then waits only for what is missing. */
+export async function fetchRecordsEarly(clientId: string): Promise<void> {
+  if (!window.__TAURI_INTERNALS__) return;
+  return invoke("fetch_records_early", { clientId });
+}
 export async function refreshConnectedSources(
   clientId: string,
 ): Promise<SourceRefresh[]> {

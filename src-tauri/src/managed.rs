@@ -12,7 +12,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Mutex,
 };
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const SIGN_IN_REQUIRED: &str = "sign_in_required";
 
@@ -321,6 +321,23 @@ pub(crate) fn brief_recovery_binding() -> Result<serde_json::Value, String> {
 struct CachedToken {
     access_token: String,
     expires_at: Instant,
+    /// The same moment on the wall clock, because `Instant` stops while a Mac sleeps.
+    expires_at_wall: SystemTime,
+}
+
+impl CachedToken {
+    fn new(access_token: String, lifetime: Duration) -> Option<Self> {
+        Some(Self {
+            access_token,
+            expires_at: Instant::now().checked_add(lifetime)?,
+            expires_at_wall: SystemTime::now().checked_add(lifetime)?,
+        })
+    }
+
+    /// The wall clock notices a nap, `Instant` a wall clock that was set back.
+    fn is_usable(&self, now: Instant, wall: SystemTime) -> bool {
+        now < self.expires_at && wall < self.expires_at_wall
+    }
 }
 
 static ACCOUNT_IDENTITY: Mutex<Option<(String, String)>> = Mutex::new(None);
@@ -525,6 +542,12 @@ fn revoke_refresh(config: ManagedConfig, token: String) -> Result<(), String> {
 }
 
 static AUTH_GENERATION: AtomicU64 = AtomicU64::new(0);
+static SOURCE_DISCONNECTS: AtomicU64 = AtomicU64::new(0);
+/// Changes with the account and when an app is disconnected. A record that was fetched before
+/// that must not be saved any more.
+pub(crate) fn source_access_generation() -> u64 {
+    AUTH_GENERATION.load(Ordering::SeqCst) + SOURCE_DISCONNECTS.load(Ordering::SeqCst)
+}
 static REFRESH_LOCK: Mutex<()> = Mutex::new(());
 static ACCESS_TOKEN: Mutex<Option<CachedToken>> = Mutex::new(None);
 
@@ -643,10 +666,7 @@ pub(crate) fn install_connected_e2e_service(url: &str, access_token: &str) {
         revocations: std::sync::Arc::new(Mutex::new(vec![])),
         revocation_write_failure: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
-    *ACCESS_TOKEN.lock().unwrap() = Some(CachedToken {
-        access_token: access_token.into(),
-        expires_at: Instant::now() + Duration::from_secs(120),
-    });
+    *ACCESS_TOKEN.lock().unwrap() = CachedToken::new(access_token.into(), Duration::from_secs(120));
 }
 
 #[cfg(test)]
@@ -1165,16 +1185,11 @@ pub fn sign_out() -> Result<(), String> {
 
 fn cache_access_token(access_token: String, expires_in_seconds: u64) -> Result<(), String> {
     // Expire 30 s early (half the lifetime for tokens under 60 s) to avoid expiry races.
-    let expires_at = Instant::now()
-        .checked_add(Duration::from_secs(
-            expires_in_seconds.saturating_sub(expires_in_seconds.min(60) / 2),
-        ))
-        .ok_or("invalid access-token lifetime")?;
+    let lifetime =
+        Duration::from_secs(expires_in_seconds.saturating_sub(expires_in_seconds.min(60) / 2));
+    let token = CachedToken::new(access_token, lifetime).ok_or("invalid access-token lifetime")?;
     let mut cached = ACCESS_TOKEN.lock().map_err(|_| "access-token lock")?;
-    *cached = Some(CachedToken {
-        access_token,
-        expires_at,
-    });
+    *cached = Some(token);
     Ok(())
 }
 
@@ -1184,7 +1199,7 @@ fn access_token() -> Result<String, String> {
         .map_err(|_| "credential lock unavailable")?;
     if let Ok(cached) = ACCESS_TOKEN.lock() {
         if let Some(token) = cached.as_ref() {
-            if Instant::now() < token.expires_at {
+            if token.is_usable(Instant::now(), SystemTime::now()) {
                 return Ok(token.access_token.clone());
             }
         }
@@ -1236,11 +1251,16 @@ fn access_token() -> Result<String, String> {
 /// Sends one authenticated JSON request to the managed service and maps typed
 /// service errors to the `code: message` string shape.
 fn service_post(path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let _operation = ServiceOperation::begin()?;
+    post_unregistered(path, body)
+}
+
+/// Does what `service_post` does, but holds up no change of account or payer.
+fn post_unregistered(path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
     let serialized = serde_json::to_vec(body).map_err(|error| error.to_string())?;
     if serialized.len() > savvy_providers::MAX_MANAGED_REQUEST_BYTES {
         return Err(typed_error("context_too_large", "Shorten the brief or reduce selected context before starting. Required context was not removed."));
     }
-    let _operation = ServiceOperation::begin()?;
     let generation = AUTH_GENERATION.load(Ordering::SeqCst);
     let config = config()?;
     let token = access_token()?;
@@ -1306,6 +1326,7 @@ pub fn source_disconnect(provider: &str) -> Result<(), String> {
         "/v1/sources/disconnect",
         &serde_json::json!({"provider": provider}),
     )?;
+    SOURCE_DISCONNECTS.fetch_add(1, Ordering::SeqCst);
     Ok(())
 }
 
@@ -1313,8 +1334,10 @@ pub fn source_search(body: &serde_json::Value) -> Result<serde_json::Value, Stri
     service_post("/v1/sources/search", body)
 }
 
+/// Registers no operation, because it may run ahead of a meeting that never starts. An attach
+/// and a start register their own.
 pub fn source_fetch(body: &serde_json::Value) -> Result<serde_json::Value, String> {
-    service_post("/v1/sources/fetch", body)
+    post_unregistered("/v1/sources/fetch", body)
 }
 
 fn read_service_response(
@@ -1917,7 +1940,7 @@ pub fn billing_url(product: &str, key: &str) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod issuer_tests {
+pub(crate) mod issuer_tests {
     use super::*;
     use std::{
         io::{BufRead, Read, Write},
@@ -2038,6 +2061,7 @@ mod issuer_tests {
                 settings_path: directory.join("settings.json"),
                 provider_health: Mutex::new(Vec::new()),
                 granted_paths: Mutex::default(),
+                early_records: Mutex::default(),
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 codex_server: Mutex::new(None),
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -2527,10 +2551,7 @@ mod issuer_tests {
         assert!(callback_parameters(callback.as_str(), &browser).is_err());
         // An expired token is refreshed once, however many callers ask for it.
         store_refresh_token("refresh-one").unwrap();
-        *ACCESS_TOKEN.lock().unwrap() = Some(CachedToken {
-            access_token: "access-expired".into(),
-            expires_at: Instant::now(),
-        });
+        *ACCESS_TOKEN.lock().unwrap() = CachedToken::new("access-expired".into(), Duration::ZERO);
         let threads = (0..4)
             .map(|_| {
                 let context = context.clone();
@@ -3007,6 +3028,15 @@ mod issuer_tests {
                 assert_eq!(body["funding"], serde_json::to_value(&seat).unwrap());
             }
         }
+        // After a nap the token has run out on the wall clock, while `Instant` stood still.
+        let mut token = CachedToken::new("before-nap".into(), Duration::from_secs(570)).unwrap();
+        token.expires_at_wall = SystemTime::now();
+        *ACCESS_TOKEN.lock().unwrap() = Some(token);
+        responses.lock().unwrap().push_back((
+            200,
+            serde_json::json!({"access_token":"after-nap","expires_in":600}),
+        ));
+        assert_eq!(access_token().unwrap(), "after-nap");
         *ACCESS_TOKEN.lock().unwrap() = None;
         let previous_refresh = stored_refresh_token().unwrap();
         responses.lock().unwrap().push_back((200, serde_json::json!({
@@ -3063,7 +3093,7 @@ mod issuer_tests {
     }
 
     /// Account state is process-wide, so tests that sign in take turns and start signed out.
-    fn account_turn() -> MutexGuard<'static, ()> {
+    pub(crate) fn account_turn() -> MutexGuard<'static, ()> {
         static TURN: Mutex<()> = Mutex::new(());
         let turn = TURN.lock().unwrap_or_else(|error| error.into_inner());
         clear_account_state();
@@ -3159,6 +3189,32 @@ mod issuer_tests {
         assert!(!crate::is_terminal_managed_failure(&error), "{error}");
         assert_eq!(create_session("meeting").unwrap().lease_version, 3);
         assert!(!requests().iter().any(|line| line.ends_with("/stop")));
+    }
+
+    #[test]
+    fn a_record_on_its_way_does_not_hold_up_a_change_of_payer() {
+        let (_turn, _) = scripted_service([(200, serde_json::json!({}))]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut context = test_context().unwrap();
+        context.config.service_url = format!("http://{}", listener.local_addr().unwrap());
+        let fetching = std::thread::spawn(move || {
+            TEST_CONTEXT.with(|current| *current.borrow_mut() = Some(context));
+            source_fetch(&serde_json::json!({}))
+        });
+        // The record is on its way until this connection is dropped.
+        let connection = listener.accept().unwrap();
+        set_funding(FundingChoice::Personal {}, |_, _| Ok(())).unwrap();
+        drop(connection);
+        assert!(fetching.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn disconnecting_an_app_ends_the_use_of_fetched_records() {
+        let disconnected = serde_json::json!({"connected": false});
+        let (_turn, _) = scripted_service([(200, disconnected)]);
+        let connected = source_access_generation();
+        source_disconnect("hubspot").unwrap();
+        assert_ne!(source_access_generation(), connected);
     }
 
     #[test]
@@ -3270,6 +3326,22 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn a_token_runs_out_while_the_mac_sleeps() {
+        let token = CachedToken::new("access".into(), Duration::from_secs(570)).unwrap();
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        assert!(token.is_usable(now, wall));
+        assert!(!token.is_usable(now, wall + Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_extend_a_token() {
+        let token = CachedToken::new("access".into(), Duration::from_secs(570)).unwrap();
+        let later = Instant::now() + Duration::from_secs(600);
+        let yesterday = SystemTime::now() - Duration::from_secs(86_400);
+        assert!(!token.is_usable(later, yesterday));
     }
 
     #[test]

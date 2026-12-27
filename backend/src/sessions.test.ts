@@ -10,6 +10,7 @@ import { insertGrant, balance, reserveBrief } from "./billing.js";
 import { recover } from "./app.js";
 import {
   createSession,
+  reopenSession,
   requireSession,
   sessionView,
   lifecycle,
@@ -21,6 +22,7 @@ import {
   settleDisconnectedSource,
   expireStaleSessions,
   recoverRestart,
+  finishInterval,
   CHECKPOINT_MS,
   LEASE_MS,
   onIdleCheck,
@@ -240,6 +242,58 @@ test("abnormal audio disconnect releases the reservation and allows a same-lease
     generation: second,
   });
   assert.equal(h.view().state, "active");
+});
+
+test("audio that ran ahead of the clock is charged once when another source carries on", (t) => {
+  for (const dropped of [false, true]) {
+    const h = fixture(t);
+    h.create();
+    // A stalled connection catches up: its last second arrives all at once.
+    const speak = (source: Source) => {
+      const row = requireSession(h.db, 1n, ID);
+      const generation = attachSource(h.state, row, source, h.state.clock());
+      onAudio(h.state, 1n, ID, source, 32_000, h.state.clock());
+      return generation;
+    };
+    const first = speak("microphone");
+    settleDisconnectedSource(h.state, 1n, ID, "microphone", first, dropped);
+    assert.equal(h.view().state, dropped ? "active" : "paused");
+    h.advance(300n);
+    expireStaleSessions(h.state);
+    reopenSession(h.state, requireSession(h.db, 1n, ID));
+    const second = speak("system");
+    settleDisconnectedSource(h.state, 1n, ID, "system", second);
+    assert.equal(h.view().settledMs, 1300n);
+    h.advance(1000n);
+    expireStaleSessions(h.state);
+    assert.equal(h.state.sessions.size, 0);
+  }
+});
+
+test("a mute or stop counts even if its own closing connections paused the meeting first", (t) => {
+  for (const [action, state] of [
+    ["pause", "paused"],
+    ["stop", "stopped"],
+  ] as const) {
+    const h = fixture(t);
+    const { id, lease_version: sent } = h.create();
+    h.feed(5000n);
+    const refuses = (command: typeof action | "resume", version: bigint) =>
+      assert.throws(() => lifecycle(h.state, 1n, ID, command, version, 1n), {
+        code: "session_conflict",
+      });
+    refuses(action, sent - 1n);
+    const generation = sourceGeneration(h.state, id, "microphone");
+    settleDisconnectedSource(h.state, 1n, ID, "microphone", generation);
+    assert.equal(h.view().leaseVersion, sent + 1n);
+    refuses(action, sent - 1n);
+    refuses("resume", sent);
+    const view = lifecycle(h.state, 1n, ID, action, sent, 1n);
+    assert.equal(view.settledMs, 5000n);
+    const row = requireSession(h.db, 1n, ID);
+    assert.equal(row.state, state);
+    assert.deepEqual(reopenSession(h.state, row), row);
+  }
 });
 
 test("supplier write latency cannot shift pacing or bill the pre-delivery gap", (t) => {
@@ -991,6 +1045,79 @@ test("a new meeting clears old empty ones but keeps any the ledger refers to", (
       .all(),
     [{ id: id(2) }, { id: id(3) }],
   );
+});
+
+test("each meeting keeps one ledger total per purchase, equal to what it was charged", (t) => {
+  const h = fixture(t, 20_000n);
+  h.db
+    .transaction(() =>
+      insertGrant(h.db, 1n, "pack", "pack", 60_000n, 1n, h.state.clock(), null),
+    )
+    .immediate();
+  const stop = (id: string) =>
+    lifecycle(
+      h.state,
+      1n,
+      id,
+      "stop",
+      requireSession(h.db, 1n, id).lease_version,
+      1n,
+    );
+  const third = "00000000-0000-0000-0000-000000000003";
+  // Spends the first purchase, then draws on the second, restarting on the way.
+  h.create();
+  h.feed(12_000n);
+  recoverRestart(h.state);
+  h.feed(16_000n);
+  stop(ID);
+  // Never heard, so a day later the next meeting clears it and takes its row id.
+  const cleared = h.create(OTHER).id;
+  stop(OTHER);
+  h.advance(86_400_001n);
+  assert.equal(h.create(third).id, cleared);
+  h.feed(11_000n, ["microphone", "system"], third);
+  stop(third);
+  assert.deepEqual(
+    h.db
+      .prepare(
+        "SELECT session_id,grant_id,amount_ms FROM usage_events WHERE kind='debit_meeting' ORDER BY id",
+      )
+      .all(),
+    [
+      { session_id: ID, grant_id: 1n, amount_ms: 20_000n },
+      { session_id: ID, grant_id: 2n, amount_ms: 6000n },
+      { session_id: third, grant_id: 2n, amount_ms: 11_000n },
+    ],
+  );
+  assert.equal(requireSession(h.db, 1n, ID).settled_ms, 26_000n);
+  assert.equal(requireSession(h.db, 1n, third).settled_ms, 11_000n);
+  assert.deepEqual(
+    h.db
+      .prepare("SELECT id,meeting_ms_used FROM allowance_grants ORDER BY id")
+      .all(),
+    [
+      { id: 1n, meeting_ms_used: 20_000n },
+      { id: 2n, meeting_ms_used: 17_000n },
+    ],
+  );
+});
+
+test("an interval outside a transaction is refused before it charges anything", (t) => {
+  const h = fixture(t);
+  h.create();
+  h.feed(1000n);
+  const grant = () =>
+    h.db
+      .prepare(
+        "SELECT meeting_ms_used,meeting_ms_reserved FROM allowance_grants",
+      )
+      .get();
+  const before = grant();
+  assert.throws(
+    () => finishInterval(h.db, 1n, ID, h.state.clock()),
+    /require a transaction/,
+  );
+  assert.deepEqual(grant(), before);
 });
 
 test("pause and stop right after a one-second frame bill the forwarded second", (t) => {
