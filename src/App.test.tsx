@@ -472,7 +472,9 @@ describe("App", () => {
     expect((await api.getAppSettings()).briefGenerationPrompt).toBe(
       settings.briefGenerationPrompt,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Prepare brief" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Prepare brief" }),
+    );
     await waitFor(() => expect(generate).toHaveBeenCalledTimes(2));
     expect(generate.mock.calls[1][1]).toBe(generate.mock.calls[0][1]);
     expect(start).not.toHaveBeenCalled();
@@ -497,9 +499,9 @@ describe("App", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "About" }));
     open.mockResolvedValue();
-    fireEvent.click(
-      (await screen.findAllByRole("button", { name: "Open" }))[0],
-    );
+    const [openButton] = await screen.findAllByRole("button", { name: "Open" });
+    await waitFor(() => expect(openButton).toBeEnabled());
+    fireEvent.click(openButton);
     expect(open).toHaveBeenCalledTimes(3);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
@@ -1041,9 +1043,11 @@ describe("App", () => {
     fireEvent.click(
       await screen.findByRole("button", { name: "Check readiness" }),
     );
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Start meeting" }),
-    );
+    const startButton = await screen.findByRole("button", {
+      name: "Start meeting",
+    });
+    await waitFor(() => expect(startButton).toBeEnabled());
+    fireEvent.click(startButton);
     await screen.findByRole("button", { name: "Stop meeting" });
     const live = { ...idle, activeSession: await start.mock.results[0].value };
     const initialReads = read.mock.calls.length;
@@ -1181,7 +1185,9 @@ describe("App", () => {
     ).not.toBeInTheDocument();
     expect(start).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Check readiness" }));
-    await screen.findByRole("button", { name: "Start meeting" });
+    const startButton = await screen.findByRole("button", {
+      name: "Start meeting",
+    });
     read.mockResolvedValue({
       ...preparation,
       brief: {
@@ -1194,8 +1200,10 @@ describe("App", () => {
       clients: [...snapshot.clients, { ...client, id: "another-client" }],
     });
     fireEvent(window, new Event("focus"));
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
-    fireEvent.click(screen.getByRole("button", { name: "Start meeting" }));
+    // The refreshed brief is on the page, hidden behind the checklist.
+    await screen.findAllByText("Changed after readiness");
+    await waitFor(() => expect(startButton).toBeEnabled());
+    fireEvent.click(startButton);
     await waitFor(() =>
       expect(start).toHaveBeenCalledWith(
         client.id,
@@ -1269,9 +1277,11 @@ describe("App", () => {
       fireEvent.click(screen.getByRole("button", { name: "Check readiness" }));
       await screen.findByRole("heading", { name: "Your meeting brief" });
       fireEvent.click(screen.getByRole("button", { name: "Check readiness" }));
-      fireEvent.click(
-        await screen.findByRole("button", { name: "Start meeting" }),
-      );
+      const startButton = await screen.findByRole("button", {
+        name: "Start meeting",
+      });
+      await waitFor(() => expect(startButton).toBeEnabled());
+      fireEvent.click(startButton);
       if (savedCopyAvailable) {
         const choice = await screen.findByRole("dialog", {
           name: "Source refresh failed",
@@ -2074,9 +2084,11 @@ describe("App", () => {
     fireEvent.click(
       await screen.findByRole("button", { name: "Check readiness" }),
     );
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Start meeting" }),
-    );
+    const startButton = await screen.findByRole("button", {
+      name: "Start meeting",
+    });
+    await waitFor(() => expect(startButton).toBeEnabled());
+    fireEvent.click(startButton);
     expect(
       await screen.findByRole("heading", { name: "Live transcript" }),
     ).toBeVisible();

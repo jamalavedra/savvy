@@ -1,4 +1,11 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import AudioCheck from "./AudioCheck";
 import * as api from "./lib/api";
@@ -28,7 +35,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 it("requires an explicit start, keeps signal separate from transcription, and stops on navigation", async () => {
   const { unmount } = render(<AudioCheck managed microphoneOnly />);
   const signal = await screen.findByRole("button", { name: "Check signal" });
-  await act(async () => {});
+  await waitFor(() => expect(signal).toBeEnabled());
   expect(native.invoke).not.toHaveBeenCalled();
   fireEvent.click(signal);
   expect(native.invoke).toHaveBeenCalledWith("audio_check_start", {
