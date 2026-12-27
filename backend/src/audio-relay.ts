@@ -10,6 +10,7 @@ import {
   onAudio,
   onIdleCheck,
   parseSource,
+  reopenSession,
   requireSession,
   settleDisconnectedSource,
   abandonFailedSource,
@@ -208,7 +209,12 @@ export class AudioRelay {
       url.searchParams.getAll("language").length > 1
     )
       throw new ApiError("invalid_request", "invalid audio query");
-    const session = requireSession(state.db, account.accountId, id);
+    // The pause can land between the service's last answer and this upgrade.
+    const session = state.db
+      .transaction(() =>
+        reopenSession(state, requireSession(state.db, account.accountId, id)),
+      )
+      .immediate();
     assertFunding(
       state.db,
       account.accountId,
