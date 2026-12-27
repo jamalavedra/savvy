@@ -476,7 +476,7 @@ export function accountSummary(
       adviceOutputTokens: 1_024,
       briefInputTokens: 120_000,
       briefOutputTokens: 4_096,
-      adviceAttemptsPerHour: 120,
+      adviceAttemptsPerHour: 150,
       adviceMinStartGapMs: 5_000,
     },
   };
