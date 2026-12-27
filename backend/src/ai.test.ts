@@ -1027,18 +1027,13 @@ test(
     );
     assert.match(JSON.stringify(h.calls.at(-1)?.body), /Maya Chen/);
 
+    // The reads above keep their session handle, but every read lists the accounts.
     const connector = sources(h.state) as unknown as {
-      client: {
-        sessions: {
-          use: () => Promise<{ proxyExecute: () => Promise<never> }>;
-        };
-      };
+      client: { connectedAccounts: { list: () => Promise<never> } };
     };
-    connector.client.sessions.use = async () => ({
-      proxyExecute: async () => {
-        throw new Error("synthetic Composio outage");
-      },
-    });
+    connector.client.connectedAccounts.list = async () => {
+      throw new Error("synthetic Composio outage");
+    };
     const failed = await h.post("/v1/sources/fetch", page);
     assert.equal(failed.status, 503);
     const outage = await runNative("outage");
