@@ -59,6 +59,14 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, OnceLock,
+    },
+    time::{Duration, Instant},
+};
 use tauri::{AppHandle, Emitter, Manager, State};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use tauri_plugin_autostart::ManagerExt;
@@ -233,6 +241,8 @@ struct LiveMeeting {
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     capture: Capture,
     phase: LivePhase,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    reconnects: Arc<ManagedReconnects>,
 }
 
 /// Capture devices of one meeting. They open when the meeting starts and drop with the
@@ -4060,6 +4070,7 @@ fn start_meeting_inner(
             mode: service_mode,
             capture,
             phase: LivePhase::Paused,
+            reconnects: Arc::default(),
         };
         let claim = claim_managed_session(service_mode, session_id);
         // Hold the meeting lock from install to Recording, so transcript callbacks never
@@ -4088,7 +4099,12 @@ fn start_meeting_inner(
                 |sources| {
                     claim?;
                     warning = sources.warning();
-                    TranscriptionStream::start(app, &settings, service_mode, sources, session_id)
+                    let meeting = StreamMeeting {
+                        session_id,
+                        mode: service_mode,
+                        reconnects: &live.reconnects,
+                    };
+                    TranscriptionStream::start(app, &settings, sources, meeting)
                 },
             )
         };
@@ -5046,17 +5062,25 @@ fn claim_managed_session(mode: ServiceMode, session_id: Uuid) -> Result<(), Stri
     }
 }
 
+/// The meeting a `TranscriptionStream` belongs to.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+struct StreamMeeting<'a> {
+    session_id: Uuid,
+    mode: ServiceMode,
+    reconnects: &'a Arc<ManagedReconnects>,
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 impl TranscriptionStream {
-    /// Opens one stream per audio source and the assembler for `session_id`. Managed mode
+    /// Opens one stream per audio source and the assembler for the meeting. Managed mode
     /// streams through the Savvy relay under the session prepared before capture started.
     fn start(
         app: &AppHandle,
         settings: &AppSettings,
-        mode: ServiceMode,
         sources: AudioSources,
-        session_id: Uuid,
+        meeting: StreamMeeting<'_>,
     ) -> Result<Self, String> {
+        let session_id = meeting.session_id;
         let mut frames = vec![(AudioSource::Microphone, sources.microphone)];
         match sources.system {
             SystemSource::Frames(system) => frames.push((AudioSource::System, system)),
@@ -5065,7 +5089,7 @@ impl TranscriptionStream {
         let system_available = frames.len() > 1;
         let (stop, stop_receiver) = tokio::sync::watch::channel(false);
         let (transcript_sender, transcript_receiver) = tokio::sync::mpsc::channel(64);
-        let tasks = match mode {
+        let tasks = match meeting.mode {
             ServiceMode::Managed => frames
                 .into_iter()
                 .map(|(source, frames)| {
@@ -5074,6 +5098,7 @@ impl TranscriptionStream {
                         ManagedStream {
                             session_id,
                             language: settings.transcription_language.clone(),
+                            reconnects: Arc::clone(meeting.reconnects),
                         },
                         frames,
                         stop_receiver.clone(),
@@ -5167,14 +5192,99 @@ fn spawn_transcript_assembly(
     })
 }
 
+/// Paces each audio source's connects to the hosted relay. The meeting keeps it across a pause,
+/// because waits that start over on every resume run into the service's connect limit.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Debug, Default)]
+struct ManagedReconnects {
+    microphone_failures: AtomicUsize,
+    system_failures: AtomicUsize,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl ManagedReconnects {
+    /// Seconds between tries; the last one repeats. The fourth try starts 29 seconds after a
+    /// drop, while the service still holds the meeting's 30-second lease. Two audio sources
+    /// stay within the 12 connects a minute the service admits per account.
+    const WAITS: [u64; 4] = [1, 4, 9, 15];
+    /// A connection that streamed this long starts the waits over.
+    const STEADY: Duration = Duration::from_secs(60);
+    /// The relay takes audio before its supplier answers and gives up after a second of it, so
+    /// only a stream that lasts longer has recovered.
+    const RECOVERED: Duration = Duration::from_secs(2);
+
+    fn failures(&self, source: AudioSource) -> &AtomicUsize {
+        match source {
+            AudioSource::Microphone => &self.microphone_failures,
+            AudioSource::System => &self.system_failures,
+        }
+    }
+
+    /// Records how long a connection streamed, however it ended.
+    fn stream_ended(&self, source: AudioSource, streamed: Duration) {
+        if streamed >= Self::STEADY {
+            self.failures(source).store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// The next wait, from now. The time a failed try took counts toward it, so slow failures
+    /// do not push the fourth try past the lease.
+    fn next_wait(&self, source: AudioSource, tried: Duration, streamed: Duration) -> Duration {
+        let failures = self.failures(source).fetch_add(1, Ordering::Relaxed);
+        let wait = Duration::from_secs(Self::WAITS[failures.min(Self::WAITS.len() - 1)]);
+        if streamed >= Self::RECOVERED {
+            wait
+        } else {
+            wait.saturating_sub(tried)
+        }
+    }
+}
+
+/// Returns `false` as soon as the meeting stops, or `true` once `wait` is over.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+async fn wait_unless_stopped(
+    wait: Duration,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(wait) => true,
+        _ = stop.changed() => false,
+    }
+}
+
+/// The notice an audio source has on screen during an outage.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Default)]
+struct OutageNotice(Option<(Instant, String)>);
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl OutageNotice {
+    /// Quick retries do not repeat the notice; a long outage does, in case it was dismissed.
+    const REPEAT: Duration = Duration::from_secs(15);
+
+    fn show<R: tauri::Runtime>(&mut self, app: &AppHandle<R>, message: String) {
+        let recent = |(shown, _): &(Instant, String)| shown.elapsed() < Self::REPEAT;
+        if self.0.as_ref().is_some_and(recent) {
+            return;
+        }
+        let _ = app.emit("meeting://provider-error", &message);
+        self.0 = Some((Instant::now(), message));
+    }
+
+    fn message(&self) -> Option<String> {
+        self.0.as_ref().map(|(_, message)| message.clone())
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 struct ManagedStream {
     session_id: Uuid,
     language: String,
+    reconnects: Arc<ManagedReconnects>,
 }
 
-/// Reconnects on failure like the BYOK path, but always under the same hosted
-/// session, so a dropped connection never opens a second billable stream.
+/// Reconnects on failure at the pace of `ManagedReconnects`, always under the same
+/// hosted session, so a dropped connection never opens a second billable stream.
 /// A quota or authorization refusal stops retrying and surfaces once.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn spawn_managed_stream(
@@ -5186,10 +5296,16 @@ fn spawn_managed_stream(
     source: AudioSource,
 ) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
+        let label = match source {
+            AudioSource::Microphone => "microphone",
+            AudioSource::System => "system audio",
+        };
+        let mut notice = OutageNotice::default();
         loop {
             if *stop.borrow() {
                 break;
             }
+            let try_started = Instant::now();
             let id = stream.session_id.to_string();
             let authorization = tauri::async_runtime::spawn_blocking(move || {
                 let session = managed::create_session(&id)?;
@@ -5203,20 +5319,25 @@ fn spawn_managed_stream(
             let (session, url, token) = match credentials {
                 Ok(value) => value,
                 Err(error) => {
-                    let terminal = is_terminal_managed_failure(&error);
-                    if terminal {
+                    if is_terminal_managed_failure(&error) {
                         finish_managed_failure(app.clone(), stream.session_id, &error);
-                    }
-                    let _ = app.emit(
-                        "meeting://provider-error",
-                        managed_stream_message(&error, "meeting"),
-                    );
-                    if terminal {
+                        let _ = app.emit(
+                            "meeting://provider-error",
+                            managed_stream_message(&error, "meeting"),
+                        );
                         break;
                     }
-                    tokio::select! {
-                        _=tokio::time::sleep(std::time::Duration::from_secs(15))=>{},
-                        _=stop.changed()=>break,
+                    log::warn!("{label} managed transcription could not connect: {error}");
+                    notice.show(
+                        &app,
+                        format!("Live {label} transcription interrupted; reconnecting: {error}"),
+                    );
+                    let wait =
+                        stream
+                            .reconnects
+                            .next_wait(source, try_started.elapsed(), Duration::ZERO);
+                    if !wait_unless_stopped(wait, &mut stop).await {
+                        break;
                     }
                     continue;
                 }
@@ -5248,18 +5369,22 @@ fn spawn_managed_stream(
                 }
             });
             let (connected, connection_ready) = tokio::sync::oneshot::channel();
+            let streaming_since = Arc::new(OnceLock::new());
+            let recovery_since = Arc::clone(&streaming_since);
             let recovery_app = app.clone();
             let recovery_session = stream.session_id;
+            let shown = notice.message();
             refresh_tasks.spawn(async move {
-                if connection_ready.await.is_ok() {
-                    let label = match source {
-                        AudioSource::Microphone => "microphone",
-                        AudioSource::System => "system audio",
-                    };
-                    let _ = recovery_app.emit("meeting://stream-recovered", serde_json::json!({
-                        "sessionId": recovery_session,
-                        "message": format!("Live {label} transcription interrupted; reconnecting."),
-                    }));
+                if connection_ready.await.is_err() {
+                    return;
+                }
+                let _ = recovery_since.set(Instant::now());
+                tokio::time::sleep(ManagedReconnects::RECOVERED).await;
+                if let Some(message) = shown {
+                    let _ = recovery_app.emit(
+                        "meeting://stream-recovered",
+                        serde_json::json!({"sessionId": recovery_session, "message": message}),
+                    );
                 }
             });
             let result = savvy_transcription::stream_managed_transcription(
@@ -5277,6 +5402,13 @@ fn spawn_managed_stream(
             )
             .await;
             drop(refresh_tasks);
+            let streamed = streaming_since
+                .get()
+                .map_or(Duration::ZERO, Instant::elapsed);
+            stream.reconnects.stream_ended(source, streamed);
+            if streamed >= ManagedReconnects::RECOVERED {
+                notice = OutageNotice::default();
+            }
             let Err(error) = result else {
                 break;
             };
@@ -5284,10 +5416,6 @@ fn spawn_managed_stream(
                 break;
             }
             let message = error.to_string();
-            let label = match source {
-                AudioSource::Microphone => "microphone",
-                AudioSource::System => "system audio",
-            };
             if is_terminal_managed_failure(&message) {
                 finish_managed_failure(app.clone(), stream.session_id, &message);
                 log::warn!("{label} managed transcription stopped: {message}");
@@ -5298,18 +5426,15 @@ fn spawn_managed_stream(
                 break;
             }
             log::warn!("{label} managed transcription disconnected: {message}");
-            let _ = app.emit(
-                "meeting://provider-error",
+            notice.show(
+                &app,
                 format!("Live {label} transcription interrupted; reconnecting."),
             );
-            let mut retry_stop = stop.clone();
-            tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
-                changed = retry_stop.changed() => {
-                    if changed.is_err() || *retry_stop.borrow() {
-                        break;
-                    }
-                }
+            let wait = stream
+                .reconnects
+                .next_wait(source, try_started.elapsed(), streamed);
+            if !wait_unless_stopped(wait, &mut stop).await {
+                break;
             }
         }
     })
@@ -5714,7 +5839,12 @@ fn resume_live_meeting(
             |sources| {
                 claim?;
                 warning = sources.warning();
-                TranscriptionStream::start(app, &settings, mode, sources, session_id)
+                let meeting = StreamMeeting {
+                    session_id,
+                    mode,
+                    reconnects: &live.reconnects,
+                };
+                TranscriptionStream::start(app, &settings, sources, meeting)
             },
         )
     };
@@ -8098,6 +8228,7 @@ mod tests {
                     mode: ServiceMode::Byok,
                     capture: idle_capture(),
                     phase: LivePhase::Recording(idle_stream()),
+                    reconnects: Arc::default(),
                 });
             }
             for answer in [expected, alternative] {
@@ -8458,6 +8589,87 @@ mod tests {
     }
     use super::*;
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn managed_reconnect_waits_grow_per_audio_source() {
+        let reconnects = ManagedReconnects::default();
+        let next = |source| reconnects.next_wait(source, Duration::ZERO, Duration::ZERO);
+        for wait in [1, 4, 9, 15, 15] {
+            assert_eq!(next(AudioSource::Microphone), Duration::from_secs(wait));
+        }
+        assert_eq!(next(AudioSource::System), Duration::from_secs(1));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn managed_reconnect_waits_start_over_after_a_minute_of_streaming() {
+        let reconnects = ManagedReconnects::default();
+        let next = |streamed| {
+            let streamed = Duration::from_secs(streamed);
+            reconnects.stream_ended(AudioSource::Microphone, streamed);
+            reconnects.next_wait(AudioSource::Microphone, streamed, streamed)
+        };
+        for (streamed, wait) in [(59, 1), (59, 4), (59, 9), (60, 1), (59, 4)] {
+            assert_eq!(next(streamed), Duration::from_secs(wait));
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn only_a_failed_try_counts_toward_the_next_managed_wait() {
+        let reconnects = ManagedReconnects::default();
+        let next = |tried, streamed| {
+            let [tried, streamed] = [tried, streamed].map(Duration::from_secs);
+            reconnects.next_wait(AudioSource::System, tried, streamed)
+        };
+        // A dropped stream, a relay whose supplier never answered, a refused connect and a
+        // connect that outlasted its wait.
+        for (tried, streamed, wait) in [(30, 29, 1), (3, 1, 1), (3, 0, 6), (20, 0, 0)] {
+            assert_eq!(next(tried, streamed), Duration::from_secs(wait));
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn stopping_a_meeting_ends_a_reconnect_wait_at_once() {
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        tauri::async_runtime::block_on(async {
+            assert!(wait_unless_stopped(Duration::from_millis(1), &mut stopped).await);
+            let started = Instant::now();
+            let (waited, ()) = tokio::join!(
+                wait_unless_stopped(Duration::from_secs(15), &mut stopped),
+                async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    stop.send(true).unwrap();
+                }
+            );
+            assert!(!waited);
+            assert!(started.elapsed() < Duration::from_secs(5));
+        });
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn quick_managed_retries_show_one_notice() {
+        use tauri::Listener;
+        let app = tauri::test::mock_app();
+        let (sender, shown) = std::sync::mpsc::channel();
+        app.listen_any("meeting://provider-error", move |event| {
+            sender.send(event.payload().to_owned()).unwrap();
+        });
+        let mut notice = OutageNotice::default();
+        notice.show(app.handle(), "dropped".into());
+        notice.show(app.handle(), "refused".into());
+        assert_eq!(notice.message().as_deref(), Some("dropped"));
+        let earlier = Instant::now().checked_sub(OutageNotice::REPEAT).unwrap();
+        notice.0 = Some((earlier, "dropped".into()));
+        notice.show(app.handle(), "refused".into());
+        assert_eq!(
+            shown.try_iter().collect::<Vec<_>>(),
+            [r#""dropped""#, r#""refused""#]
+        );
+    }
+
     #[test]
     fn context_removal_rejects_active_work_and_holds_both_lifecycle_guards() {
         let operation = AppGate::new();
@@ -8565,6 +8777,8 @@ mod tests {
             mode: ServiceMode::Byok,
             capture: idle_capture(),
             phase: LivePhase::Recording(idle_stream()),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            reconnects: Arc::default(),
         }
     }
 
