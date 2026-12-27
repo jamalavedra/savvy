@@ -226,9 +226,8 @@ describe("managed account fixtures", () => {
       await user.click(screen.getByRole("button", { name: "Sign out" }));
       const dialog = within(screen.getByRole("dialog"));
       await user.click(dialog.getByRole("button", { name: "Manage billing" }));
-      expect(screen.getAllByRole("alert")).toEqual([
-        await dialog.findByRole("alert"),
-      ]);
+      const billingFailure = await dialog.findByRole("alert");
+      expect(screen.getAllByRole("alert")).toEqual([billingFailure]);
     } finally {
       billing.mockRestore();
     }

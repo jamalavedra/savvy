@@ -61,10 +61,10 @@ it("pages local transcript, preserves content after failures and discards late n
   expect(screen.getByText("Turn 0")).toBeInTheDocument();
   expect(screen.getByText("Page 1")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Retry transcript" }));
-  await waitFor(() =>
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Next" }));
+  const next = screen.getByRole("button", { name: "Next" });
+  await waitFor(() => expect(next).toBeEnabled());
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  fireEvent.click(next);
   await screen.findByText("Turn 50");
   expect(api.getMeetingTranscriptPage).toHaveBeenLastCalledWith("session", 50);
   expect(screen.getByText("Page 2")).toBeInTheDocument();
