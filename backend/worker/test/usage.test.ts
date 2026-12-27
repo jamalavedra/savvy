@@ -147,11 +147,18 @@ test("a two-source meeting writes rows at checkpoints, not for every frame", asy
   }
   await Promise.all(sockets.map((ws) => once(ws, "close")));
   const detail = JSON.stringify(spent.sql, null, 1);
-  // 400 frames and two or three checkpoints of about 14 rows.
+  // 400 frames and two or three checkpoints of about 11 rows.
   assert.ok(spent.rowsWritten > 0, "checkpoints settle the ledger");
   assert.ok(spent.rowsWritten <= 50, `${spent.rowsWritten} rows: ${detail}`);
   assert.ok(spent.statements <= 1400, `${spent.statements} runs: ${detail}`);
   assert.ok(spent.alarmsRun <= 1, `${spent.alarmsRun} alarms`);
+  // The export before each deploy reads the whole ledger while customers wait.
+  const kept = await probe<unknown[]>(
+    "sql",
+    "",
+    `SELECT kind,amount_ms FROM usage_events WHERE session_id='${id}'`,
+  );
+  assert.equal(kept.length, 1, `ledger rows kept: ${JSON.stringify(kept)}`);
 });
 
 test("history does not make requests, meetings or idle ticks read more", async () => {

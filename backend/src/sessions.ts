@@ -171,19 +171,18 @@ function setReservation(
   return reserved;
 }
 
+/**
+ * Charges an interval to the purchases the session reserved, adding to one
+ * ledger row per meeting and purchase. The caller moves the interval's start in
+ * the same transaction, so a crash cannot charge an interval twice.
+ */
 function spendInterval(
   db: Db,
   session: SessionRow,
   since: bigint,
   until: bigint,
 ) {
-  const key = `session:${session.id}:${since}:${until}`;
-  const previous = db
-    .prepare<[string], { amount_ms: bigint }>(
-      "SELECT amount_ms FROM usage_events WHERE operation_key=?",
-    )
-    .get(key);
-  if (previous) return previous.amount_ms;
+  requireTransaction(db);
   const rows = db
     .prepare<
       [bigint],
@@ -226,33 +225,36 @@ function spendInterval(
     db.prepare(
       "UPDATE session_reservations SET amount_ms=amount_ms-? WHERE session_id=? AND grant_id=?",
     ).run(take, session.id, row.id);
-    recordUsage(
-      db,
+    db.prepare(
+      `INSERT INTO usage_events(account_id,grant_id,session_id,kind,amount_ms,operation_key,created_at_ms)
+       VALUES(?,?,?,'debit_meeting',?,?,?)
+       ON CONFLICT(operation_key) DO UPDATE SET amount_ms=amount_ms+excluded.amount_ms`,
+    ).run(
       session.account_id,
       row.id,
       session.local_session_id,
-      null,
-      "debit_meeting",
       take,
-      0n,
-      `${key}:grant:${row.id}`,
+      `session:${session.id}:grant:${row.id}`,
       until,
     );
     cursor = start + take;
     spent += take;
   }
-  recordUsage(
-    db,
-    session.account_id,
-    null,
-    session.local_session_id,
-    null,
-    "settlement",
-    spent,
-    0n,
-    key,
-    until,
-  );
+  // Cleanup deletes old empty meetings unless the ledger refers to them, so an
+  // interval that charged nothing, as after a refund, still leaves a row.
+  if (!spent)
+    recordUsage(
+      db,
+      session.account_id,
+      null,
+      session.local_session_id,
+      null,
+      "settlement",
+      0n,
+      0n,
+      `session:${session.id}:${since}:${until}`,
+      until,
+    );
   return spent;
 }
 
