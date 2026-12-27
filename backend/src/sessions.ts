@@ -24,6 +24,11 @@ const REOPEN_MS = 120_000n;
 export const BYTES_PER_SECOND = 32_000n;
 const FRAME_WINDOW_MS = 1000n;
 const FRAMES_PER_WINDOW = 200;
+/**
+ * A meeting in which nobody has said a word for this long was probably
+ * forgotten. Long enough for a lunch break of an hour.
+ */
+export const QUIET_MS = 5_400_000n;
 export type Source = "microphone" | "system";
 export function parseSource(value: string): Source {
   if (value !== "microphone" && value !== "system")
@@ -61,6 +66,8 @@ interface SourceState {
 export interface LiveSession {
   sources: Map<Source, SourceState>;
   deliveredUntilMs: bigint;
+  /** When either source last heard a word, or since when they listen. */
+  heardMs: bigint;
 }
 export interface AudioAdmission {
   windowStartedMs: bigint;
@@ -103,10 +110,10 @@ function freshSource(now = 0n): SourceState {
     recentAudio: [],
   };
 }
-function liveSession(state: ServiceState, id: bigint) {
+function liveSession(state: ServiceState, id: bigint, now: bigint) {
   let live = state.sessions.get(id);
   if (!live) {
-    live = { sources: new Map(), deliveredUntilMs: 0n };
+    live = { sources: new Map(), deliveredUntilMs: 0n, heardMs: now };
     state.sessions.set(id, live);
   }
   return live;
@@ -422,7 +429,7 @@ export function attachSource(
     fundingForRow(state.db, session.account_id, session),
     now,
   );
-  const live = liveSession(state, session.id);
+  const live = liveSession(state, session.id, now);
   const entry = live.sources.get(source) ?? freshSource();
   entry.generation = nextGeneration++;
   entry.connected = true;
@@ -578,6 +585,7 @@ export function onAudio(
           ]),
         ),
         deliveredUntilMs: previous?.deliveredUntilMs ?? 0n,
+        heardMs: previous?.heardMs ?? now,
       };
       const previousEnd = live.deliveredUntilMs;
       const entry = live.sources.get(source) ?? freshSource(now);
@@ -952,8 +960,16 @@ export function recoverRestart(state: ServiceState) {
   state.sessions.clear();
 }
 
-/** Pauses an assisted meeting because the AI provider is failing. */
-export function pauseSession(state: ServiceState, account: bigint, id: string) {
+/**
+ * Pauses an assisted meeting because the AI provider is failing, or as if the
+ * user had muted it.
+ */
+export function pauseSession(
+  state: ServiceState,
+  account: bigint,
+  id: string,
+  reason: PauseReason = "provider_failure",
+) {
   const now = state.clock();
   const view = state.db
     .transaction(() => {
@@ -967,9 +983,9 @@ export function pauseSession(state: ServiceState, account: bigint, id: string) {
       const end = state.sessions.get(session.id)?.deliveredUntilMs ?? 0n;
       finishInterval(state.db, account, id, end > 0n ? end : now);
       transition(state.db, "managed_sessions", ["active", "paused"], "paused", {
-        set: "lease_version=lease_version+1,lease_expires_ms=NULL,pause_reason='provider_failure',updated_at_ms=?",
+        set: "lease_version=lease_version+1,lease_expires_ms=NULL,pause_reason=?,updated_at_ms=?",
         where: "id=?",
-        params: [now, session.id],
+        params: [reason, now, session.id],
       });
       return sessionView(state.db, account, id, now);
     })

@@ -18,11 +18,13 @@ const ID = "00000000-0000-0000-0000-000000000001";
 async function fixture(
   t: TestContext,
   rejectSupplier: boolean | "stall" = false,
+  tokenMs = 60_000n,
 ) {
   const db = openServiceDatabase(":memory:");
   let now = 1_700_000_000_000n;
   let supplierConnections = 0,
-    forwarded = 0;
+    forwarded = 0,
+    transcript = "Synthetic transcript";
   const supplier = createServer();
   const rawSupplierSockets = new Set<Duplex>();
   const stalled: (() => void)[] = [];
@@ -59,7 +61,7 @@ async function fixture(
             channel: {
               alternatives: [
                 {
-                  transcript: "Synthetic transcript",
+                  transcript,
                   confidence: 0.9,
                   languages: ["es", { secret: "must disappear" }],
                   words: [{ word: "hidden" }],
@@ -97,7 +99,7 @@ async function fixture(
       return {
         accountId: headers.authorization === "Bearer foreign" ? 2n : 1n,
         subject: "a",
-        expiresAtMs: now + 60_000n,
+        expiresAtMs: now + tokenMs,
         displayIdentity: {
           issuer: "issuer",
           subject: "a",
@@ -157,6 +159,9 @@ async function fixture(
     },
     advance(ms: bigint) {
       now += ms;
+    },
+    hears(words: string) {
+      transcript = words;
     },
     view: () => sessionView(db, 1n, ID, now),
     calls: () => supplierConnections,
@@ -1051,4 +1056,90 @@ test("audio frame and five-second queue limits still reject oversized input", as
     assert.equal(balance(h.db, 1n, h.state.clock()).meetingMsReserved, 0n);
     assert.ok(h.view().settledMs <= BigInt(h.forwarded() / 32));
   }
+});
+
+type Harness = Awaited<ReturnType<typeof fixture>>;
+const MINUTE = 60_000n;
+
+/** Time passes while the streams keep sending sound, as they do in an empty room. */
+async function pass(h: Harness, streams: WebSocket[], ms: bigint) {
+  const end = h.state.clock() + ms;
+  while (h.state.clock() < end) {
+    const left = end - h.state.clock();
+    h.advance(left < 4000n ? left : 4000n);
+    for (const ws of streams) {
+      const heard = once(ws, "message");
+      ws.send(Buffer.alloc(2));
+      await heard;
+    }
+  }
+}
+
+/** Longer than the relay takes to look at the ledger again. */
+const relayChecks = () => new Promise((resolve) => setTimeout(resolve, 1200));
+
+test("a meeting in which nobody speaks for 90 minutes is muted until the user comes back", async (t) => {
+  const logs: string[] = [];
+  t.mock.method(console, "info", (line: string) => logs.push(line));
+  const h = await fixture(t, false, 240n * MINUTE),
+    streams = [h.connect(), h.connect("system")];
+  await Promise.all(streams.map((ws) => once(ws, "open")));
+  await pass(h, streams, MINUTE);
+  h.hears("");
+  await pass(h, streams, 90n * MINUTE - 1n);
+  await relayChecks();
+  assert.equal(h.view().state, "active");
+
+  h.advance(1n);
+  await waitFor(() => h.view().state === "paused");
+  await waitFor(() => streams.every((ws) => ws.readyState === ws.CLOSED));
+  await waitFor(() => h.supplierSockets.clients.size === 0);
+  assert.equal(h.view().pauseReason, "user");
+  assert.equal(balance(h.db, 1n, h.state.clock()).meetingMsReserved, 0n);
+  assert.ok(logs.some((line) => JSON.parse(line).reason === "nobody_speaks"));
+
+  // Every app asks for its session again when its streams close.
+  h.db.transaction(() => createSession(h.db, 1n, ID, h.state.clock()))();
+  assert.equal(h.view().state, "paused");
+
+  // An unmute starts the 90 minutes over, however long the meeting was muted.
+  let command = 0n;
+  const press = (button: "pause" | "resume") =>
+    lifecycle(h.state, 1n, ID, button, h.view().leaseVersion, ++command);
+  for (const muted of [0n, 90n * MINUTE]) {
+    if (muted) press("pause");
+    h.advance(muted);
+    const { leaseVersion } = press("resume");
+    const back = h.connect("microphone", "valid", Number(leaseVersion));
+    await once(back, "open");
+    await pass(h, [back], MINUTE);
+    await relayChecks();
+    assert.equal(h.view().state, "active");
+  }
+});
+
+test("a word from either side counts for both, and a reconnect does not start the 90 minutes over", async (t) => {
+  const h = await fixture(t, false, 240n * MINUTE),
+    microphone = h.connect(),
+    system = h.connect("system");
+  await Promise.all([once(microphone, "open"), once(system, "open")]);
+  h.hears("");
+  await pass(h, [microphone, system], 60n * MINUTE);
+  h.hears("Synthetic transcript");
+  await pass(h, [system], 1000n);
+  h.hears("");
+  await pass(h, [microphone, system], 60n * MINUTE);
+  await relayChecks();
+  assert.equal(h.view().state, "active");
+
+  const dropped = once(microphone, "close");
+  microphone.terminate();
+  await dropped;
+  const again = h.connect();
+  await once(again, "open");
+  await pass(h, [again, system], 30n * MINUTE - 1n);
+  await relayChecks();
+  assert.equal(h.view().state, "active");
+  h.advance(1n);
+  await waitFor(() => h.view().state === "paused");
 });

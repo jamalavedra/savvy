@@ -14,9 +14,11 @@ import {
   requireSession,
   settleDisconnectedSource,
   abandonFailedSource,
+  pauseSession,
   sourceGeneration,
   validateSessionId,
   AUDIO_IDLE_MS,
+  QUIET_MS,
   type Source,
   type SessionRow,
 } from "./sessions.js";
@@ -635,6 +637,12 @@ class Relay {
       )
       .get(session.account_id)?.disabled;
     if (disabled !== 0n) return "account_disabled";
+    const live = state.sessions.get(session.id);
+    if (live && now - live.heardMs >= QUIET_MS) {
+      // Like a mute, so nothing but the user's unmute opens it again.
+      pauseSession(state, session.account_id, session.local_session_id, "user");
+      return "nobody_speaks";
+    }
     if (upstream?.readyState === OPEN)
       onIdleCheck(state, session.account_id, session.local_session_id, now);
     return undefined;
@@ -688,6 +696,12 @@ class Relay {
     const duration = num(value.duration);
     if (start !== null && duration !== null)
       this.upstream?.processed(Math.round((start + duration) * 32_000));
+    const transcript =
+      typeof alternative?.transcript === "string"
+        ? alternative.transcript
+        : null;
+    const live = this.state.sessions.get(this.session.id);
+    if (live && transcript) live.heardMs = this.state.clock();
     // With Auto Detect, the app learns from these what was spoken.
     const languages = Array.isArray(alternative?.languages)
       ? alternative.languages.filter((v: unknown) => typeof v === "string")
@@ -701,10 +715,7 @@ class Relay {
       channel: {
         alternatives: [
           {
-            transcript:
-              typeof alternative?.transcript === "string"
-                ? alternative.transcript
-                : null,
+            transcript,
             confidence: num(alternative?.confidence),
             languages,
           },
