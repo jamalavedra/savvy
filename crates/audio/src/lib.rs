@@ -1,5 +1,5 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use flume::{Receiver, Sender};
+use flume::{Receiver, Sender, WeakSender};
 use hound::{WavReader, WavSpec, WavWriter};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -79,25 +79,44 @@ enum MicrophoneStream {
     Idle,
     Running(cpal::Stream),
     Paused(cpal::Stream),
+    /// The device is closed because it was lost. `resume` opens one for the same recording file.
+    Lost,
 }
 
 impl MicrophoneStream {
     fn is_open(&self) -> bool {
         match self {
             Self::Idle => false,
-            Self::Running(_) | Self::Paused(_) => true,
+            Self::Running(_) | Self::Paused(_) | Self::Lost => true,
+        }
+    }
+
+    /// Closes the device without waiting for it, because one that is gone may not answer.
+    fn close(self) {
+        if let Self::Running(stream) | Self::Paused(stream) = self {
+            thread::spawn(move || drop(stream));
         }
     }
 }
 
+/// A working microphone delivers frames all the time, silence included. The hosted service gives
+/// up on a stream after the same time.
+const LOST_AFTER: Duration = Duration::from_secs(5);
+
 pub struct MicrophoneCapture {
+    /// Where devices come from. Tests replace it.
+    host: fn() -> cpal::Host,
     stream: MicrophoneStream,
+    /// The open device, and its format when it was opened.
+    device: Option<(cpal::Device, cpal::StreamConfig)>,
     selected_device: Option<String>,
     selected_channel: Option<u16>,
     sender: Sender<AudioFrame>,
     receiver: Receiver<AudioFrame>,
     last_error: Arc<Mutex<Option<String>>>,
     level: Arc<AtomicU32>,
+    /// When the last frame came, or the microphone was opened or resumed.
+    heard: Arc<Mutex<Instant>>,
     recording: Option<(PathBuf, RecordingFailed)>,
     recording_sender: Option<Sender<AudioFrame>>,
     recording_thread: Option<JoinHandle<Result<(), AudioError>>>,
@@ -186,16 +205,20 @@ fn system_audio_level(
     Ok(f32::from_bits(level.load(Ordering::Relaxed)))
 }
 
-/// The microphone level for the meeting's meter, or the error of a device that was lost.
+/// The microphone level for the meeting's meter, or what to tell the user about a lost device.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn meeting_level(
     microphone: &MicrophoneCapture,
     system_audio: Option<&SystemAudioCapture>,
-) -> Result<f32, AudioError> {
+) -> Result<f32, String> {
     if let Some(system_audio) = system_audio {
-        system_audio.level()?;
+        system_audio.level().map_err(|error| error.to_string())?;
     }
-    microphone.level()
+    microphone.level().map_err(|error| {
+        let error = error.to_string();
+        let reason = error.trim_end_matches('.');
+        format!("{reason}. Mute and unmute to listen through it again, or through your computer's default microphone if it is gone.")
+    })
 }
 
 impl Default for MicrophoneCapture {
@@ -208,13 +231,16 @@ impl MicrophoneCapture {
     pub fn new() -> Self {
         let (sender, receiver) = flume::bounded(64);
         Self {
+            host: cpal::default_host,
             stream: MicrophoneStream::Idle,
+            device: None,
             selected_device: None,
             selected_channel: None,
             sender,
             receiver,
             last_error: Arc::new(Mutex::new(None)),
             level: Arc::new(AtomicU32::new(0)),
+            heard: Arc::new(Mutex::new(Instant::now())),
             recording: None,
             recording_sender: None,
             recording_thread: None,
@@ -232,10 +258,30 @@ impl MicrophoneCapture {
     pub fn level(&self) -> Result<f32, AudioError> {
         if let Some(error) = self.last_error() {
             return Err(AudioError::Capture(format!(
-                "Microphone capture stopped: {error}. Stop this meeting, reconnect your microphone, then start a new meeting."
+                "Microphone capture stopped: {error}"
             )));
         }
+        // Nothing reports the loss of a Mac's default microphone.
+        let silent = self
+            .heard
+            .lock()
+            .is_ok_and(|heard| heard.elapsed() >= LOST_AFTER);
+        if self.is_running() && silent {
+            return Err(AudioError::Capture(
+                "Microphone capture stopped: no sound arrives from it".into(),
+            ));
+        }
         Ok(f32::from_bits(self.level.load(Ordering::Relaxed)))
+    }
+
+    /// Whether the open device is still there with the format it was opened with. Neither system
+    /// says so about a paused stream.
+    fn device_is_unchanged(&self) -> bool {
+        let Some((device, opened)) = &self.device else {
+            return false;
+        };
+        let now = device.default_input_config();
+        self.last_error().is_none() && now.is_ok_and(|now| now.config() == *opened)
     }
 
     pub fn configure(
@@ -269,12 +315,15 @@ impl MicrophoneCapture {
         Ok(())
     }
 
+    /// Opens the selected microphone, or the system default if it is not there.
     fn build_stream(
-        &self,
+        &mut self,
         recording_sender: Option<Sender<AudioFrame>>,
     ) -> Result<cpal::Stream, AudioError> {
-        let host = cpal::default_host();
-        let device = find_device(&host, self.selected_device.as_deref(), true)?;
+        // A lost stream keeps its own, so that it can't report on this one.
+        self.last_error = Arc::default();
+        self.heard = Arc::new(Mutex::new(Instant::now()));
+        let device = find_device(&(self.host)(), self.selected_device.as_deref(), true)?;
         let supported = device
             .default_input_config()
             .map_err(|error| AudioError::DeviceUnavailable(error.to_string()))?;
@@ -286,7 +335,10 @@ impl MicrophoneCapture {
         let sender = self.sender.clone();
         let errors = self.last_error.clone();
         let level = self.level.clone();
+        let heard = self.heard.clone();
         let selected_channel = self.selected_channel;
+        // A lost stream that never closes must not keep the recording open.
+        let recording_sender = recording_sender.map(|sender| sender.downgrade());
 
         let stream = match sample_format {
             cpal::SampleFormat::F32 => {
@@ -301,7 +353,7 @@ impl MicrophoneCapture {
                             channels,
                             selected_channel,
                             started,
-                            &level,
+                            (&level, &heard),
                         )
                     },
                     capture_error(errors),
@@ -324,7 +376,7 @@ impl MicrophoneCapture {
                             channels,
                             selected_channel,
                             started,
-                            &level,
+                            (&level, &heard),
                         );
                     },
                     capture_error(errors),
@@ -347,7 +399,7 @@ impl MicrophoneCapture {
                             channels,
                             selected_channel,
                             started,
-                            &level,
+                            (&level, &heard),
                         );
                     },
                     capture_error(errors),
@@ -361,6 +413,7 @@ impl MicrophoneCapture {
             }
         }
         .map_err(|error| AudioError::Capture(error.to_string()))?;
+        self.device = Some((device, config));
         Ok(stream)
     }
 }
@@ -604,16 +657,19 @@ fn resolve_device<T>(
 }
 
 fn send_input_frame(
-    senders: (&Sender<AudioFrame>, Option<&Sender<AudioFrame>>),
+    senders: (&Sender<AudioFrame>, Option<&WeakSender<AudioFrame>>),
     samples: Vec<f32>,
     sample_rate: u32,
     channels: u16,
     selected_channel: Option<u16>,
     started: Instant,
-    level: &AtomicU32,
+    (level, heard): (&AtomicU32, &Mutex<Instant>),
 ) {
     let (samples, channels) = select_channel(samples, channels, selected_channel);
     level.store(rms_level(&samples).to_bits(), Ordering::Relaxed);
+    if let Ok(mut heard) = heard.lock() {
+        *heard = Instant::now();
+    }
     let frame = AudioFrame {
         source: AudioSource::Microphone,
         samples,
@@ -621,7 +677,7 @@ fn send_input_frame(
         channels,
         timestamp_ms: started.elapsed().as_millis() as u64,
     };
-    if let Some(recording_sender) = senders.1 {
+    if let Some(recording_sender) = senders.1.and_then(WeakSender::upgrade) {
         let _ = recording_sender.try_send(frame.clone());
     }
     let _ = senders.0.try_send(frame);
@@ -657,9 +713,6 @@ impl AudioCapture for MicrophoneCapture {
             self.level()?;
             return Ok(());
         }
-        if let Ok(mut error) = self.last_error.lock() {
-            *error = None;
-        }
         let recording = self.recording.clone().map(|target| {
             let (sender, receiver) = flume::unbounded();
             (target, sender, receiver)
@@ -683,47 +736,56 @@ impl AudioCapture for MicrophoneCapture {
         Ok(())
     }
 
+    /// A microphone that was lost or cannot pause is closed instead, so that nothing can be
+    /// recorded behind a paused meeting.
     fn pause(&mut self) -> Result<(), AudioError> {
-        let stream = match std::mem::replace(&mut self.stream, MicrophoneStream::Idle) {
+        let lost = self.level().is_err();
+        self.stream = match std::mem::replace(&mut self.stream, MicrophoneStream::Lost) {
             MicrophoneStream::Idle => {
+                self.stream = MicrophoneStream::Idle;
                 return Err(AudioError::Capture("microphone is not running".into()));
             }
-            MicrophoneStream::Running(stream) | MicrophoneStream::Paused(stream) => stream,
-        };
-        self.stream = match stream.pause() {
-            Ok(()) => MicrophoneStream::Paused(stream),
-            Err(error) => {
-                self.stream = MicrophoneStream::Running(stream);
-                return Err(AudioError::Capture(error.to_string()));
+            MicrophoneStream::Running(stream) | MicrophoneStream::Paused(stream)
+                if !lost && stream.pause().is_ok() =>
+            {
+                MicrophoneStream::Paused(stream)
+            }
+            stream => {
+                stream.close();
+                MicrophoneStream::Lost
             }
         };
         self.level.store(0, Ordering::Relaxed);
         Ok(())
     }
 
+    /// Opens the microphone again if its device was lost or changed its format, by now or while
+    /// paused. If that fails, the next call tries again.
     fn resume(&mut self) -> Result<(), AudioError> {
-        self.level()?;
-        let stream = match std::mem::replace(&mut self.stream, MicrophoneStream::Idle) {
-            MicrophoneStream::Idle => {
-                return Err(AudioError::Capture("microphone is not running".into()));
-            }
-            MicrophoneStream::Running(stream) | MicrophoneStream::Paused(stream) => stream,
-        };
-        match stream.play() {
-            Ok(()) => {
-                self.stream = MicrophoneStream::Running(stream);
-                Ok(())
-            }
-            Err(error) => {
-                self.stream = MicrophoneStream::Paused(stream);
-                Err(AudioError::Capture(error.to_string()))
-            }
+        if !self.stream.is_open() {
+            return Err(AudioError::Capture("microphone is not running".into()));
         }
+        let stream = match std::mem::replace(&mut self.stream, MicrophoneStream::Lost) {
+            MicrophoneStream::Running(stream) => stream,
+            MicrophoneStream::Paused(stream) if self.device_is_unchanged() => stream,
+            lost => {
+                lost.close();
+                self.build_stream(self.recording_sender.clone())?
+            }
+        };
+        stream
+            .play()
+            .map_err(|error| AudioError::Capture(error.to_string()))?;
+        if let Ok(mut heard) = self.heard.lock() {
+            *heard = Instant::now();
+        }
+        self.stream = MicrophoneStream::Running(stream);
+        Ok(())
     }
 
     fn stop(&mut self) -> Result<(), AudioError> {
         let pause_error = match std::mem::replace(&mut self.stream, MicrophoneStream::Idle) {
-            MicrophoneStream::Idle => None,
+            MicrophoneStream::Idle | MicrophoneStream::Lost => None,
             MicrophoneStream::Running(stream) | MicrophoneStream::Paused(stream) => stream
                 .pause()
                 .err()
@@ -746,7 +808,7 @@ impl AudioCapture for MicrophoneCapture {
     fn is_running(&self) -> bool {
         match self.stream {
             MicrophoneStream::Running(_) => true,
-            MicrophoneStream::Idle | MicrophoneStream::Paused(_) => false,
+            MicrophoneStream::Idle | MicrophoneStream::Paused(_) | MicrophoneStream::Lost => false,
         }
     }
 }
@@ -1032,6 +1094,9 @@ pub fn downmix_to_mono(frame: &AudioFrame) -> Vec<f32> {
 }
 
 #[cfg(test)]
+mod lost_microphone_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1184,7 +1249,7 @@ mod tests {
     }
 
     /// A new folder for one test, and a path in it for its recording.
-    fn recording_path(test: &str) -> PathBuf {
+    pub(super) fn recording_path(test: &str) -> PathBuf {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
