@@ -719,6 +719,139 @@ test("Notion pages may hold empty text blocks but no unsupported ones", async (t
   });
 });
 
+/**
+ * Reads a Notion page. `below` names the blocks below the "page" and below each block that
+ * has any, or gives the status of a refusal. Requests are answered one by one.
+ */
+async function readNotion(
+  t: TestContext,
+  below: Record<string, string[] | number>,
+  { pageStatus = 200, newestFirst = false } = {},
+) {
+  const h = fixture(t);
+  const asked: string[] = [];
+  const waiting: (() => void)[] = [];
+  let most = 0;
+  const session = await h.client.sessions.use();
+  session.proxyExecute = async ({ endpoint, parameters }) => {
+    asked.push(`${endpoint} ${JSON.stringify(parameters)}`);
+    await new Promise<void>((resolve) => {
+      most = Math.max(most, waiting.push(resolve));
+    });
+    const id = /\/blocks\/(.+)\/children$/.exec(endpoint)?.[1];
+    if (!id)
+      return { status: pageStatus, data: { url: "https://notion.so/acme" } };
+    const blocks = below[decodeURIComponent(id)];
+    if (typeof blocks === "number") return { status: blocks, data: {} };
+    const cursor = (parameters as { name: string; value: unknown }[]).find(
+      ({ name }) => name === "start_cursor",
+    );
+    const from = Number(cursor?.value ?? 0);
+    const results = blocks.slice(from, from + 100).map((name) => ({
+      id: name,
+      type: name === "image" ? "image" : "toggle",
+      has_children: name in below,
+      toggle: { rich_text: [{ plain_text: name }] },
+    }));
+    const more = blocks.length > from + 100;
+    return {
+      status: 200,
+      data: { results, next_cursor: more ? String(from + 100) : null },
+    };
+  };
+  let outcome: string[] | string | undefined;
+  void h.service
+    .fetch(1n, {
+      provider: "notion",
+      kind: "page",
+      accountId: "account-one",
+      recordId: "page",
+    })
+    .then(
+      ({ content }) => (outcome = content.split("\n\n").slice(2)),
+      (error: ApiError) => (outcome = `${error.code}: ${error.message}`),
+    );
+  // Goes on after the outcome, in case the requests still running lead to more.
+  for (let answer: (() => void) | undefined; answer || !outcome;) {
+    await new Promise((resolve) => setImmediate(resolve));
+    answer = newestFirst ? waiting.pop() : waiting.shift();
+    answer?.();
+  }
+  return { outcome, asked, most };
+}
+
+test("a Notion page keeps its order while up to five indented parts are read at once", async (t) => {
+  const top = Array.from({ length: 110 }, (_, index) => `part ${index}`);
+  const below: Record<string, string[]> = { page: top };
+  const lines = top.flatMap((name, index) => {
+    if (index % 10) return [name];
+    below[name] = [`${name} inside`];
+    return [name, `${name} inside`];
+  });
+  below["part 30 inside"] = ["deeper"];
+  lines.splice(lines.indexOf("part 30 inside") + 1, 0, "deeper");
+  const page = await readNotion(t, below, { newestFirst: true });
+  assert.deepEqual(page.outcome, lines);
+  assert.equal(page.most, 5);
+  // The page, its 110 blocks in two requests, eleven parts and the deeper one.
+  assert.equal(page.asked.length, 1 + 2 + 11 + 1);
+  assert.equal(new Set(page.asked).size, page.asked.length);
+
+  const flat = await readNotion(t, { page: ["one", "two"] });
+  assert.deepEqual(flat.outcome, ["one", "two"]);
+  assert.equal(flat.most, 2, "the page and its blocks are asked for together");
+});
+
+test("the first refusal in a Notion page's order counts, and nothing after it is asked for", async (t) => {
+  const top = Array.from({ length: 40 }, (_, index) => `part ${index}`);
+  const below: Record<string, string[] | number> = { page: top };
+  for (const name of top) below[name] = [`${name} inside`];
+  below["part 0 inside"] = ["image"];
+  below["part 1"] = 429;
+  // Part 1 is refused while the image below part 0 is still unknown.
+  const page = await readNotion(t, below);
+  assert.equal(
+    page.outcome,
+    "invalid_request: unsupported Notion block: image",
+  );
+  assert.ok(page.asked.length <= 1 + 1 + 5 + 1, `${page.asked.length}`);
+
+  below["part 0 inside"] = ["line"];
+  const limited = await readNotion(t, below);
+  assert.equal(
+    limited.outcome,
+    "rate_limited: connected source is rate limited",
+  );
+
+  const gone = await readNotion(t, below, { pageStatus: 404 });
+  assert.equal(
+    gone.outcome,
+    "provider_unavailable: connected source returned 404",
+  );
+  assert.ok(gone.asked.length <= 2, `${gone.asked.length}`);
+});
+
+test("Notion pages are refused above nine levels or 200 blocks", async (t) => {
+  const nested = (levels: number) => {
+    const below: Record<string, string[]> = { page: ["level 1"] };
+    for (let level = 1; level < levels; level++)
+      below[`level ${level}`] = [`level ${level + 1}`];
+    return below;
+  };
+  const lines = Array.from({ length: 200 }, (_, index) => `line ${index}`);
+  assert.equal((await readNotion(t, nested(9))).outcome?.length, 9);
+  assert.equal(
+    (await readNotion(t, nested(10))).outcome,
+    "context_too_large: page nesting exceeds the import limit",
+  );
+  assert.deepEqual((await readNotion(t, { page: lines })).outcome, lines);
+  for (const last of ["line 200", "image"])
+    assert.equal(
+      (await readNotion(t, { page: [...lines, last] })).outcome,
+      "context_too_large: page has too many blocks",
+    );
+});
+
 test("Gong is unavailable for discovery, connection and reads, but can be disconnected", async (t) => {
   const h = fixture(t);
   const unavailable = (error: unknown) =>
