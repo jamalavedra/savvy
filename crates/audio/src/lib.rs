@@ -180,7 +180,7 @@ fn system_audio_level(
         .map_err(|_| AudioError::Capture("system audio error lock poisoned".into()))?;
     if let Some(error) = error.as_ref() {
         return Err(AudioError::Capture(format!(
-            "System audio capture stopped: {error}. Stop capture and start again to reconnect."
+            "System audio capture stopped: {error}. If it does not come back by itself, mute and unmute."
         )));
     }
     Ok(f32::from_bits(level.load(Ordering::Relaxed)))
