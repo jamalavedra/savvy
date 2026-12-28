@@ -189,8 +189,24 @@ export function advicePrompt(request: AdviceRequest) {
     hardConstraints: request.hardConstraints,
     meetingBrief: request.briefMarkdown,
     meetingLedger: request.meetingLedger,
-    evidence: request.evidence,
-    recentTranscript: request.recentTurns,
+    evidence: request.evidence.map((item) => ({
+      ...item,
+      locator: Object.fromEntries(
+        Object.entries(item.locator).filter(([, value]) => value !== null),
+      ),
+    })),
+    // Leaves out sessionId and isFinal, which never vary. language can: a paused
+    // meeting may resume with another language setting. Only the times show the
+    // spoken order, because the desktop sends focal turns last.
+    recentTranscript: request.recentTurns.map((turn) => ({
+      id: turn.id,
+      channel: turn.channel,
+      text: turn.text,
+      language: turn.language,
+      startMs: turn.startMs,
+      endMs: turn.endMs,
+      confidence: turn.confidence,
+    })),
     focalTurnIds: request.focalTurnIds,
     trigger: request.trigger,
   };
