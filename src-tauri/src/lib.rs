@@ -340,6 +340,15 @@ impl Capture {
         })
     }
 
+    /// Someone has spoken or the meeting begins to listen, so the display stays on.
+    #[cfg(target_os = "macos")]
+    fn keep_display_on(&mut self) {
+        let system_audio = self.system_audio.as_mut();
+        if let Some(Err(error)) = system_audio.map(SystemAudioCapture::keep_display_on) {
+            log::warn!("system audio ends if the display goes to sleep: {error}");
+        }
+    }
+
     /// Closes both devices and finishes the recording file. Returns every device error.
     fn stop(&mut self) -> Vec<String> {
         let mut errors = Vec::new();
@@ -374,6 +383,8 @@ impl CaptureControl for Capture {
                 Err(error) => SystemSource::Unavailable(error.to_string()),
             },
         };
+        #[cfg(target_os = "macos")]
+        self.keep_display_on();
         Ok(AudioSources {
             microphone: self.microphone.frames(),
             system,
@@ -4590,6 +4601,8 @@ fn process_transcript_turn_inner(
             .ok_or_else(|| "meeting is not listening".to_owned())?;
         let outline_section_id = live.outline.observe(&turn.text);
         live.context.push(turn.clone());
+        #[cfg(target_os = "macos")]
+        live.capture.keep_display_on();
         if is_meaningful_remote_turn(&turn) {
             live.scan_turn_ids.push(turn.id);
             if live.scan_turn_ids.len() > MAX_SCAN_TURNS {

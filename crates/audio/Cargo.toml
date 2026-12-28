@@ -13,4 +13,5 @@ serde.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFNumber", "CFString"] }
 screencapturekit = { version = "8", features = ["macos_13_0"] }
