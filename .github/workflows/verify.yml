@@ -195,7 +195,7 @@ jobs:
       # Licenses, advisories, and dependency sources. The policy and every
       # exemption live in deny.toml.
       - name: Install cargo-deny
-        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-deny
 
