@@ -45,7 +45,7 @@ sha2 = "0.10"
 uuid.workspace = true
 tauri-plugin-updater = "2.14.1"
 tauri-plugin-deep-link = "2"
-base64 = "0.22"
+base64 = "0.23"
 tokio = { workspace = true, features = ["process", "io-util"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
